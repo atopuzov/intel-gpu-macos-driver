@@ -152,7 +152,7 @@ if want kexts; then
   else kext NMXAccel "$NM/kexts/NVRM/accel" nvrm-accel.cpp NMX_ACCEL -DNMX_XEGFX; fi
   # 5b. NMXAGDC.kext (kexts/NVRMAGDC/nvrm-agdc.cpp with -DNMX_AGDC): the AppleGraphicsDeviceControl WindowServer asks
   # (command 0x980) for the framebuffers it builds display pipes for; lists IntelXeFB.
-  kext NMXAGDC "$NM/kexts/NVRMAGDC" nvrm-agdc.cpp NMX_AGDC
+  kext NMXAGDC "$NM/kexts/NVRMAGDC" nvrm-agdc.cpp NMX_AGDC -DNMX_XEGFX
 fi
 
 if want plugin; then

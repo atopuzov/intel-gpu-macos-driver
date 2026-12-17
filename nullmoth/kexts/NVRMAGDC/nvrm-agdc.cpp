@@ -22,6 +22,11 @@ extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_retur
 #define NVDADeviceControl NMXDeviceControl
 #define NVDAGDCLoader NMXAGDCLoader
 #define AGDC_FB_CLASS "IntelXeFramebuffer"
+#ifdef NMX_XEGFX
+// the VM's panel is NMIntelFB, an IOFramebuffer subclass: target the generic class and filter by PCI vendor below
+#undef AGDC_FB_CLASS
+#define AGDC_FB_CLASS "IOFramebuffer"
+#endif
 #define AGDC_VENDOR "Intel"
 #define AGDC_VENDOR_ID 0x8086
 extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NMXAGDC, "0.1", _start, _stop) }
@@ -225,10 +230,36 @@ static void nvdaAgdcTargets(IOService **pci, IOService **fb)
     *pci = nullptr; *fb = nullptr;
     IOService *f = gAgdcFbHint;
     if (f) f->retain();
+#ifdef NMX_XEGFX
+    else {
+        /* first match may be the virtio FB (vendor 0x1af4): iterate all framebuffers and pick the first whose
+           PCI ancestor is our vendor. NMIntelFB only: the GOP IONDRVFramebuffer shares the 8086 ancestor but has
+           no IOFBDependentIndex (and publishes ~50ms before NMIntelFB); latching onto it reports the wrong head. */
+        OSDictionary *m = IOService::serviceMatching(AGDC_FB_CLASS); if (!m) return;
+        OSIterator *it = IOService::getMatchingServices(m); m->release(); if (!it) return;
+        OSObject *o;
+        while ((o = it->getNextObject())) {
+            IOService *c = OSDynamicCast(IOService, o); if (!c) continue;
+            IOService *p = c->getProvider(); int hops = 0;
+            while (p && !p->metaCast("IOPCIDevice") && hops++ < 8) p = p->getProvider();
+            if (!p || !p->metaCast("IOPCIDevice")) continue;
+            OSData *v = OSDynamicCast(OSData, p->getProperty("vendor-id"));
+            if (!v || v->getLength() < 2 || *(const uint16_t *)v->getBytesNoCopy() != AGDC_VENDOR_ID) continue;
+            { OSObject *io = c->copyProperty("IOFBDependentIndex"); bool hasIdx = io != nullptr; OSSafeReleaseNULL(io); if (!hasIdx) continue; }
+            c->retain();
+            gAgdcFBRef = c; *fb = c; *pci = p;
+            it->release();
+            return;
+        }
+        it->release();
+        return;
+    }
+#else
     else {
         OSDictionary *m = IOService::serviceMatching(AGDC_FB_CLASS); if (!m) return;
         f = IOService::copyMatchingService(m); m->release(); if (!f) return;
     }
+#endif
     IOService *p = f->getProvider(); int hops = 0;
     while (p && !p->metaCast("IOPCIDevice") && hops++ < 8) p = p->getProvider();
     if (!p || !p->metaCast("IOPCIDevice")) { f->release(); return; }
