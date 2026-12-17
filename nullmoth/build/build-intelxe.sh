@@ -148,8 +148,8 @@ kext() { # name source-dir source define [extra defines...]
 }
 if want kexts; then
   # 5. NMXAccel.kext (kexts/NVRM/accel/nvrm-accel.cpp with -DNMX_ACCEL)
-  if [ "$TARGET_MACOS" = 26 ]; then kext NMXAccel "$NM/kexts/NVRM/accel" nvrm-accel.cpp NMX_ACCEL -DNM_TAHOE -DNMX_NOMETAL_FALLBACK
-  else kext NMXAccel "$NM/kexts/NVRM/accel" nvrm-accel.cpp NMX_ACCEL; fi
+  if [ "$TARGET_MACOS" = 26 ]; then kext NMXAccel "$NM/kexts/NVRM/accel" nvrm-accel.cpp NMX_ACCEL -DNMX_XEGFX -DNM_TAHOE -DNMX_NOMETAL_FALLBACK
+  else kext NMXAccel "$NM/kexts/NVRM/accel" nvrm-accel.cpp NMX_ACCEL -DNMX_XEGFX; fi
   # 5b. NMXAGDC.kext (kexts/NVRMAGDC/nvrm-agdc.cpp with -DNMX_AGDC): the AppleGraphicsDeviceControl WindowServer asks
   # (command 0x980) for the framebuffers it builds display pipes for; lists IntelXeFB.
   kext NMXAGDC "$NM/kexts/NVRMAGDC" nvrm-agdc.cpp NMX_AGDC

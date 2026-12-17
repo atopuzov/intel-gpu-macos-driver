@@ -474,6 +474,7 @@ public:
     }
 #endif
     IONotifier *fIntelNote = nullptr;
+    IONotifier *fBootNote = nullptr;   // NMX_XEGFX: Apple's boot framebuffer on the iGPU
     static NVAccel *gAccel;
     IOService *fFB = nullptr;
     IOService *volatile fFBs[kNvMaxFB] = {};
@@ -550,6 +551,22 @@ public:
         unsigned idx = 0;
         OSNumber *num = OSDynamicCast(OSNumber, newService->getProperty("IOFBDependentIndex"));
         if (num) idx = num->unsigned32BitValue();
+#ifdef NMX_XEGFX
+        /* WTL VM: the Intel panel is head 4 here, the slot the NVIDIA build gives another GPU's panel (the
+           copy path); a boot framebuffer on any other device is not ours. NMIntelFB's provider is its virtual
+           nub under the PCI device, so walk ancestors to fPCI instead of requiring a direct provider match.
+           getProvider() returns a BORROWED reference (retained by the attachment, must NOT be released by the
+           caller): walking with releases corrupted the registry (panic 2026-12-13 10:15:56, taggedRelease on
+           the nub). IntelXeFramebuffer keeps their own index. */
+        if (!strcmp(newService->getName(), "NMIntelFB") || !strcmp(newService->getName(), "IONDRVFramebuffer")) {
+            if (me->fPCI) {
+                bool ours = false;
+                for (IOService *p = newService; p; p = p->getProvider()) if (p == me->fPCI) { ours = true; break; }
+                if (!ours) { ALOG("%s is on another device -- not ours", newService->getName()); return true; }
+            }
+            idx = 4;
+        }
+#endif
         const char *what = "kept";
         if (idx >= kNvMaxFB) what = "OUT OF RANGE -- this head will get no pipe";
         else {
@@ -561,7 +578,28 @@ public:
 #endif
                 OSBitOrAtomic(1u << idx, &gNvHeadsPublished);
             }
-            else { newService->release(); what = "DUPLICATE -- the first one keeps the slot"; }
+            else {
+#ifdef NMX_XEGFX
+                /* Head-4 preference: our NMIntelFB panel displaces the firmware IONDRVFramebuffer that
+                   claimed the slot first. Occupant retains are intentionally leaked (boot-lifetime objects;
+                   releasing here risks use-after-free in readers of fFB). */
+                IOService *occupant = me->fFBs[idx];
+                if (idx == 4 && occupant && occupant != newService &&
+                    strcmp(newService->getName(), "NMIntelFB") == 0 && strcmp(occupant->getName(), "IONDRVFramebuffer") == 0) {
+                    IOService *old4;
+                    do { old4 = me->fFBs[idx]; } while (old4 == occupant && !OSCompareAndSwapPtr(old4, newService, (void *volatile *)&me->fFBs[idx]));
+                    if (old4 == occupant) {
+                        ALOG("head 4: NMIntelFB displaces %s (occupant refs leaked intentionally)", occupant->getName());
+                        what = "displaced IONDRVFramebuffer";
+                        newService->retain();  // for the fFB slot if it pointed at occupant
+                        IOService *oldF;
+                        do { oldF = me->fFB; } while (oldF == occupant && !OSCompareAndSwapPtr(oldF, newService, (void *volatile *)&me->fFB));
+                        if (oldF != occupant) newService->release();
+                    } else { newService->release(); what = "DUPLICATE -- the first one keeps the slot"; }
+                } else
+#endif
+                { newService->release(); what = "DUPLICATE -- the first one keeps the slot"; }
+            }
         }
         newService->retain();
         if (idx == 0 && me->fFBs[0] == newService) {
@@ -577,7 +615,13 @@ public:
             }
         // only head 0 may become the primary framebuffer: an Intel panel (index 4) publishing first became fFB (10-10 log:
         // "head 0 displaced NMIntelFB, which published first"), and on a laptop with nothing on the NVIDIA ports it stays
+#ifdef NMX_XEGFX
+        // over XeGfx there is no NVIDIA head 0: the Intel panel (head 4) is the primary framebuffer (N-243:
+        // register and the copy path both stopped at "no framebuffer" with it only slotted)
+        } else if (idx != 4 || !OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFB)) newService->release();
+#else
         } else if (idx != 0 || !OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFB)) newService->release();
+#endif
         unsigned before = me->fDM ? me->fDM->getFramebufferCount() : 0xFFFFFFFFu;
         ALOG("%s published -- display machine framebuffer count = %u (index %u %s)", newService->getName(), before, idx, what);
 #ifdef NMX_ACCEL
@@ -1306,6 +1350,19 @@ public:
                 fFBNote = addMatchingNotification(gIOFirstPublishNotification, fbm, &NVAccel::fbPublished, this, nullptr, 0);
                 fbm->release();
                 ALOG("watching for NVRMFramebuffer to publish -> notifier %p", fFBNote);
+#ifdef NMX_XEGFX
+                // WTL VM: the panel is NMIntelFB, or Apple's boot IONDRVFramebuffer before it takes over
+                if (OSDictionary *im = serviceMatching("NMIntelFB")) {
+                    fIntelNote = addMatchingNotification(gIOFirstPublishNotification, im, &NVAccel::fbPublished, this, nullptr, 0);
+                    im->release();
+                    ALOG("watching for NMIntelFB to publish -> notifier %p", fIntelNote);
+                }
+                if (OSDictionary *bm = serviceMatching("IONDRVFramebuffer")) {
+                    fBootNote = addMatchingNotification(gIOFirstPublishNotification, bm, &NVAccel::fbPublished, this, nullptr, 0);
+                    bm->release();
+                    ALOG("watching for the boot IONDRVFramebuffer to publish -> notifier %p", fBootNote);
+                }
+#endif
 #ifndef NMX_ACCEL
                 // a laptop whose built-in panel is on the Intel GPU: NMIntelFB publishes as head 4 of this accelerator
                 if (OSDictionary *im = serviceMatching("NMIntelFB")) {
