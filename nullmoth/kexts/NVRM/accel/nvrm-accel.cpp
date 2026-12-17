@@ -166,7 +166,11 @@ static unsigned gNvHeadsPiped = 0;
 // The Intel built-in panel (head 4) joins only when this is 1. Off by default while the path is proven: a write at run
 // time (then debug.nvaccelfb=3 and a WindowServer restart) can be undone by a reboot, so a hang never needs hands
 // (the first virtual-panel test froze the machine at boot and needed a power cycle).
+#ifdef NMX_XEGFX
+static int gNvIgpu = 1;   // the Intel panel (NMIntelFB, head 4) is the only display this GPU has
+#else
 static int gNvIgpu = 0;
+#endif
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNvIgpu, 0,
            "1 = give an Intel built-in panel (NMIntelFB, head 4) a display pipe on this accelerator");
 #ifdef NMX_ACCEL
