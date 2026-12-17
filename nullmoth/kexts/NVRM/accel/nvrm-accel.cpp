@@ -631,8 +631,18 @@ public:
         unsigned before = me->fDM ? me->fDM->getFramebufferCount() : 0xFFFFFFFFu;
         ALOG("%s published -- display machine framebuffer count = %u (index %u %s)", newService->getName(), before, idx, what);
 #ifdef NMX_ACCEL
-        if (idx == 0 && gNmxAuto && OSCompareAndSwap(1, 2, (volatile UInt32 *)&gNmxAutoState)) {
+        const bool autoHead =
+#ifdef NMX_XEGFX
+            idx == 4;   // the VM's panel is NMIntelFB on head 4 (IntelXeFB would be head 0; never both)
+#else
+            idx == 0;
+#endif
+        if (autoHead && gNmxAuto && OSCompareAndSwap(1, 2, (volatile UInt32 *)&gNmxAutoState)) {
             OSObject *allowed = newService->getProperty("IntelXeFBAccelAllowed");
+#ifdef NMX_XEGFX
+            // NMIntelFB is the VM's virtual panel: it publishes no consent key (that is the real display engine's)
+            if (!allowed) allowed = kOSBooleanTrue;
+#endif
             if (allowed == kOSBooleanTrue && me->fAutoCall) {
                 me->autoNote("IntelXeFB published: arming");
                 thread_call_enter(me->fAutoCall);
@@ -5314,13 +5324,21 @@ static void nmxAutoArm(NVAccel *a)
     // (~6 s). Waited for here up to 30 s, on this thread call, with no IOService lock held.
     unsigned waited = 0;
     const char *failed = nullptr;
+    bool agdcUp = false;
     while (pci && waited < 30000) {
-        if (pci->getProperty("nmx-agdc-up") == kOSBooleanTrue) break;
+#ifdef NMX_XEGFX
+        {   // the VM's AGDC is XeGfxAGDC, which reports in debug.xegfx_agdc, not nmx-agdc-up
+            int agdc = 0; size_t an = sizeof agdc;
+            if (sysctlbyname("debug.xegfx_agdc", &agdc, &an, nullptr, 0) == 0 && agdc) { agdcUp = true; break; }
+        }
+#else
+        if (pci->getProperty("nmx-agdc-up") == kOSBooleanTrue) { agdcUp = true; break; }
+#endif
         OSString *st = OSDynamicCast(OSString, pci->getProperty("nmx-agdc-state"));
         if (st && !strncmp(st->getCStringNoCopy(), "failed", 6)) { failed = st->getCStringNoCopy(); break; }
         IOSleep(20); waited += 20;
     }
-    if (!pci || pci->getProperty("nmx-agdc-up") != kOSBooleanTrue) {
+    if (!pci || !agdcUp) {
         gNmxAutoState = -2;
         char m[200];
         snprintf(m, sizeof m, "NMXAGDC's device control %s after %u ms: NOT armed (WindowServer runs unaccelerated on IntelXeFB)",
@@ -5335,7 +5353,11 @@ static void nmxAutoArm(NVAccel *a)
     // Not while IntelXeFB or this accelerator is still being registered and matched: boot1c started arming 6 ms after
     // IntelXeFB published and never came back (03:48:15, ioreg hung). intelxe-accel.sh always armed long after both were quiet.
     {
+#ifdef NMX_XEGFX
+        IOService *fb = a->fFB;   // the VM's panel is head 4: fFB is the primary framebuffer
+#else
         IOService *fb = a->fFBs[0];
+#endif
         const IOReturn q1 = fb ? fb->waitQuiet(10ull * 1000 * 1000 * 1000) : kIOReturnNotAttached;
         const IOReturn q2 = a->waitQuiet(10ull * 1000 * 1000 * 1000);
         if (q1 != kIOReturnSuccess || q2 != kIOReturnSuccess) {
@@ -5352,7 +5374,11 @@ static void nmxAutoArm(NVAccel *a)
     ALOG("auto-arm: device control up after %u ms, IntelXeFB and the accelerator quiet; arming the display pipe", waited);
     // the guard's accelerated stage begins BEFORE the arm: a boot that hangs or panics inside it (boot1c) leaves
     // intelxe-guard=accel, and the next boot stays unaccelerated instead of hanging again
+#ifdef NMX_XEGFX
+    IOService *gfb = a->fFB;
+#else
     IOService *gfb = a->fFBs[0];
+#endif
     const OSSymbol *g = OSSymbol::withCString("intelxefbGuardAccel");
     const IOReturn gr = (gfb && g) ? gfb->callPlatformFunction(g, false, nullptr, nullptr, nullptr, nullptr) : kIOReturnNotFound;
     if (g) g->release();
@@ -5367,6 +5393,9 @@ static void nmxAutoArm(NVAccel *a)
     const bool safe = gfb && gfb->getProperty("IntelXeFBAccelSafe") == kOSBooleanTrue;
     gSurfGpuOn = !safe && nmxSetting("nmxasync", "nmx-async", 1) ? 1 : 0;
     gNmxFlip = gSurfGpuOn && nmxSetting("nmxflip", "nmx-flip", 1) ? 1 : 0;
+#ifdef NMX_XEGFX
+    gNmxFlip = 0;   // the VM panel has no plane to flip: frames are copied by the merged transaction path
+#endif
     // One frame per head by default again (boot-arg nmxdepth=2 or NVRAM nmx-depth=2: one more queued). With two, a frame
     // queued behind one in flight counts as complete early, WindowServer gets the previous surface back while its scan-out
     // buffer is still on the panel, and the next frame is copied into the buffer being scanned: tearing on moving edges,
