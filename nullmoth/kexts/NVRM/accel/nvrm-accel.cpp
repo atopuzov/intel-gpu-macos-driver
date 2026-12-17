@@ -177,7 +177,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG
 // without flips/pipe gamma is never asked for them. Off, or with one head, nothing here runs.
 #include "nmx_heads.h"
 #ifdef NMX_XEGFX
-static void nvXeIopCapsAtStart(IOService *svc);   // gNvIop and the two-flag caps dictionary, published from start
+static int nvaccelSetIop(int v);   // the full pipeline caps dictionary, published from start
 #endif
 #include "nmx_vbldue.h"
 #include "nmx_vrr_txn.h"   // vrrpace: debug.nmxaccel_vrr_txn (the VRR words of a transaction completion)
@@ -1435,7 +1435,10 @@ public:
                     bm->release();
                     ALOG("watching for the boot IONDRVFramebuffer to publish -> notifier %p", fBootNote);
                 }
-                nvXeIopCapsAtStart(this);
+                // CoreDisplay caches pipe capabilities at display-machine/pipe creation and parses the FULL pipeline
+                // dictionary (a two-flag dict made it create no display devices and assert in
+                // CoreDisplay_CreateDisplayForCGXDisplayDevice): publish what the arm would publish, at start.
+                nvaccelSetIop(1);
                 setProperty("NVAccelScanoutQuery", 1ULL, 32);
 #endif
 #ifndef NMX_ACCEL
@@ -2131,20 +2134,6 @@ static bool nvXeWaitVblank(IOPCIDevice *pci, unsigned h)
     }
     gIopVblWaitUs = (int)nvXeUs(t0);
     return true;
-}
-// CoreDisplay caches pipe capabilities at display-machine/pipe creation: the two flags must be up at start, not from a
-// later sysctl (dtrace showed the kernel's copyCapabilities never called when they were published late).
-static void nvXeIopCapsAtStart(IOService *svc)
-{
-    if (!svc) return;
-    OSDictionary *caps = OSDictionary::withCapacity(2);
-    if (!caps) return;
-    caps->setObject("DisplayPipeSupported", kOSBooleanTrue);
-    caps->setObject("TransactionsSupported", kOSBooleanTrue);
-    svc->setProperty("IOAccelDisplayPipeCapabilities", caps);
-    caps->release();
-    gNvIop = 1;
-    ALOG("iop: two-flag capabilities published at start");
 }
 static void nvScanoutNote(unsigned int id, unsigned w, unsigned h);   // the ring lives by the surfshare handler, which sees its ABI
 #endif
