@@ -5448,9 +5448,10 @@ static void nmxAutoArm(NVAccel *a)
     bool agdcUp = false;
     while (pci && waited < 30000) {
 #ifdef NMX_XEGFX
-        {   // the VM's AGDC is XeGfxAGDC, which reports in debug.xegfx_agdc, not nmx-agdc-up
+        {   // either AGDC serves the VM: NMXAGDC says nmx-agdc-up, XeGfxAGDC says debug.xegfx_agdc
             int agdc = 0; size_t an = sizeof agdc;
-            if (sysctlbyname("debug.xegfx_agdc", &agdc, &an, nullptr, 0) == 0 && agdc) { agdcUp = true; break; }
+            if (pci->getProperty("nmx-agdc-up") == kOSBooleanTrue ||
+                (sysctlbyname("debug.xegfx_agdc", &agdc, &an, nullptr, 0) == 0 && agdc)) { agdcUp = true; break; }
         }
 #else
         if (pci->getProperty("nmx-agdc-up") == kOSBooleanTrue) { agdcUp = true; break; }
