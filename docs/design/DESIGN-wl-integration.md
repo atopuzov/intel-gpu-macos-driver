@@ -45,11 +45,27 @@ Environment facts needed to build the plugin here:
 (the WTL accelerator uses the same service class name) and instantiates `NVMTLDevice`
 with `initWithAcceleratorPort:`.
 
-Result: device created, queue created, and a private-buffer GPU fill + copy-back command
-buffer COMPLETED with correct contents (`0x5a5a5a5a`). Vulkan through the WTL ANV
-(`libvulkan_intel.dylib`) came up with no refusals in the log. In other words the plugin
-half of this tree already runs on the WTL kernel stack for basic buffer work; the Metal 4
-layer is opt-in via `NVMTL_METAL4`.
+First result: device created, queue created, and a private-buffer GPU fill + copy-back
+command buffer COMPLETED with correct contents. Vulkan through the WTL ANV came up with no
+refusals in the log.
+
+Widened the same probe across the Metal surface (each step verified by readback):
+
+| step | result |
+|---|---|
+| buffer fill + copy back | PASS |
+| texture upload + blit readback | PASS |
+| render-pass clear + readback | PASS |
+| runtime MSL compile (`newLibraryWithSource:`) | PASS |
+| compute pipeline + dispatch | PASS |
+| IOSurface-backed texture, render clear, CPU read | PASS |
+
+So the plugin half of this tree runs the basic Metal surface on the WTL kernel stack
+(8/8 steps); the Metal 4 layer is opt-in via `NVMTL_METAL4`.
+
+Bring-up gotcha worth keeping: the air-runtime needs its WHOLE sibling dylib set
+(libffi, libedit, libz, libxml2, libiconv, the icu family), not just libLLVM + libzstd -
+`@loader_path` references fail silently one library at a time otherwise.
 
 ## Next steps (rough order)
 
