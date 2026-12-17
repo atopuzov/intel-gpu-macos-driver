@@ -1532,8 +1532,15 @@ public:
             // AMD/Intel: the Metal device is for apps; WindowServer draws into NMXGPU's framebuffer, and the plugin copies
             // finished frames into the IOSurfaces it reads (the headless path NVIDIA laptops use)
             nvaccelInstallSysctl();
+#ifdef NMX_XEGFX
+            // the 1 s poll thread call can arm (and clear this) while start() is still running: do not set it back
+            if (!gNvAccelArmed) {
+#endif
             gNvHeadless = 1;
             setProperty("NMXAccelHeadless", kOSBooleanTrue);
+#ifdef NMX_XEGFX
+            }
+#endif
             ALOG("AMD/Intel accelerator up: Metal device for apps, frames copied to the framebuffer WindowServer draws");
             // B580: its framebuffer (IntelXeFB, index 0) becomes head 0 of this accelerator, so WindowServer can composite
             // on the B580 once debug.nmxaccelfb / debug.nmxaccel_iop are written; frames reach the panel through the
