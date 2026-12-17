@@ -3593,12 +3593,31 @@ static unsigned nvVaAllocLogged, nvVaMapLogged;
 static volatile SInt64 gNmxVaNext = 0;
 static const unsigned long long kNmxVaBase = 0x200000000000ull, kNmxVaSize = 0x100000000000ull;   // 16 TB
 #endif
+#ifdef NMX_XEGFX
+static IORangeAllocator *gXeVa;                          // GPU addresses the family wants; the Intel GPU never uses them
+static IOLock *gXeVaLock;
+#endif
 static unsigned long long nvAccelGpuVaAlloc(IOAccelMemoryMap *map,
                                             unsigned long long len, unsigned long long align)
 {
     NVMemoryMap *mm = OSDynamicCast(NVMemoryMap, map);
     if (!mm || !len) return 0;
     if (mm->fGpuVa) return mm->fGpuVa;
+#ifdef NMX_XEGFX
+    {
+        if (!gXeVaLock) gXeVaLock = IOLockAlloc();
+        if (!gXeVaLock) return 0;
+        IOLockLock(gXeVaLock);
+        if (!gXeVa) gXeVa = IORangeAllocator::withRange(0x10000000000ull, 0, 0, IORangeAllocator::kLocking);
+        IORangeScalar va = 0;
+        const unsigned long long a = align > 4096 ? align : 4096, l = (len + 4095) & ~4095ull;
+        bool ok = gXeVa && gXeVa->allocate(l, &va, a);
+        IOLockUnlock(gXeVaLock);
+        if (!ok) return 0;
+        mm->fHVirt = 1; mm->fGpuVa = 0x100000000ull + va; mm->fVaLen = l;
+        return mm->fGpuVa;
+    }
+#endif
 #ifdef NMX_ACCEL
     {
         // Every map gets one (the family asks before it backs the memory). WindowServer's CPU blits hit NULL
@@ -3636,6 +3655,12 @@ static void nvAccelGpuVaFree(IOAccelMemoryMap *map)
 {
     NVMemoryMap *mm = OSDynamicCast(NVMemoryMap, map);
     if (!mm || !mm->fHVirt) return;
+#ifdef NMX_XEGFX
+    if (gXeVa && mm->fGpuVa) gXeVa->deallocate(mm->fGpuVa - 0x100000000ull, mm->fVaLen);
+    OSAddAtomic64(1, &gCntMapFree);
+    mm->fHVirt = 0; mm->fGpuVa = 0; mm->fVaLen = 0; mm->fMapped = false;
+    return;
+#endif
 #ifdef NMX_ACCEL
     mm->fHVirt = 0; mm->fGpuVa = 0; mm->fVaLen = 0; mm->fMapped = false;   // placeholder addresses are not reused
     return;
@@ -3656,6 +3681,11 @@ static void nvAccelGpuVaFree(IOAccelMemoryMap *map)
 bool NVMemoryMap::commitIntoGPUPageTable()
 {
     if (fMapped) return true;
+#ifdef NMX_XEGFX
+    // no GPU page table to fill: ANV renders through its own GEM objects, these addresses are bookkeeping only
+    fMapped = true; OSAddAtomic64(1, &gCntMapCommit);
+    return true;
+#endif
 #ifdef NMX_ACCEL
     if (fGpuVa) { fMapped = true; OSAddAtomic64(1, &gCntMapCommit); return true; }   // nothing to map (see nvAccelGpuVaAlloc)
 #endif
@@ -3694,6 +3724,10 @@ bool NVMemoryMap::commitIntoGPUPageTable()
 void NVMemoryMap::releaseFromGPUPageTable()
 {
     if (!fMapped || !fHVirt) return;
+#ifdef NMX_XEGFX
+    fMapped = false; OSAddAtomic64(1, &gCntMapRelease);
+    return;
+#endif
 #ifdef NMX_ACCEL
     fMapped = false; OSAddAtomic64(1, &gCntMapRelease); return;
 #endif
