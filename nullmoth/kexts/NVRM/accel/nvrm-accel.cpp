@@ -922,6 +922,24 @@ public:
     }
     const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
     IOReturn askFramebufferForVram(struct NVRMVramRequest *r, bool alloc) {
+#ifdef NMX_XEGFX
+        static volatile SInt64 gXeFakePhys = 0x400000000000ll;   // names of system-memory "VRAM", never real addresses
+        // the Intel GPU has no VRAM: "vidmem" is wired system memory with a CPU mapping. phys is a made-up, never
+        // reused address that only names the allocation (the family wants one); nothing maps it, see the aperture
+        if (alloc) {
+            IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+                kIODirectionInOut | kIOMemoryKernelUserShared, r->size, 4096);
+            if (!b) return kIOReturnNoMemory;
+            if (b->prepare() != kIOReturnSuccess) { b->release(); return kIOReturnNoMemory; }
+            r->handle = b; r->kva = b->getBytesNoCopy(); r->actualSize = b->getLength();
+            r->phys = OSAddAtomic64((SInt64)((r->actualSize + 0x1fffff) & ~0x1fffffull), &gXeFakePhys);
+            return kIOReturnSuccess;
+        }
+        if (IOBufferMemoryDescriptor *b = OSDynamicCast(IOBufferMemoryDescriptor, (OSObject *)r->handle)) {
+            b->complete(); b->release();
+        }
+        return kIOReturnSuccess;
+#endif
         if (!fFB) return kIOReturnNotAttached;
         if (!fSymAlloc) fSymAlloc = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_ALLOC);
         if (!fSymFree)  fSymFree  = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_FREE);
@@ -1554,6 +1572,44 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
     r.version = NVRM_VRAM_ABI_VERSION;
     IOReturn ret = a->askFramebufferForScanout(&r, fb);
     if (ret == kIOReturnSuccess && r.kva && !r.phys) {
+#ifdef NMX_XEGFX
+        // Another GPU's panel (NMIntelFB on a laptop without a MUX): its scanout is Intel memory with a CPU mapping and
+        // no NVIDIA VRAM address. The family default is tried first (it owns the aperture-descriptor binding RDNA4
+        // uses); measured on NMIntelFB it returns NULL. No fresh VRAM is allocated in its place (that is the 10-10
+        // os_map_kernel_space hang shape): the fall-through below stands the vidmem on the panel's own aperture
+        // pages (real phys from describeBootFramebuffer), never on a fabricated BAR1 address. While the aperture
+        // gate is closed (arm 3) getApertureMemoryDescriptor still refuses, so no BAR1 view of it is handed out.
+        ALOG("NVDisplayPipe::initFramebufferResource(head %u, index %u): CPU-only scanout %u x %u pitch %u (another GPU's "
+             "panel) -- delegating to family default initFramebufferResource", head, index, r.width, r.height, r.pitch);
+        IOAccelMemory *m = IOAccelDisplayPipe::initFramebufferResource(index, res);
+        ALOG("NVDisplayPipe::initFramebufferResource: family default -> %p", (void *)m);
+        if (m) {
+            return m;
+        }
+        // The family default cannot bind a CPU-only panel (measured 2026-12-14 on NMIntelFB: NULL, pipe stays
+        // inactive, DisplayStream YUV stays rejected). Describe the live scanout from the aperture instead
+        // (real phys, CPU mapping) and fall through to the vidmem construction below, which is the path an
+        // NVIDIA-style scanout description (phys + actualSize) already takes. Only reached with the scanout
+        // gate open (arm >= 3); a reboot (the gate latch is one-way per boot) undoes it.
+        // The SysMemory::withMemoryDescriptor form (Stage C, 2026-12-14) was tried first here and removed:
+        // with it bound, any WindowServer display reconfiguration crash-looped WS in CA::OGL::SW::scanline
+        // (two incidents); this vidmem form survived the same tests.
+        struct NVRMVramRequest boot;
+        for (unsigned i = 0; i < sizeof boot; i++) ((volatile unsigned char *)&boot)[i] = 0;
+        boot.version = NVRM_VRAM_ABI_VERSION;
+        IOFramebuffer *ifb = OSDynamicCast(IOFramebuffer, fb);
+        if (!ifb || a->describeBootFramebuffer(ifb, &boot) != kIOReturnSuccess || !boot.phys || !boot.actualSize) {
+            ALOG("NVDisplayPipe::initFramebufferResource(head %u, index %u): CPU-only panel but no aperture "
+                 "scanout description -- returning NULL", head, index);
+            return nullptr;
+        }
+        r = boot;
+        // The aperture description sizes the whole mapping; the resource only needs the frame.
+        r.actualSize = (unsigned long long)boot.pitch * boot.height;
+        ALOG("NVDisplayPipe::initFramebufferResource(head %u, index %u): family default gave NULL for the CPU-only "
+             "panel; falling through with the aperture scanout phys 0x%llx %u x %u pitch %u (%llu bytes)",
+             head, index, r.phys, r.width, r.height, r.pitch, r.actualSize);
+#else
         // Another GPU's panel (NMIntelFB on a laptop without a MUX): its scanout is Intel memory with a CPU mapping and
         // no NVIDIA VRAM address. No vidmem may stand for it (addToAperture/getApertureMemoryDescriptor would hand
         // BAR1 offset 0 to the GPU), and none may be allocated in its place (fresh VRAM mapped here is the 10-10
@@ -1562,6 +1618,7 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
         ALOG("NVDisplayPipe::initFramebufferResource(head %u, index %u): CPU-only scanout %u x %u pitch %u (another GPU's "
              "panel) -- no framebuffer resource, frames are copied", head, index, r.width, r.height, r.pitch);
         return nullptr;
+#endif
     }
     if (ret != kIOReturnSuccess || !r.phys || !r.actualSize) {
         ALOG("NVDisplayPipe::initFramebufferResource: framebuffer would not describe its scanout (0x%x)", (unsigned)ret);
@@ -1578,6 +1635,9 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
     m->fScanout = true;
     m->fPhys    = r.phys;
     m->fBytes   = r.actualSize;
+#ifdef NMX_XEGFX
+    m->fKva     = r.kva;
+#endif
     *(volatile unsigned long long *)((unsigned char *)m + 0xc8) = r.phys;
     ALOG("NVDisplayPipe::initFramebufferResource(head %u, index %u, res %p) -> vidmem %p over the LIVE SCANOUT "
          "phys 0x%llx %u x %u pitch %u (%llu bytes)",
