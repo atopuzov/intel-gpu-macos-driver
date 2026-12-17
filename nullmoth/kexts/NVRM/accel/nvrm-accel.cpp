@@ -1152,7 +1152,14 @@ public:
                      "change -- not delivering it twice", how);
             else {
                 ALOG("sysctl debug.nvaccelfb=%d: scanout-backed display pipe ENABLED, re-delivering the mode change", how);
+#ifdef NMX_XEGFX
+                // no head was registered by this walk: the family's mode-change broadcast reaches a pipe with no
+                // framebuffer and panics in IOFramebuffer::getAttributeExt (2026-12-17 15:34) - skip it then
+                if (gNvHeadsRegistered) gAccel->deliverModeChange();
+                else ALOG("  no head registered by this walk -- skipping the mode-change broadcast");
+#else
                 gAccel->deliverModeChange();
+#endif
             }
             if (gAccel->fRegLock) IOLockUnlock(gAccel->fRegLock);
             return;
