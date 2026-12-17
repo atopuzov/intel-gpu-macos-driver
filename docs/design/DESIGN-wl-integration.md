@@ -79,3 +79,32 @@ Bring-up gotcha worth keeping: the air-runtime needs its WHOLE sibling dylib set
 3. Bring up the kexts: build `NMXAccel`/`NMXAGDC` here, diff against XeGfxAccel/XeGfxAGDC's
    responsibilities, and plan where the VF and virtual-display code lives.
 4. Port WTL's accumulated fixes from the audit (`ref-audit-2026-12-17.md`) as needed.
+
+## Bring-up record (2026-12-17) - the VM runs the unified stack
+
+The four steps above were carried out and the merged stack is what the VM boots now:
+
+- **Adopted kexts**: `NMXAccel` and `NMXAGDC` (this tree) run the VM; `XeGfx` (the i915 port plus
+  the IOKit shim) and `NMIntelFBVirtual` (the virtual panel) stay as the hardware-specific parts.
+  `XeGfxAccel`/`XeGfxAGDC` are retired.
+- **VM paths merged under `NMX_XEGFX`** (all in `nvrm-accel.cpp` unless noted): the VF personality
+  (0x7d67 + nmxgpu-claimed), head-4 framebuffer discovery with the ancestor walk, boot-framebuffer
+  scanout description, the system-memory "VRAM" allocator with the CPU-only panel fall-through,
+  IORangeAllocator GPU VA with no-op commits, the vblank-synced copy transaction with l10r
+  narrowing and WTLFlipCount, the 'XGDR' DRM ioctl relay (WindowServer cannot ioctl /dev nodes -
+  without it ANV enumerates zero devices in WS), and in `NVRMAGDC`: generic IOFramebuffer
+  targeting, the 0x980 pointer gate, 0x2001 acceptance and VM auto-arm.
+- **Arming is in-kernel** now: NMXAGDC auto-arms on the head-4 panel (`nmx-agdc-up`), NMXAccel's
+  auto-arm registers the pipe, and the plugin's WS gate reads the arm state. The old
+  daemon-that-writes-sysctls-and-restarts-WindowServer is retired
+  (`/Library/XeGfx/com.aco.xegfx-metalboot.plist.retired`).
+- **Verified live**: WindowServer runs the Metal compositor with their plugin over this accel
+  ("pdev 1 physical device(s)", "Metal compositor activated"), display-pipe transactions copy
+  frames with zero failures.
+- **Known open items**: WindowServer aborts silently after stretches (it self-recovers via
+  launchd; needs an lldb capture), and a shutdown-only `pmap_recycle_page` panic
+  (`logs/report-2026-12-17-pmap-recycle-panic.md` - the traces now in the build name the release
+  step at the next shutdown).
+- **Operational note**: on this VM the kernel loads the copies stashed in the AuxKC, so a kext
+  change reaches the live system only after `kmutil load -z -p <kext>` and a reboot, and the
+  running UUID must be checked against the installed binary before trusting a test result.
