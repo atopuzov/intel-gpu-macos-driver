@@ -13,6 +13,9 @@
 #include <kern/clock.h>          // clock_get_uptime/nanoseconds_to_absolutetime: the 0x980 rescan throttle
 #include <libkern/OSAtomic.h>
 #include <mach/kmod.h>
+#ifdef NMX_XEGFX
+#include <sys/kauth.h>           // kauth_getuid: 0x980 caller gate (H5)
+#endif
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
 #ifdef NMX_AGDC
 // NMXAGDC: the same device control for the Arc B580, whose framebuffer is IntelXeFB (kernel/IntelXeFB). WindowServer builds its
@@ -81,6 +84,12 @@ enum { kAgdcFBMapBytes = 3 + kAgdcMaxFB * 25 + 52 + 1 };
 static_assert(kAgdcMaxFB >= 1 && kAgdcMaxFB <= 8, "IOPresentment's map holds 8 (kext 0x31b3), and kAgdcFBMapBytes assumes one digit for n and each slot index");
 static char   gAgdcFBMap[kAgdcFBMapBytes] = "never scanned";
 static int    gAgdcMaxFBOut = 0;
+#ifdef NMX_XEGFX
+static int    gAgdcClientAck = 1;   // accept WindowServer's 0x2001 client set
+static SInt64 gAgdcClientSet = 0;
+SYSCTL_INT (_debug, OID_AUTO, nvrmfb_agdc_client_ack, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gAgdcClientAck, 0, "1 = accept WindowServer's 0x2001 client set");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_agdc_client_set, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcClientSet, "0x2001 client-set calls accepted");
+#endif
 static int    gAgdcK5Asked = 0, gAgdcK5LinkMask = 0, gAgdcK5CapsMask = 0;
 static int    gAgdcK5LastRefusedIdx = -1;
 // Stage 4 (NMX only): answer IOPresentment's pipe-gamma capability query (0x711 type 2) for a framebuffer that says it
@@ -199,8 +208,26 @@ IOReturn NVDADeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned 
             c->maxFramebuffers = n; c->pciDevice = fPci;
         }
         gAgdcMaxFBOut = (int)c->maxFramebuffers;
+#ifdef NMX_XEGFX
+        // H5 (upstream REDTEAM b0800e1, behaviour-level port): the reply above carries raw IOService* kernel pointers.
+        // Only kernel threads (uid 0: IOPresentment NULL-checks pciDevice, treats empty slots as all-zero) and
+        // WindowServer (uid 88) may see them; any other opener gets the same counts/portMask with pointer fields
+        // zeroed, so the user-client copy to user space cannot leak KASLR/heap addresses.
+        { uid_t caller = kauth_getuid();
+          if (caller != 0 && caller != 88) {
+              c->pciDevice = nullptr;
+              for (unsigned i = 0; i < kAgdcMaxFB; i++) c->framebuffer[i] = nullptr;
+          } }
+#endif
         return kIOReturnSuccess;
     }
+#ifdef NMX_XEGFX
+    if (cmd == 0x2001 && gAgdcClientAck) {
+        if (!in || inSize != 4) return kIOReturnBadArgument;
+        OSAddAtomic64(1, &gAgdcClientSet);
+        return kIOReturnSuccess;
+    }
+#endif
     if (gAgdcK5 && (cmd == NVK5_CMD_LINKCONFIG || cmd == NVK5_CMD_FBCAPEX)) {
         IOReturn k5 = nvdaK5Answer(fFB, cmd, in, inSize, out, outSize);
         if (k5 != kIOReturnUnsupported) return k5;
@@ -514,6 +541,9 @@ static void nvdaAgdcInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_k5_caps); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_k5_why);
     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_fbmap); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_maxfb);
     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_rescans);
+#ifdef NMX_XEGFX
+    sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_client_ack); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_client_set);
+#endif
     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_k5_asked); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_k5_link_mask);
     sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_k5_caps_mask); sysctl_register_oid(&sysctl__debug_nvrmfb_agdc_k5_last_refused_idx);
 }
