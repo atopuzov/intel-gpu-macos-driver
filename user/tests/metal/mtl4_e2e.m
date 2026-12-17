@@ -49,6 +49,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOKit/IOKitLib.h>
+#import <objc/message.h>
+#include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -1324,6 +1326,16 @@ int main(int argc, char **argv)
             return 0;
         }
         const uint64_t nmx = nmx_registry_id();
+        /* NM_TEST_PLUGIN=<NVMTLDriver binary>: that plugin build in this process only (dlopen + the NMXAccel port),
+           the same injection the WTL probe tools use - for A/B runs of the plugin against the same kernel stack. */
+        const char *plugin = getenv("NM_TEST_PLUGIN");
+        if (plugin) {
+            if (!dlopen(plugin, RTLD_NOW | RTLD_LOCAL)) { printf("FAIL: dlopen %s: %s\n", plugin, dlerror()); return 1; }
+            io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+            if (!svc) { printf("FAIL: no NMXAccel service\n"); return 1; }
+            dev = ((id (*)(id, SEL, mach_port_t))objc_msgSend)([NSClassFromString(@"NVMTLDevice") alloc],
+                                                              NSSelectorFromString(@"initWithAcceleratorPort:"), svc);
+        } else
         for (id<MTLDevice> d in MTLCopyAllDevices())
             if ((nmx && d.registryID == nmx) || [NSStringFromClass([d class]) isEqualToString:@"NVMTLDevice"]) { dev = d; break; }
         if (!dev) dev = MTLCreateSystemDefaultDevice();
