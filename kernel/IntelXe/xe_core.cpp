@@ -12251,7 +12251,7 @@ void xeCoreFini() {
 	thread_call_t *calls[] = {&gWorkCall, &gReapCall, &gWatchCall, &gDsCall, &gBindCall, &gDispCall, &gBoostCall};
 	for (thread_call_t *t : calls)
 		if (*t) {
-			thread_call_cancel_wait(*t);
+			thread_call_cancel(*t);
 			thread_call_free(*t);
 			*t = nullptr;
 		}

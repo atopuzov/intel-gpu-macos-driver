@@ -1307,12 +1307,12 @@ void IntelXe::stop(IOService *provider) {
 		powerNotifier = nullptr;
 	}
 	if (upCall) {
-		thread_call_cancel_wait(upCall);
+		thread_call_cancel(upCall);
 		thread_call_free(upCall);
 		upCall = nullptr;
 	}
 	if (guardCall) {
-		thread_call_cancel_wait(guardCall);
+		thread_call_cancel(guardCall);
 		thread_call_free(guardCall);
 		guardCall = nullptr;
 	}

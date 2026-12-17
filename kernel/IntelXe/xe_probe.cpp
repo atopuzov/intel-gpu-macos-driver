@@ -1440,7 +1440,7 @@ void XeProbe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_xeprobe_stage);
 	sysctl_unregister_oid(&sysctl__debug_xeprobe);
 	if (gXpWatch) {
-		thread_call_cancel_wait(gXpWatch);
+		thread_call_cancel(gXpWatch);
 		thread_call_free(gXpWatch);
 		gXpWatch = nullptr;
 	}
