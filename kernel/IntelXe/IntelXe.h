@@ -84,6 +84,7 @@ struct DmaMap {
 class IntelXe : public IOService {
 	OSDeclareDefaultStructors(IntelXe)
 public:
+	IOService *probe(IOService *provider, SInt32 *score) override;   // logs the match, then the default
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
 	bool terminate(IOOptionBits options = 0) override;   // rb7t: refused while object fds (/dev/intelxeobj minors) are open

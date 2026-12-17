@@ -1029,6 +1029,13 @@ static bool fwIs(const char *path, const char *builtIn) {
 	return n > m && path[n - m - 1] == '/' && !strcmp(path + n - m, builtIn);
 }
 
+IOService *IntelXe::probe(IOService *provider, SInt32 *score) {
+	say("IntelXe::probe(%s) personality match\n", provider ? provider->getName() : "?");
+	IOService *r = IOService::probe(provider, score);
+	say("IntelXe::probe -> %s score %d\n", r ? "accepted" : "declined", score ? (int)*score : 0);
+	return r;
+}
+
 bool IntelXe::start(IOService *provider) {
 	char dummy[8];
 	if (intelxeBootArg("IntelXe", "-intelxe_off", dummy, sizeof(dummy))) return false;
