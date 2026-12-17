@@ -1093,6 +1093,15 @@ bool IntelXe::start(IOService *provider) {
 	if (intelxeBootArg("IntelXe", "intelxe_fds", &fds, sizeof(fds)) && fds == 1) gFdsBoot = 1;
 	pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci) return false;
+	// SR-IOV VF? VF_CAP is a read-only register every function may read (xe_sriov_probe_early /
+	// i915-sriov): decide before any platform gate or PF-only bring-up touches the device.
+	if (mapBar0()) {
+		const uint32_t vfcap = rd(0x1901f8);   // VF_CAP_REG
+		gIsVf = vfcap != 0xffffffffu && (vfcap & 1);
+		LOG("VF_CAP 0x%08x: %s", vfcap, gIsVf ? "SR-IOV VIRTUAL FUNCTION" : "physical function / no SR-IOV");
+	} else {
+		LOG("BAR0 not mappable yet: VF state unknown");
+	}
 	// Only a supported platform starts (IOPCIMatch lists the ids too); the others are refused with what they lack. An
 	// entry with a tester boot-arg (BMG-G31: -intelxe_allow_g31; build.py matches its ids in a personality of its own)
 	// starts when that boot-arg is set, with a warning.
@@ -1104,7 +1113,7 @@ bool IntelXe::start(IOService *provider) {
 		return false;
 	}
 	char testerArg[48] = "";
-	if (!plat->supported) {
+	if (!plat->supported && !gIsVf) {
 		if (plat->testerBootArg) snprintf(testerArg, sizeof(testerArg), "-%s", plat->testerBootArg);
 		if (!*testerArg || !intelxeBootArg("IntelXe", testerArg, dummy, sizeof(dummy))) {
 			LOG("8086:%04x is %s%s%s: not supported yet (%s)", id, plat->name, *sub ? "-" : "", sub, plat->missing);
