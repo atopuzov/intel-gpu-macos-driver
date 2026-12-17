@@ -13,6 +13,11 @@
 /* NVRM_ESC_SURF_DIRTY with this plane bit gives up with NVRM_SS_BUSY instead of waiting for the accelerator lock
  * (accelerators that publish NVAccelSurfaceWait) */
 #define NVRM_SS_PLANE_TRYLOCK  0x40000000u
+/* NVRM_ESC_SURF_DIRTY with this plane bit is a query, not a mark: does the display pipe present this surface?
+ * `size` may carry the expected geometry as (width << 32) | height (0 = no expectation).
+ * Answered 0 (presented, at that geometry when one was named), NVRM_SS_NO_CACHE (not presented / nothing
+ * recorded yet) or NVRM_SS_OTHER_GEOMETRY. */
+#define NVRM_SS_PLANE_SCANOUT_QUERY 0x20000000u
 #define NVRM_SS_BAD_VERSION   0x80000001u
 #define NVRM_SS_OFF           0x80000002u
 #define NVRM_SS_NO_SURFACE    0x80000003u
@@ -20,6 +25,8 @@
 #define NVRM_SS_NO_VRAM       0x80000005u
 #define NVRM_SS_TOO_SMALL     0x80000006u
 #define NVRM_SS_BUSY          0x80000007u
+/* NVRM_SS_PLANE_SCANOUT_QUERY answer: the surface is presented, but not at the geometry the query named */
+#define NVRM_SS_OTHER_GEOMETRY 0x80000008u
 struct NVRMSurfShareEsc {
     unsigned int version;
     unsigned int surfaceID;

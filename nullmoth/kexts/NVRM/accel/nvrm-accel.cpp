@@ -1436,6 +1436,7 @@ public:
                     ALOG("watching for the boot IONDRVFramebuffer to publish -> notifier %p", fBootNote);
                 }
                 nvXeIopCapsAtStart(this);
+                setProperty("NVAccelScanoutQuery", 1ULL, 32);
 #endif
 #ifndef NMX_ACCEL
                 // a laptop whose built-in panel is on the Intel GPU: NMIntelFB publishes as head 4 of this accelerator
@@ -2145,6 +2146,7 @@ static void nvXeIopCapsAtStart(IOService *svc)
     gNvIop = 1;
     ALOG("iop: two-flag capabilities published at start");
 }
+static void nvScanoutNote(unsigned int id, unsigned w, unsigned h);   // the ring lives by the surfshare handler, which sees its ABI
 #endif
 // The CPU copy of one frame into the framebuffer's scan-out (IntelXeFB: its write-combined BAR2 mapping of the firmware's
 // surface). src is cached memory (the IOSurface's pages or our resource's kva); the scan-out is never read.
@@ -2357,9 +2359,13 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // Stage 2: WindowServer committed this composite without waiting for the GPU (the plugin marked it pending); the
     // worker waits for it, presents it and completes the transaction (isTransactionComplete stays false until then).
     if (s->getPixelFormat() == 0x42475241u && realFb && nmxIopAsyncOn() && nmxIopAsyncStart(this, fb, head, s)) return kIOReturnSuccess;
-    nmxCopyLock(true);
-    IOReturn r = nvIopCopySurface(this, a, fb, head, s);
-    nmxCopyLock(false);
+        nmxCopyLock(true);
+        IOReturn r = nvIopCopySurface(this, a, fb, head, s);
+        nmxCopyLock(false);
+#ifdef NMX_XEGFX
+        // the scanout query answers from this ring: the geometry the frame was actually presented at
+        if (r == kIOReturnSuccess) nvScanoutNote(s->getSurfaceID(), (unsigned)s->getWidth(), (unsigned)s->getHeight());
+#endif
     nmxHomeAfterCopy(fb, head);
     return r;
 #else
@@ -2879,8 +2885,46 @@ static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
     if (p->surfaceID) nvSurfMark(p->surfaceID, (p->plane & 1u) != 0);
     return 0;
 }
+// The surfaces the display pipe presents (newest last), with their geometry. WindowServer composites into one
+// destination per display and presents it, so a short ring is plenty; the scanout query
+// (NVRM_SS_PLANE_SCANOUT_QUERY) answers from it.
+struct NVScanoutRec { unsigned int id, w, h; };
+static NVScanoutRec gScanout[8];
+static unsigned int gScanoutSeq;
+static IOLock *gScanoutLock;
+static void nvScanoutNote(unsigned int id, unsigned w, unsigned h)
+{
+    if (!id) return;
+    if (!gScanoutLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gScanoutLock)) IOLockFree(l); }
+    if (!gScanoutLock) return;
+    IOLockLock(gScanoutLock);
+    gScanout[gScanoutSeq % 8] = (NVScanoutRec){ id, w, h }; gScanoutSeq++;
+    IOLockUnlock(gScanoutLock);
+}
+static unsigned nvScanoutQuery(unsigned int id, unsigned long long want)
+{
+    if (!id || !gScanoutLock) return NVRM_SS_NO_CACHE;
+    unsigned st = NVRM_SS_NO_CACHE;
+    IOLockLock(gScanoutLock);
+    for (unsigned i = 0; i < 8; i++) if (gScanout[i].id == id) {
+        st = 0;
+        if (want && (gScanout[i].w != (unsigned)(want >> 32) || gScanout[i].h != (unsigned)want)) st = NVRM_SS_OTHER_GEOMETRY;
+        break;
+    }
+    IOLockUnlock(gScanoutLock);
+    return st;
+}
 static IOReturn nvAccelSurfVram(struct NVRMSurfShareEsc *p, task_t task, unsigned cmd)
 {
+#ifdef NMX_XEGFX
+    if (p->version == NVRM_SURFSHARE_VERSION && cmd == NVRM_ESC_SURF_DIRTY && (p->plane & NVRM_SS_PLANE_SCANOUT_QUERY)) {
+        /* a query, not a mark: is this surface what the display pipe presents? Answered before any plane handling -
+           the plane field carries flag bits here, not a plane index. */
+        p->hSrcClient = p->hSrcMemory = 0;
+        p->status = nvScanoutQuery(p->surfaceID, p->size);
+        return kIOReturnSuccess;
+    }
+#endif
     if (p->version == NVRM_SURFSHARE_VERSION && cmd == NVRM_ESC_SURF_DIRTY && (p->plane & NVRM_SS_PLANE_GPU_MARK)) {
         p->hSrcClient = p->hSrcMemory = 0;
         p->status = nvSurfGpuEscape(p);
