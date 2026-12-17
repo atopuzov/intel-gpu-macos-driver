@@ -90,6 +90,7 @@ OSDefineMetaClassAndStructors(IntelXe, IOService)
 
 IntelXe *gDev;
 const XePlatformDesc *gXePlat;
+bool gIsVf = false;   // SR-IOV VF detected at probe (VF_CAP): the VF bring-up path, never the PF-only one
 uint16_t gXePlatId;
 IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock;
 // xe->pmt.lock (xe_vsec.c:160): one PMT read at a time, the re-mapper index and the energy meter with it
@@ -1107,6 +1108,14 @@ bool IntelXe::start(IOService *provider) {
 		LOG("!!!!!!!! untested hardware: a hang or a panic is possible; remove %s to go back. What is known: %s", testerArg,
 			plat->missing);
 	}
+	if (gIsVf) {
+		// milestone A: the VF is detected and named; the VF bring-up (mailbox, memory regions, GGTT, GuC relay,
+		// interrupts - xe-sriov / i915-sriov as the oracle) is not implemented yet. Never run the PF-only path
+		// on a VF: its forcewake/GuC/memory init can wedge the firmware.
+		LOG("8086:%04x (%s): SR-IOV VF detected - the VF bring-up path is not implemented yet, not starting", id, plat->name);
+		setProperty("IntelXeVfDetected", kOSBooleanTrue);
+		return false;
+	}
 	if (!fwIs(plat->gucFw, kGucFwName) || !fwIs(plat->hucFw, kHucFwName)) {
 		LOG("8086:%04x (%s): built-in firmware %s, %s; the platform needs %s, %s", id, plat->name, kGucFwName, kHucFwName,
 			plat->gucFw ? plat->gucFw : "none", plat->hucFw ? plat->hucFw : "none");
@@ -1585,6 +1594,14 @@ int IntelXe::probe() {
 		pci->configRead16(kIOPCIConfigDeviceID), pci->configRead8(kIOPCIConfigRevisionID),
 		pci->configRead16(kIOPCIConfigCommand), pm ? pci->configRead16(pm + 4) : 0xffff);
 	if (!mapBar0()) return ENXIO;
+
+	// SR-IOV VF detection (xe_sriov_probe_early / i915-sriov): VF_CAP is a read-only register every function
+	// may read; a VF has bit 0 set. All-ones means the BAR is not answering - never claim VF then.
+	{
+		const uint32_t vfcap = rd(0x1901f8);   // VF_CAP_REG
+		gIsVf = vfcap != 0xffffffffu && (vfcap & 1);
+		say("VF_CAP 0x%08x: %s\n", vfcap, gIsVf ? "SR-IOV VIRTUAL FUNCTION" : "physical function / no SR-IOV");
+	}
 
 	uint32_t g = rd(GMD_ID), m = rd(MEDIA_GT_GSI_OFFSET + GMD_ID);
 	say("graphics IP %u.%02u rev %u (GMD_ID 0x%08x), media IP %u.%02u rev %u (0x%08x)\n", g >> 22, (g >> 14) & 0xff,
