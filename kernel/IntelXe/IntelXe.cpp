@@ -1030,9 +1030,9 @@ static bool fwIs(const char *path, const char *builtIn) {
 }
 
 IOService *IntelXe::probe(IOService *provider, SInt32 *score) {
-	say("IntelXe::probe(%s) personality match\n", provider ? provider->getName() : "?");
+	LOG("probe(%s) personality match", provider ? provider->getName() : "?");
 	IOService *r = IOService::probe(provider, score);
-	say("IntelXe::probe -> %s score %d\n", r ? "accepted" : "declined", score ? (int)*score : 0);
+	LOG("probe -> %s score %d", r ? "accepted" : "declined", score ? (int)*score : 0);
 	return r;
 }
 
