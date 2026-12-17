@@ -176,6 +176,9 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG
 // own (through IOGraphics' gates, as debug.nvaccelfb=3 does it), a head that terminates frees its slot, and a head
 // without flips/pipe gamma is never asked for them. Off, or with one head, nothing here runs.
 #include "nmx_heads.h"
+#ifdef NMX_XEGFX
+static void nvXeIopCapsAtStart(IOService *svc);   // gNvIop and the two-flag caps dictionary, published from start
+#endif
 #include "nmx_vbldue.h"
 #include "nmx_vrr_txn.h"   // vrrpace: debug.nmxaccel_vrr_txn (the VRR words of a transaction completion)
 #include "nmx_present_stats.h"
@@ -1432,6 +1435,7 @@ public:
                     bm->release();
                     ALOG("watching for the boot IONDRVFramebuffer to publish -> notifier %p", fBootNote);
                 }
+                nvXeIopCapsAtStart(this);
 #endif
 #ifndef NMX_ACCEL
                 // a laptop whose built-in panel is on the Intel GPU: NMIntelFB publishes as head 4 of this accelerator
@@ -2075,10 +2079,77 @@ static void nmxCopyLock(bool lock);
 static void nmxHomeAfterCopy(IOService *fb, unsigned head);
 #endif
 static SInt32 gIopK6Logs;
+#ifdef NMX_XEGFX
+// The Intel panel scans out the very buffer a frame is copied into. A word-at-a-time copy took longer than the scan and
+// ran at any point of it, so the panel showed the top of one frame over the bottom of the last: full-row bands while
+// scrolling. The copy now starts in the pipe's vblank and runs as one bulk copy that stays ahead of the scan.
+static int gIopVblSync = 1;
+static int gIopCopyUs, gIopCopyUsMax, gIopVblWaitUs, gIopVblPipe = -1;
+static SInt64 gCntIopVblHit, gCntIopVblMiss;
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_vblsync, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gIopVblSync, 0,
+           "1 = copy an Intel panel frame at the start of its vblank, in one bulk copy; 0 = the old word copy at any time");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_us, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gIopCopyUs, 0, "last Intel panel frame copy, us");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_us_max, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gIopCopyUsMax, 0, "longest Intel panel frame copy, us (write 0 to reset)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_vbl_wait_us, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gIopVblWaitUs, 0, "last wait for the Intel pipe's vblank, us");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_vbl_pipe, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gIopVblPipe, 0, "Intel pipe whose scanline the copy follows (-1 none found)");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_vbl_hit, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gCntIopVblHit, "Intel panel frames copied from the start of a vblank");
+SYSCTL_QUAD(_debug, OID_AUTO, nvaccel_iop_vbl_miss, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gCntIopVblMiss, "Intel panel frames copied without a vblank (no pipe, or none within 25 ms)");
+static int gIopClflush;
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_clflush, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gIopClflush, 0, "1 = flush the source surface from the CPU cache before each Intel panel copy");
+static IOMemoryMap *gXeMmio;
+static uint64_t nvXeUs(uint64_t t0) { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns); return ns / 1000; }
+static void nvXeIopClflush(const volatile void *p, size_t n)
+{
+    for (uintptr_t a = (uintptr_t)p & ~63ul, e = (uintptr_t)p + n; a < e; a += 64) __asm__ volatile("clflush (%0)" :: "r"(a) : "memory");
+    __asm__ volatile("mfence" ::: "memory");
+}
+static bool nvXeWaitVblank(IOPCIDevice *pci, unsigned h)
+{
+    if (!pci) return false;
+    if (!gXeMmio) gXeMmio = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+    if (!gXeMmio || gXeMmio->getLength() < 0x80000) return false;
+    volatile uint32_t *r = (volatile uint32_t *)gXeMmio->getVirtualAddress();
+    int p = gIopVblPipe;
+    if (p < 0 || !(r[(0x70008 + p * 0x1000) / 4] & 0x80000000u) || (r[(0x6000C + p * 0x1000) / 4] & 0xffff) + 1 != h) {
+        p = -1;
+        for (int i = 0; i < 4 && p < 0; i++)
+            if ((r[(0x70008 + i * 0x1000) / 4] & 0x80000000u) && (r[(0x6000C + i * 0x1000) / 4] & 0xffff) + 1 == h) p = i;
+        if (p != gIopVblPipe) ALOG("iop: Intel panel %u lines: copies follow pipe %c's scanline", h, p < 0 ? '?' : 'A' + p);
+        gIopVblPipe = p;
+        if (p < 0) return false;
+    }
+    volatile uint32_t *dsl = &r[(0x70000 + p * 0x1000) / 4];
+    const uint64_t t0 = mach_absolute_time();
+    for (;;) {
+        const unsigned line = *dsl & 0xfffff;
+        if (line >= h) break;
+        const uint64_t us = nvXeUs(t0);
+        if (us > 25000) { gIopVblWaitUs = (int)us; return false; }
+        // the vblank is a few dozen lines: sleep only while it is far away
+        if (h - line > h / 3) IOSleep(1); else IODelay(5);
+    }
+    gIopVblWaitUs = (int)nvXeUs(t0);
+    return true;
+}
+// CoreDisplay caches pipe capabilities at display-machine/pipe creation: the two flags must be up at start, not from a
+// later sysctl (dtrace showed the kernel's copyCapabilities never called when they were published late).
+static void nvXeIopCapsAtStart(IOService *svc)
+{
+    if (!svc) return;
+    OSDictionary *caps = OSDictionary::withCapacity(2);
+    if (!caps) return;
+    caps->setObject("DisplayPipeSupported", kOSBooleanTrue);
+    caps->setObject("TransactionsSupported", kOSBooleanTrue);
+    svc->setProperty("IOAccelDisplayPipeCapabilities", caps);
+    caps->release();
+    gNvIop = 1;
+    ALOG("iop: two-flag capabilities published at start");
+}
+#endif
 // The CPU copy of one frame into the framebuffer's scan-out (IntelXeFB: its write-combined BAR2 mapping of the firmware's
 // surface). src is cached memory (the IOSurface's pages or our resource's kva); the scan-out is never read.
 static IOReturn nvIopCopyOut(NVAccel *a, IOService *fb, unsigned head, const volatile unsigned int *src, unsigned w, unsigned h,
-                             unsigned pitch, bool fromRes)
+                             unsigned pitch, bool fromRes, bool from10 = false)
 {
     if (!w || !h || pitch < 4) NVIOP_FAIL(kIOReturnBadArgument, "source geometry %ux%u pitch %u", w, h, pitch);
 
@@ -2102,6 +2173,39 @@ static IOReturn nvIopCopyOut(NVAccel *a, IOService *fb, unsigned head, const vol
     // WC buffers. It only stores to the destination: a CPU READ of BAR2 runs at a few MB/s, so nothing here may read it.
     // Plain stores, not movnti/SSE: WC memory already combines them, and SSE in the kernel would need the FPU state saved.
     // The source is the IOSurface's system memory (iopMapSurface) or our resource's kva, both cached.
+#ifdef NMX_XEGFX
+    {
+        const unsigned spr0 = pitch / 4, dpr0 = q.pitch / 4;
+        volatile unsigned int *d0 = (volatile unsigned int *)q.kva;
+        if (from10) {
+            // l10r: keep the top 8 bits of each 10-bit channel, alpha 0xff (upstream nv_iop_l10r_to_x8r8g8b8)
+            const unsigned words = (((pitch < q.pitch) ? pitch : q.pitch) & ~3u) / 4;
+            for (unsigned y = 0; y < h; y++) {
+                const volatile unsigned int *sp = src + (unsigned long)y * spr0;
+                volatile unsigned int *dp = d0 + (unsigned long)y * dpr0;
+                for (unsigned x = 0; x < words; x++) { const unsigned v = sp[x];
+                    dp[x] = 0xff000000u | ((v >> 6) & 0x00ff0000u) | ((v >> 4) & 0x0000ff00u) | ((v >> 2) & 0x000000ffu); }
+            }
+        } else if (head == 4 && gIopVblSync) {
+            OSAddAtomic64(1, nvXeWaitVblank(a->fPCI, h) ? &gCntIopVblHit : &gCntIopVblMiss);
+            const uint64_t t0 = mach_absolute_time();
+            if (gIopClflush) nvXeIopClflush(src, (size_t)h * pitch);
+            if (pitch == q.pitch) memcpy((void *)d0, (const void *)src, (size_t)h * pitch);
+            else for (unsigned y = 0; y < h; y++)
+                memcpy((void *)(d0 + (unsigned long)y * dpr0), (const void *)(src + (unsigned long)y * spr0), (size_t)(((pitch < q.pitch) ? pitch : q.pitch) & ~3u));
+            gIopCopyUs = (int)nvXeUs(t0);
+            if (gIopCopyUs > gIopCopyUsMax) gIopCopyUsMax = gIopCopyUs;
+        } else {
+            const uint64_t c0 = mach_absolute_time();
+            const unsigned rowBytes = ((pitch < q.pitch) ? pitch : q.pitch) & ~3u;
+            const unsigned char *sb = (const unsigned char *)src;
+            unsigned char *db = (unsigned char *)q.kva;
+            if (pitch == q.pitch && rowBytes == pitch) memcpy(db, sb, (size_t)h * pitch);
+            else for (unsigned y = 0; y < h; y++) memcpy(db + (size_t)y * q.pitch, sb + (size_t)y * pitch, rowBytes);
+            uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - c0, &ns); OSAddAtomic64((SInt64)(ns / 1000), &gCntIopCopyUs);
+        }
+    }
+#else
     const uint64_t c0 = mach_absolute_time();
     const unsigned rowBytes = ((pitch < q.pitch) ? pitch : q.pitch) & ~3u;
     const unsigned char *sb = (const unsigned char *)src;
@@ -2109,9 +2213,15 @@ static IOReturn nvIopCopyOut(NVAccel *a, IOService *fb, unsigned head, const vol
     if (pitch == q.pitch && rowBytes == pitch) memcpy(db, sb, (size_t)h * pitch);   // one stream: same layout both sides
     else for (unsigned y = 0; y < h; y++) memcpy(db + (size_t)y * q.pitch, sb + (size_t)y * pitch, rowBytes);
     { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - c0, &ns); OSAddAtomic64((SInt64)(ns / 1000), &gCntIopCopyUs); }
+#endif
     const unsigned spr = pitch / 4;   // the samples below read the source, never the scanout
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
+#ifdef NMX_XEGFX
+    // Publish the present count on the FB service for NMIntelFB's capture client (type 5 flip counter):
+    // Sunshine reads it for duplicate-frame suppression
+    fb->setProperty("WTLFlipCount", (uint64_t)n, 64);
+#endif
     const SInt64 nh = OSAddAtomic64(1, &gCntIopOkHead[head]);
     unsigned nz = 0, varied = 0; const unsigned first = src[0] & 0xffffffu;
     for (unsigned i = 0; i < 8; i++) for (unsigned j = 0; j < 8; j++) {
@@ -2139,7 +2249,16 @@ static IOReturn nvIopCopySurface(NVDisplayPipe *dp, NVAccel *a, IOService *fb, u
     nvSurfWaitReady(s->getSurfaceID());   // a copied frame is read here, so its GPU work must be done first
     if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
     const unsigned fmt = s->getPixelFormat();
+#ifdef NMX_XEGFX
+    // Tahoe composites the login window and lock screen into 'l10r' (ARGB2101010 little-endian). Refusing it
+    // returned 0xe00002c7, left the panel black and (via the base-class copy path) aborted WindowServer on the
+    // untracked transient surface -- the push_surface crash family (nullmoth/nvidia-macos-driver #392). Accept l10r
+    // and narrow it to the 8-bit scanout instead.
+    const bool from10 = (fmt == 0x6c313072u);
+    if (fmt != 0x42475241u && !from10) NVIOP_FAIL(kIOReturnUnsupported, "surface 0x%x format 0x%08x is not BGRA or l10r", s->getSurfaceID(), fmt);
+#else
     if (fmt != 0x42475241u) NVIOP_FAIL(kIOReturnUnsupported, "surface 0x%x format 0x%08x is not BGRA", s->getSurfaceID(), fmt);
+#endif
     const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
     if (!W || !H || P < 4 || W > 16384 || H > 16384 || P > 16384ull * 8) NVIOP_FAIL(kIOReturnBadArgument, "surface geometry %llux%llu pitch %llu", W, H, P);
     if (P < 4 * W || (P & 3)) NVIOP_FAIL(kIOReturnBadArgument, "surface %llux%llu: row pitch %llu is under 4*W or not word-aligned", W, H, P);
@@ -2147,7 +2266,11 @@ static IOReturn nvIopCopySurface(NVDisplayPipe *dp, NVAccel *a, IOService *fb, u
     if (!md) NVIOP_FAIL(kIOReturnNoMemory, "surface 0x%x has no memory descriptor", s->getSurfaceID());
     const volatile unsigned int *src = (const volatile unsigned int *)dp->iopMapSurface(s->getSurfaceID(), md, H * P);
     if (!src) NVIOP_FAIL(kIOReturnVMError, "surface 0x%x would not prepare/map %llu bytes", s->getSurfaceID(), H * P);
+#ifdef NMX_XEGFX
+    return nvIopCopyOut(a, fb, head, src, (unsigned)W, (unsigned)H, (unsigned)P, false, from10);
+#else
     return nvIopCopyOut(a, fb, head, src, (unsigned)W, (unsigned)H, (unsigned)P, false);
+#endif
 }
 #ifdef NMX_ACCEL
 // macOS Adaptive-Sync. With a "Variable" refresh mode set (IntelXeFB v4: IOFBTimingRange sync flag 0x10, timings with a
@@ -2178,6 +2301,12 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     unsigned head = 0;
     IOService *fb = a ? a->pipeFramebuffer(this, &head) : nullptr;
     if (!fb) NVIOP_FAIL(kIOReturnNotAttached, "no accelerator, or pipe %p drives a framebuffer that is none of ours", this);
+    const bool realFb =
+#ifdef NMX_XEGFX
+        fb->metaCast("IntelXeFramebuffer") != nullptr;   // on the VM the panel is IONDRV/NMIntelFB: copy only, no flip, no worker
+#else
+        true;
+#endif
 
 #ifdef NMX_ACCEL
     // before the frame: a gamma-only transaction has no plane. A head without a pipe LUT (knob on) is never sent one.
@@ -2218,7 +2347,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         return nvIopCopyOut(a, fb, head, (const volatile unsigned int *)vm->fKva, w, h, pitch, true);
 #endif
     }
-    if (s && nvAccelIopFlip(fb, head, s, this)) {
+    if (s && realFb && nvAccelIopFlip(fb, head, s, this)) {
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
         return kIOReturnSuccess;
     }
@@ -2227,7 +2356,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     nmxNotePresented(s->getSurfaceID());
     // Stage 2: WindowServer committed this composite without waiting for the GPU (the plugin marked it pending); the
     // worker waits for it, presents it and completes the transaction (isTransactionComplete stays false until then).
-    if (s->getPixelFormat() == 0x42475241u && nmxIopAsyncOn() && nmxIopAsyncStart(this, fb, head, s)) return kIOReturnSuccess;
+    if (s->getPixelFormat() == 0x42475241u && realFb && nmxIopAsyncOn() && nmxIopAsyncStart(this, fb, head, s)) return kIOReturnSuccess;
     nmxCopyLock(true);
     IOReturn r = nvIopCopySurface(this, a, fb, head, s);
     nmxCopyLock(false);
