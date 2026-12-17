@@ -871,19 +871,13 @@ public:
     void deliverModeChange() {
         if (!fDM) return;
 #ifdef NMX_XEGFX
-        // display_mode_did_change reaches each pipe's IOFramebuffer: a pipe whose framebuffer link is not set yet
-        // (the family fills it after the pipe is added) makes IOFramebuffer::getAttributeExt null-deref
-        // (panics 15:19, 15:34 and 16:53). Broadcast only when every pipe has one.
-        {
-            uint8_t *dmc = (uint8_t *)fDM;
-            const unsigned np = *(const volatile uint32_t *)(dmc + 0x108);
-            bool all = np > 0 && np <= 8;
-            for (unsigned k = 0; all && k < np; k++) {
-                void *pp = *(void *const volatile *)(dmc + 0x88 + 8 * k);
-                if (!pp || !*(void *const volatile *)((const uint8_t *)pp + 0x98)) all = false;
-            }
-            if (!all) { ALOG("  deliverModeChange: %u pipe(s), not all linked to a framebuffer yet -- not broadcasting", np); return; }
-        }
+        // Never broadcast on the VM: display_mode_did_change walks EVERY pipe and calls into its IOFramebuffer,
+        // and the boot IONDRVFramebuffer's pipe makes IOFramebuffer::getAttributeExt null-deref (panics 15:19,
+        // 15:34, 16:53 and once more at 19:55 on the build with only the non-null-link guard - so the guard is not
+        // enough: the crash is inside the family's call for a pipe that is not ours). Nothing on the VM needs the
+        // broadcast: WindowServer enumerates the modes itself when it starts.
+        ALOG("  deliverModeChange: skipped on the VM (the family broadcast crashes on the boot framebuffer's pipe)");
+        return;
 #endif
         uint8_t *dm = (uint8_t *)fDM;
         ALOG("  delivering display_mode_will_change/did_change (nest %u, pipes %u)",
