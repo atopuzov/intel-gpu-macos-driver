@@ -470,7 +470,33 @@ public:
     static void autoFire(thread_call_param_t p0, thread_call_param_t) { nmxAutoArm((NVAccel *)p0); }
     static void regDeadlineFire(thread_call_param_t p0, thread_call_param_t) {
         NVAccel *me = (NVAccel *)p0;
-        if (gNmxAutoState != 1) return;   // arming (it registers when done) or already decided
+        if (!me || gNmxAutoState != 1) return;   // arming (it registers when done) or already decided
+#ifdef NMX_XEGFX
+        // gIOFirstPublishNotification only delivers services that publish after it is installed, and the VM's
+        // panel (NMIntelFB, head 4) is usually up before the accelerator starts: poll the registry (it is our
+        // child under the PCI device) and feed it through the same publish path as a real notification.
+        IOService *panel = nullptr;
+        if (OSIterator *kids = me->fPCI ? me->fPCI->getChildIterator(gIOServicePlane) : nullptr) {
+            while (IOService *c = OSDynamicCast(IOService, kids->getNextObject())) {
+                if (OSIterator *gk = c->getChildIterator(gIOServicePlane)) {
+                    while (IOService *g = OSDynamicCast(IOService, gk->getNextObject()))
+                        if (g->getName() && !strcmp(g->getName(), "NMIntelFB")) { panel = g; panel->retain(); break; }
+                    gk->release();
+                }
+                if (panel) break;
+            }
+            kids->release();
+        }
+        if (panel) {
+            me->autoNote("NMIntelFB found by the start poll: publishing it");
+            NVAccel::fbPublished(me, nullptr, panel, nullptr);   // fills fFBs/fFB and runs the auto-arm
+            panel->release();
+            return;
+        }
+        uint64_t again = 0; clock_interval_to_deadline(1, kSecondScale, &again);
+        thread_call_enter_delayed(me->fRegDeadline, again);
+        return;
+#endif
         gNmxAutoState = -4;
         me->autoNote("no IntelXeFB within 30 s of start: registered unarmed");
         me->registerOnce("no framebuffer to arm");
@@ -554,6 +580,16 @@ public:
         (void)ref; (void)note;
         NVAccel *me = (NVAccel *)target;
         if (!me || !newService) return true;
+#ifdef NMX_XEGFX
+        {
+            static SInt64 gFbPubN;
+            OSNumber *n0 = OSDynamicCast(OSNumber, newService->getProperty("IOFBDependentIndex"));
+            char m2[120];
+            snprintf(m2, sizeof m2, "%lld: %s idx %u", (long long)OSAddAtomic64(1, &gFbPubN) + 1,
+                     newService->getName(), n0 ? n0->unsigned32BitValue() : 0);
+            me->setProperty("NMXFBPubLast", m2);
+        }
+#endif
         unsigned idx = 0;
         OSNumber *num = OSDynamicCast(OSNumber, newService->getProperty("IOFBDependentIndex"));
         if (num) idx = num->unsigned32BitValue();
@@ -1366,7 +1402,11 @@ public:
                 } else if (gNmxAuto) {
                     gNmxAutoState = 1;
                     uint64_t when = 0;
+#ifdef NMX_XEGFX
+                    clock_interval_to_deadline(1, kSecondScale, &when);   // poll for the panel from 1 s
+#else
                     clock_interval_to_deadline(30, kSecondScale, &when);
+#endif
                     thread_call_enter_delayed(fRegDeadline, when);
                     // boot1d: registered at start again, as every working arm so far (intelxe-accel.sh) had it. boot1c held it back
                     // until armed and hung inside the arm (03:48); debug.nmxaccelfb reads 1 while the arm is pending instead,
