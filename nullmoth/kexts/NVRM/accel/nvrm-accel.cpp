@@ -982,6 +982,12 @@ public:
     void onCountGrewLocked() {
         deliverModeChange();
         gNvAccelArmed = 1;
+#ifdef NMX_XEGFX
+        // a head is registered on this GPU: the panel is ours, WindowServer composites here. The Metal plugin's
+        // headless gate reads debug.nmxaccel_headless, which start() set to 1 while waiting for a head.
+        gNvHeadless = 0;
+        setProperty("NMXAccelHeadless", kOSBooleanFalse);
+#endif
         if (fMetalPlugin && !getProperty("MetalPluginName")) {
             setProperty("MetalPluginName", fMetalPlugin);
 #ifdef NMX_NOMETAL_FALLBACK
