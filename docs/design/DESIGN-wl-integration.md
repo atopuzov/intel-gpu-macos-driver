@@ -59,9 +59,12 @@ Widened the same probe across the Metal surface (each step verified by readback)
 | runtime MSL compile (`newLibraryWithSource:`) | PASS |
 | compute pipeline + dispatch | PASS |
 | IOSurface-backed texture, render clear, CPU read | PASS |
+| CAMetalLayer nextDrawable + presentDrawable | PASS |
 
-So the plugin half of this tree runs the basic Metal surface on the WTL kernel stack
-(8/8 steps); the Metal 4 layer is opt-in via `NVMTL_METAL4`.
+So the plugin half of this tree runs the basic Metal surface INCLUDING the drawable
+present path on the WTL kernel stack (10/10 steps); the Metal 4 layer is opt-in via `NVMTL_METAL4`.
+The present path reaching the accelerator cleanly is what makes the kernel-side adoption
+the remaining work rather than a plugin rewrite.
 
 Bring-up gotcha worth keeping: the air-runtime needs its WHOLE sibling dylib set
 (libffi, libedit, libz, libxml2, libiconv, the icu family), not just libLLVM + libzstd -
