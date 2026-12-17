@@ -882,7 +882,12 @@ public:
 #ifdef NMX_ACCEL
             // IntelXeFB publishes its second framebuffer at its start (-intelxefb_pipeb), before this arm. Knob off, the
             // boot arm stops before it, as it never saw it in the late-publish days: debug.nvaccelfb=3 registers it
+#ifdef NMX_XEGFX
+            // the VM's panel is the only display: never treat it as IntelXeFB's optional second pipe
+            if (fBootWalk && i < kNvMaxFB && nmxHeadBootSkips(i, (gNmxHead[i].caps & kNmxCapPipeFB) != 0, true)) {
+#else
             if (fBootWalk && i < kNvMaxFB && nmxHeadBootSkips(i, (gNmxHead[i].caps & kNmxCapPipeFB) != 0, gNmxHeads != 0)) {
+#endif
                 ALOG("  %s: index %u is IntelXeFB's second framebuffer; multi-head knob off: left for `sysctl debug.nvaccelfb=3`", why, i);
                 break;
             }
