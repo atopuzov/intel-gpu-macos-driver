@@ -150,7 +150,11 @@ static bool nmxGuardHolds(char *why, size_t len) {
 #endif
 // 1 once the headless check restored the plugin name without arming (no NVIDIA display head). The Metal plugin reads it:
 // a headless GPU hands frames to another GPU's WindowServer through system memory, so IOSurfaces must be copied out.
+#ifdef NMX_XEGFX
+static int gNvHeadless = 1;   // no head yet: onCountGrewLocked is the only code that clears it
+#else
 static int gNvHeadless = 0;
+#endif
 #ifdef NMX_ACCEL
 SYSCTL_INT(_debug, OID_AUTO, nmxaccel_headless, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNvHeadless, 0,
            "1 = AMD/Intel Metal device for apps; frames are copied to the framebuffer WindowServer draws");
@@ -1533,13 +1537,12 @@ public:
             // finished frames into the IOSurfaces it reads (the headless path NVIDIA laptops use)
             nvaccelInstallSysctl();
 #ifdef NMX_XEGFX
-            // the 1 s poll thread call can arm (and clear this) while start() is still running: do not set it back
-            if (!gNvAccelArmed) {
-#endif
+            // the value starts at 1 (static default) and only onCountGrewLocked clears it: writing it here raced
+            // the 1 s poll thread call (17:35 boot: armed yet still headless)
+            if (!getProperty("NMXAccelHeadless")) setProperty("NMXAccelHeadless", kOSBooleanTrue);
+#else
             gNvHeadless = 1;
             setProperty("NMXAccelHeadless", kOSBooleanTrue);
-#ifdef NMX_XEGFX
-            }
 #endif
             ALOG("AMD/Intel accelerator up: Metal device for apps, frames copied to the framebuffer WindowServer draws");
             // B580: its framebuffer (IntelXeFB, index 0) becomes head 0 of this accelerator, so WindowServer can composite
