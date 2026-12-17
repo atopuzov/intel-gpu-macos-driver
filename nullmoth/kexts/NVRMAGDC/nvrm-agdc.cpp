@@ -392,6 +392,11 @@ static void nvdaAgdcWorkBody(void)
             return;
         }
         gAgdc = d; gAgdcState = 1;
+#ifdef NMX_XEGFX
+        // IOPresentment submits transactions only when the vendor useIOP default is set (labs Step64 lead)
+        d->setProperty("useIOP_onIG", kOSBooleanTrue);
+        if (fb) fb->setProperty("useIOP_onIG", kOSBooleanTrue);
+#endif
 #ifdef NMX_AGDC
         pci->setProperty("nmx-agdc-up", kOSBooleanTrue);   // NMXAccel's auto-arm waits for this
         pci->setProperty("nmx-agdc-state", "up");
@@ -566,12 +571,25 @@ public:
         // the slot table lists every head at the next 0x980 (rescanned there)
         if (OSNumber *ix = fb ? OSDynamicCast(OSNumber, fb->getProperty("IOFBDependentIndex")) : nullptr) {
             if (ix->unsigned32BitValue() != 0) {
+#ifdef NMX_XEGFX
+                // over XeGfx the panel IS head 4 (NMIntelFB): only it falls through to arm; any other head just lists
+                if (!fb->getName() || strcmp(fb->getName(), "NMIntelFB") != 0) {
+                    FBLOG("auto: %s head %u published: listed in the next 0x980 reply (`sysctl debug.nmxagdc_heads`)", AGDC_FB_CLASS,
+                          ix->unsigned32BitValue());
+                    return true;
+                }
+#else
                 FBLOG("auto: %s head %u published (%s): listed in the next 0x980 reply (`sysctl debug.nmxagdc_heads`)", AGDC_FB_CLASS,
                       ix->unsigned32BitValue(), fb->getProperty("IntelXeFBConnected") == kOSBooleanFalse ? "no monitor" : "a monitor");
                 return true;
+#endif
             }
         }
         OSObject *allowed = fb ? fb->getProperty("IntelXeFBAccelAllowed") : nullptr;
+#ifdef NMX_XEGFX
+        // the VM's panel publishes no consent key (IntelXeFB's boot guard is not here): arming it is the design
+        if (!allowed && fb && fb->getName() && !strcmp(fb->getName(), "NMIntelFB")) allowed = kOSBooleanTrue;
+#endif
         if (!allowed) { FBLOG("auto: %s publishes no IntelXeFBAccelAllowed: idle until `sysctl debug.nvrmfb_agdc=1`", AGDC_FB_CLASS); return true; }
         if (allowed != kOSBooleanTrue) {
             OSString *why = OSDynamicCast(OSString, fb->getProperty("IntelXeFBAccelHeld"));
