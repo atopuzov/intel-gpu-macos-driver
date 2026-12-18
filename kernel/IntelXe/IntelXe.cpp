@@ -349,6 +349,10 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, batch_ggtt, CTLFLAG_RW, &gBatchGgtt, 0, "ev
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pt_flush, CTLFLAG_RW, &gPtFlush, 0, "1 = page-table writes are flushed to the GPU (default); 0 = an sfence only (A/B)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, golden_wait_ms, CTLFLAG_RW, &gGoldenWaitMs, 0, "how long the golden recording waits for one job, in ms");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_retry, CTLFLAG_RW, &gVfRetry, 0, "how many times a failed golden engine class is retried on the VF");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_retry_ms, CTLFLAG_RW, &gVfRetryMs, 0, "how long to sleep before each golden retry on the VF, in ms");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_guc_wait_ms, CTLFLAG_RW, &gVfGucWaitMs, 0, "the MMIO GuC channel's first wait for a reply, in ms (the Windows design: one bounded poll, no re-post)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_guc_busy_ms, CTLFLAG_RW, &gVfGucBusyMs, 0, "the MMIO GuC channel's extra wait when the GuC answers BUSY, in ms");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_reset_tries, CTLFLAG_RW, &gVfResetTries, 0, "how many times the GuC VF reset is re-posted on timeout (1 = never re-post, the Windows design)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, video, CTLFLAG_RW, &gVideoWanted, 0, "list the media GT's video decode engines (gt 1)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, media_slpc, CTLFLAG_RW, &gMediaSlpc, 0, "start SLPC on the media GuC (next media load)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vcs_single, CTLFLAG_RW, &gVcsSingle, 0, "rb7o: 1 = new video queues run on their first placement only (before rb7o); 0 = every placement in the GuC's logical mask, as xe (boot-arg -intelxe_vcssingle: 1)");

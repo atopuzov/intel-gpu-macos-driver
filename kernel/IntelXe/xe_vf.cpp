@@ -18,7 +18,8 @@ extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte
 	sysctl__debug_intelxe_pdp_raw, sysctl__debug_intelxe_ctx_mode, sysctl__debug_intelxe_ctx_restore,
 	sysctl__debug_intelxe_asid_write, sysctl__debug_intelxe_force_restore, sysctl__debug_intelxe_pt_root_level,
 	sysctl__debug_intelxe_batch_ggtt, sysctl__debug_intelxe_pt_flush, sysctl__debug_intelxe_golden_wait_ms,
-	sysctl__debug_intelxe_vf_retry;
+	sysctl__debug_intelxe_vf_retry, sysctl__debug_intelxe_vf_retry_ms, sysctl__debug_intelxe_vf_guc_wait_ms,
+	sysctl__debug_intelxe_vf_guc_busy_ms, sysctl__debug_intelxe_vf_reset_tries;
 static int gVfRelayLevel = 0;          // the level last asked for (read back by the sysctl)
 static IntelXe *gVfDev = nullptr;      // the VF instance the sysctl runs on (set by vfSurvey)
 static int vfRelayHandler SYSCTL_HANDLER_ARGS {
@@ -69,6 +70,11 @@ uint32_t gGgttBase;
 // One MMIO HXG exchange on the VF's GuC channel (xe_guc_mmio_send_recv): the request dwords go into VF_SW_FLAG(0..3),
 // GUC_HOST_INTERRUPT notifies, the reply header and payload come back from the same registers. Unlike mmioSend this
 // keeps all four reply dwords - the KLV values and relay data live in flags 1..3 - and logs every outcome.
+// The MMIO GuC channel. The Windows driver's design (RE 2026-12-13, logs/archive: single poll with a ~1 s budget, NO
+// re-post on BUSY/RETRY while Linux re-posts) is the model: one request, a bounded wait, never a storm of re-posts.
+// The budgets are sysctls (debug.intelxe.vf_guc_wait_ms / vf_guc_busy_ms / vf_reset_tries) because a slow-to-answer
+// GuC and a wedged one look alike from here.
+int gVfGucWaitMs = 50, gVfGucBusyMs = 2000, gVfResetTries = 10;
 int IntelXe::vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4]) {
 	if (!bar0) return ENXIO;
 	if (len < 1 || len > 4) return EINVAL;
@@ -76,12 +82,12 @@ int IntelXe::vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4]) {
 	(void)rd(VF_SW_FLAG0 + 12);   // post the request before notifying
 	wr(GUC_HOST_INTERRUPT, 0);
 	uint32_t h = 0;
-	if (!waitFor(VF_SW_FLAG0, HXG_ORIGIN, HXG_ORIGIN, 50000, &h)) {
+	if (!waitFor(VF_SW_FLAG0, HXG_ORIGIN, HXG_ORIGIN, (uint32_t)gVfGucWaitMs * 1000, &h)) {
 		LOG("VF: MMIO 0x%04x: no reply from the GuC (VF_SW_FLAG0 0x%08x, sent 0x%08x 0x%08x)", req[0] & 0xffff, h,
 			req[0], len > 1 ? req[1] : 0);
 		return ETIMEDOUT;
 	}
-	if (((h >> 28) & 7) == 3) waitFor(VF_SW_FLAG0, 6u << 28, 6u << 28, 2000000, &h);   // BUSY, then the result
+	if (((h >> 28) & 7) == 3) waitFor(VF_SW_FLAG0, 6u << 28, 6u << 28, (uint32_t)gVfGucBusyMs * 1000, &h);   // BUSY, then the result
 	if (reply)
 		for (uint32_t i = 0; i < 4; i++) reply[i] = i ? rd(VF_SW_FLAG0 + 4 * i) : h;
 	const uint32_t type = (h >> 28) & 7;
@@ -96,7 +102,7 @@ int IntelXe::vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4]) {
 // other VF message; the reply is a bare success.
 int IntelXe::vfGucReset() {
 	const uint32_t req[1] = {VF2GUC_VF_RESET};
-	for (uint32_t i = 0; i < 10; i++) {
+	for (uint32_t i = 0; i < (uint32_t)gVfResetTries; i++) {
 		uint32_t r[4] = {};
 		const int err = vfGucMmio(req, 1, r);
 		if (!err) {
@@ -104,7 +110,7 @@ int IntelXe::vfGucReset() {
 			return 0;
 		}
 		if (err != ETIMEDOUT) return err;
-		LOG("VF: GuC VF reset timed out, retry %u/10", i + 1);
+		LOG("VF: GuC VF reset timed out, retry %u/%d", i + 1, gVfResetTries);
 	}
 	return ETIMEDOUT;
 }
@@ -534,6 +540,10 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_pt_flush);
 		sysctl_register_oid(&sysctl__debug_intelxe_golden_wait_ms);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_retry);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_retry_ms);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_wait_ms);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_busy_ms);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_reset_tries);
 		vfOidRegistered = true;
 	}
 	int relay = 0;
@@ -551,6 +561,10 @@ int IntelXe::vfRun(int level) {
 // stop(): the VF sysctl goes before its parent node (debug.intelxe), which start registered in the VF path too.
 void vfSysctlUnregister() {
 	if (!vfOidRegistered) return;
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_tries);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_guc_busy_ms);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_guc_wait_ms);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_retry_ms);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_retry);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_golden_wait_ms);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pt_flush);

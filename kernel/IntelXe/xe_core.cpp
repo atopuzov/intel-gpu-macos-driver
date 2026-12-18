@@ -3481,7 +3481,7 @@ int gCtxRestore = 0, gAsidWrite = 1, gForceRestore = 0, gPtRootLevel = 4;
 // page-table cache flush (1, the default; 0 = an sfence only, the A/B for whether it costs anything). golden_wait_ms:
 // how long the golden recording waits for a job (the first context on an engine can be slow). vf_retry: how many
 // times a failed golden class is retried on the VF.
-int gBatchGgtt = 0, gPtFlush = 1, gGoldenWaitMs = 1000, gVfRetry = 1;
+int gBatchGgtt = 0, gPtFlush = 1, gGoldenWaitMs = 1000, gVfRetry = 1, gVfRetryMs = 0;
 
 static int vmMap(XeVm *vm, XeBo *bo, uint64_t off, uint64_t range, uint64_t addr, uint16_t pat, uint32_t flags,
 	BindCtx *ctx, bool kernelHuge = false) {
@@ -7801,7 +7801,9 @@ static int recordGolden() {
 		// On a VF the first context on an engine after boot can miss its scheduling once and run afterwards (the
 		// failure is diagnosed above and in goldenDiag); the retries tell that apart from a real failure.
 		for (int t = 0; err && gIsVf && t < gVfRetry; t++) {
-			say("golden context class %u: retry %d of %d on the VF\n", e.drmClass, t + 1, gVfRetry);
+			say("golden context class %u: retry %d of %d on the VF%s\n", e.drmClass, t + 1, gVfRetry,
+				gVfRetryMs > 0 ? " after a delay" : "");
+			if (gVfRetryMs > 0) IOSleep(gVfRetryMs);
 			err = goldenClass(vm, e, svg, nSvg);
 		}
 	}

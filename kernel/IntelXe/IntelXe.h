@@ -383,7 +383,8 @@ extern int gPtPat, gPteAe;   // A/B levers for the page-table encoding (xe_core.
 extern int gVfGgttBatch;     // the golden job runs a GGTT batch instead of a ring-only job (xe_core.cpp)
 extern int gPdpRaw, gCtxMode;   // context conventions to A/B: raw PDP0, addressing mode (xe_core.cpp)
 extern int gCtxRestore, gAsidWrite, gForceRestore, gPtRootLevel;   // more of them (xe_core.cpp)
-extern int gBatchGgtt, gPtFlush, gGoldenWaitMs, gVfRetry;   // live levers (xe_core.cpp)
+extern int gBatchGgtt, gPtFlush, gGoldenWaitMs, gVfRetry, gVfRetryMs;   // live levers (xe_core.cpp)
+extern int gVfGucWaitMs, gVfGucBusyMs, gVfResetTries;   // the MMIO GuC channel's budgets (xe_vf.cpp)
 // rb7o: debug.intelxe.vcs_single (boot-arg -intelxe_vcssingle): 1 = new video queues on their first placement only (before rb7o)
 extern int gVcsSingle;
 extern int gTlbEveryBatch;   // rb7k
