@@ -7808,13 +7808,30 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	auto *mk = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + targetOff + 0xa00);
 	*mk = 0xa << 23;   // the guard
 	flushRange(const_cast<uint32_t *>(mk), 4);
-	w[0] = MI_STORE_DATA_IMM | MI_SDI_GGTT | MI_SDI_NUM_DW(1);
-	w[1] = (uint32_t)va;
-	w[2] = 0;
-	w[3] = 0xfeedf00d;
-	w[4] = 0xa << 23;   // MI_BATCH_BUFFER_END
-	w[5] = 0;
-	flushRange(w, 24);
+	auto *ptbp = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + targetOff + 0xa10);
+	ptbp[0] = ptbp[1] = 0xdeadbeef;   // the running context overwrites them (or not)
+	flushRange(const_cast<uint32_t *>(ptbp), 8);
+	// The batch stores PTBP_LDW/UDW (the page-table base the ENGINE has) into the misc page through the GGTT,
+	// then stores a marker at the bound VA. Sampling from inside the running batch has no timing race: whatever
+	// the registers hold while it runs is what gets stored. ADD_CS_OFFSET: the register is relative to the
+	// engine's MMIO base, as RING_CTX_TIMESTAMP in the ring prologue.
+	const uint32_t ptG = (uint32_t)gGgttBase + miscG + targetOff + 0xa10;
+	uint32_t k = 0;
+	w[k++] = MI_INSTR(0x24) | 1u << 22 | 1u << 19 | 2;   // MI_STORE_REGISTER_MEM | USE_GGTT | ADD_CS_OFFSET
+	w[k++] = 0x270;                                      // PTBP_LDW
+	w[k++] = ptG;
+	w[k++] = 0;
+	w[k++] = MI_INSTR(0x24) | 1u << 22 | 1u << 19 | 2;
+	w[k++] = 0x274;                                      // PTBP_UDW
+	w[k++] = ptG + 4;
+	w[k++] = 0;
+	w[k++] = MI_STORE_DATA_IMM | MI_SDI_GGTT | MI_SDI_NUM_DW(1);
+	w[k++] = (uint32_t)va;
+	w[k++] = 0;
+	w[k++] = 0xfeedf00d;
+	w[k++] = 0xa << 23;   // MI_BATCH_BUFFER_END
+	w[k++] = 0;
+	flushRange(w, k * 4);
 	BindCtx ctx = {};
 	ctx.clear = {0, ~0u, 0, 0};
 	XeQueue *q = nullptr;
@@ -7834,6 +7851,9 @@ static int vfPpgttBatchTest(XeVm *vm) {
 		err ? "FAILED" : "completed", err, q ? slotWord(q->slot, 0) : 0, q ? slotWord(q->slot, 1) : 0, *mk,
 		*mk == 0xfeedf00d ? "THE FETCH USED THE PPGTT" : *mk == 0xa << 23 ? "the fetch used the GGTT (the guard ran)" :
 		"neither: the job did not run to an end");
+	// What the batch saw in PTBP while running: the page-table base the ENGINE had (0: none was loaded).
+	say("the running batch read PTBP 0x%08x%08x%s\n", ptbp[1], ptbp[0],
+		ptbp[0] == 0xdeadbeef ? " (the batch never ran)" : ptbp[0] || ptbp[1] ? " (a PDP was loaded)" : " (PDP zero: no ppgtt root)");
 	if (err && q) engineMmDiag(q, "ppgtt batch mm");
 	if (q) queueTeardown(q);
 	if (mapped) vmUnmap(vm, va, 0x1000, &ctx);
