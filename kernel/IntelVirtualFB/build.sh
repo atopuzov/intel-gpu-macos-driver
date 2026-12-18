@@ -11,7 +11,7 @@ mkdir -p "$KEXT/Contents/MacOS"
 
 COMMON="-arch x86_64 -g -fno-stack-protector -fno-builtin -mno-red-zone -nostdinc -DKERNEL -DKERNEL_PRIVATE \
 	-D__APPLE__ -D__MACH__ -I$SDK/Headers -mmacosx-version-min=10.6 -DDRIVER_PRIVATE -DAPPLE -DNeXT \
-	-fno-common -Wall -Wno-unused-parameter -Wno-deprecated-declarations -O2"
+	-DNMINTELFB_VIRTUAL -fno-common -Wall -Wno-unused-parameter -Wno-deprecated-declarations -O2"
 CXXFLAGS="$COMMON -std=c++17 -fapple-kext -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables"
 
 xcrun clang++ $CXXFLAGS -c "$NAME.cpp" -o "$NAME.o"
