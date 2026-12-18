@@ -73,16 +73,16 @@ static void nmifbGuardClear()
     o->removeProperty(NMIFB_GUARD_VAR); o->release(); IFBLOG("boot guard cleared: WindowServer is active on the panel");
 }
 
-// kmutil places a kext in a kernel collection only with a _kmod_info symbol (Xcode generates it; this build does not)
+// The kext entry points: _start/_stop come from libkmod (it runs the C++ static constructors, which register the
+// OSMetaClasses - defining _start here instead skips them and every class lookup fails), and it calls _realmain /
+// _antimain. kmod_info itself is in IntelVirtualFB_kmod_info.c.
 #include <mach/kmod.h>
-extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-#ifdef NMINTELFB_VIRTUAL
-extern "C" { KMOD_EXPLICIT_DECL(com.aco.IntelVirtualFB, "0.1", _start, _stop) }
-#else
-extern "C" { KMOD_EXPLICIT_DECL(com.aco.IntelVirtualFB, "0.3", _start, _stop) }
-#endif
-extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
-extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
+extern "C" kern_return_t IntelVirtualFB_start(kmod_info_t *ki, void *d);
+extern "C" kern_return_t IntelVirtualFB_stop(kmod_info_t *ki, void *d);
+extern "C" kern_return_t IntelVirtualFB_start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
+extern "C" kern_return_t IntelVirtualFB_stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
+extern "C" __attribute__((visibility("default"))) kmod_start_func_t *_realmain = IntelVirtualFB_start;
+extern "C" __attribute__((visibility("default"))) kmod_stop_func_t *_antimain = IntelVirtualFB_stop;
 
 namespace {
 // display version by PCI device ID, from Linux include/drm/intel/pciids.h (MIT); 0 = not ours

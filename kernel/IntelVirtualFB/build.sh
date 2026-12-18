@@ -16,8 +16,17 @@ CXXFLAGS="$COMMON -std=c++17 -fapple-kext -fno-exceptions -fno-rtti -fno-asynchr
 
 xcrun clang++ $CXXFLAGS -c "$NAME.cpp" -o "$NAME.o"
 
+cat > "${NAME}_kmod_info.c" <<EOF
+#include <mach/kmod.h>
+extern kern_return_t _start(kmod_info_t *, void *);
+extern kern_return_t _stop(kmod_info_t *, void *);
+__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(com.aco.${NAME}, "0.1", _start, _stop)
+__private_extern__ int _kext_apple_cc = __APPLE_CC__;
+EOF
+xcrun clang $COMMON -std=c11 -c "${NAME}_kmod_info.c" -o "${NAME}_kmod_info.o"
+
 xcrun ld -arch x86_64 -kext -undefined dynamic_lookup -no_fixup_chains -macos_version_min 10.6 \
-	-o "$KEXT/Contents/MacOS/$NAME" "$NAME.o" "$SDK/Library/x86_64/libkmod.a"
+	-o "$KEXT/Contents/MacOS/$NAME" "$NAME.o" "${NAME}_kmod_info.o" "$SDK/Library/x86_64/libkmod.a"
 xcrun strip -S "$KEXT/Contents/MacOS/$NAME"
 cp Info.plist "$KEXT/Contents/Info.plist"
 echo "$PWD/$KEXT"
