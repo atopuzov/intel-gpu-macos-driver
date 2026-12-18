@@ -7,6 +7,7 @@
 // VF state - so every exchange logs its request and reply: the log is the only evidence of what happened.
 #include "IntelXe.h"
 #include "uapi/intelxe_bootargs.h"
+#include "xe_preempt.h"   // kXeFuse4 (the VF runtime fuse list)
 #include <sys/sysctl.h>
 
 // debug.intelxe.vf_relay: run the VF bring-up at a level on demand (sudo sysctl debug.intelxe.vf_relay=4). The VF path
@@ -179,17 +180,28 @@ int IntelXe::vfRelayHandshake() {
 	return major ? 0 : ENODATA;
 }
 
-// i915 vf_get_runtime_info_mmio: the PF owns the allow-list of registers a VF may not read, so ask it for the ones
-// the survey showed as zero. Up to 3 offsets per exchange (OFFSET1 can't be zero), the reply's DATA1..3 are values.
+// Fuse registers of i915's VF runtime list that IntelXe.h does not name (mtl_early_regs).
+static constexpr uint32_t RPM_CONFIG0 = 0xd00, MIRROR_FUSE3 = 0x9118, PAVP_FUSE1 = 0x911c, CTC_MODE = 0xa26c,
+	GSC_HECI1_FWSTS5 = 0x116c68;
+
+// i915 vf_get_runtime_info_mmio: the PF owns the allow-list of registers a VF may not read, so ask it for the fuse
+// set it exposes to a VF (intel_iov_query.c mtl_early_regs - the engine topology the PF bring-up reads directly).
+// Up to 3 offsets per exchange (OFFSET1 can't be zero), the reply's DATA1..3 are the values.
 int IntelXe::vfQueryRuntimeMmio() {
-	static const uint32_t ask[] = {GMD_ID, GSMBASE, DSMBASE, GUC_STATUS, GUC_WOPCM_SIZE, PCODE_SCRATCH0};
+	static const struct { uint32_t off; const char *name; } ask[] = {
+		{RPM_CONFIG0, "RPM_CONFIG0"}, {kXeFuse4, "FUSE4"}, {MIRROR_FUSE3, "MIRROR_FUSE3"},
+		{PAVP_FUSE1, "PAVP_FUSE1"}, {XELP_EU_ENABLE, "EU_ENABLE"}, {XELP_GT_GEOMETRY_DSS_ENABLE, "GEOMETRY_DSS"},
+		{GT_VEBOX_VDBOX_DISABLE, "VEBOX_VDBOX_DISABLE"}, {XEHP_GT_COMPUTE_DSS_ENABLE, "COMPUTE_DSS"},
+		{XEHPC_GT_COMPUTE_DSS_ENABLE_EXT, "COMPUTE_DSS_EXT"}, {CTC_MODE, "CTC_MODE"},
+		{HUC_KERNEL_LOAD_INFO, "HUC_LOAD_INFO"}, {GSC_HECI1_FWSTS5, "GSC_HECI1_FWSTS5"},
+	};
 	const uint32_t n = sizeof(ask) / sizeof(ask[0]);
 	int err = 0;
 	vfRuntimeRegN = 0;
 	for (uint32_t i = 0; i < n; i += 3) {
-		const uint32_t data[3] = {ask[i], i + 1 < n ? ask[i + 1] : 0, i + 2 < n ? ask[i + 2] : 0};
+		const uint32_t data[3] = {ask[i].off, i + 1 < n ? ask[i + 1].off : 0, i + 2 < n ? ask[i + 2].off : 0};
 		uint32_t r[4] = {};
-		const int e = vfMmioRelay(IOV_OP_GET_RUNTIME, 0x5a, data, r);
+		const int e = vfMmioRelay(IOV_OP_GET_RUNTIME, kRelayMagic, data, r);
 		if (e) {
 			err = e;
 			continue;
@@ -405,13 +417,15 @@ int IntelXe::vfBringup(int level) {
 	}
 	if (level >= 3) vfQueryRuntimeMmio();
 	if (level >= 4) {
-		// The CT slot is one of our fixed GGTT offsets; relay-map it only when the VF's window covers it.
+		// The CT slot is one of our fixed GGTT offsets; relay-map it only when the VF's window covers it. The
+		// offsets are VF-relative (the relay's OFFSET field is relative to the VF's GGTT region), so only the
+		// window size limits them - the absolute address is vfGgttStart + offset.
 		const uint64_t ctEnd = (uint64_t)ctG + 0x2000 + (uint64_t)kG2hDwords * 4;
 		if (!vfGgttSize) {
 			LOG("VF bring-up: no GGTT window from the PF, CT relay skipped");
-		} else if ((uint64_t)ctG < vfGgttStart || ctEnd > vfGgttStart + vfGgttSize) {
-			LOG("VF bring-up: CT slot 0x%x..0x%llx outside the VF GGTT window 0x%llx..0x%llx, CT relay skipped", ctG,
-				(unsigned long long)ctEnd, (unsigned long long)vfGgttStart, (unsigned long long)(vfGgttStart + vfGgttSize));
+		} else if (ctEnd > vfGgttSize) {
+			LOG("VF bring-up: CT slot 0x%x..0x%llx outside the VF GGTT window (%llu MB), CT relay skipped", ctG,
+				(unsigned long long)ctEnd, (unsigned long long)(vfGgttSize >> 20));
 		} else {
 			err = ctSetup(0);
 			if (err) {
