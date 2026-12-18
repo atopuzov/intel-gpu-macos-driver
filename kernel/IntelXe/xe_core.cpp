@@ -7798,40 +7798,44 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	bo->sys = m;
 	OSAddAtomic64(0x1000, const_cast<SInt64 *>(&gSysUsed));
 	int err = bo->dma.map(m) ? 0 : ENOMEM;
-	// The batch stores a marker into the misc page THROUGH THE GGTT (a store that works in either address space),
-	// then ends. It is bound at exactly the marker's GGTT address, and that address holds a guard MI_BATCH_BUFFER_END
-	// before the run: if the engine fetched the batch through the PPGTT, our store runs and the guard location reads
-	// the marker; if it fetched through the GGTT, it executed the guard and the location still reads END. The
-	// completion alone cannot tell the two apart - the readback can.
-	const uint64_t va = (uint64_t)gGgttBase + miscG + targetOff + 0xa00;   // window VA = the marker's GGTT address
-	auto *w = static_cast<uint32_t *>(m->getBytesNoCopy());
-	auto *mk = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + targetOff + 0xa00);
-	*mk = 0xa << 23;   // the guard
-	flushRange(const_cast<uint32_t *>(mk), 4);
+	// The batch samples PTBP_LDW/UDW (the page-table base THE ENGINE has) while it runs - no timing race - and
+	// stores a marker, then ends. The SAME code sits in the GGTT at the bound VA, with the other marker: the VA
+	// is inside the GGTT window, so if the engine resolves the address through the GGTT (the bypass), it runs the
+	// GGTT copy and the marker says so; if it walks the PPGTT, it runs our BO's copy. PTBP is stored either way.
+	const uint64_t va = (uint64_t)gGgttBase + miscG + targetOff + 0xa00;   // window VA
+	auto *mk = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + targetOff + 0xa08);
 	auto *ptbp = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + targetOff + 0xa10);
-	ptbp[0] = ptbp[1] = 0xdeadbeef;   // the running context overwrites them (or not)
+	auto emit = [](uint32_t *w, uint32_t ptG, uint32_t mkG, uint32_t marker) {
+		uint32_t k = 0;
+		w[k++] = MI_INSTR(0x24) | 1u << 22 | 1u << 19 | 2;   // MI_STORE_REGISTER_MEM | USE_GGTT | ADD_CS_OFFSET
+		w[k++] = 0x270;                                      // PTBP_LDW
+		w[k++] = ptG;
+		w[k++] = 0;
+		w[k++] = MI_INSTR(0x24) | 1u << 22 | 1u << 19 | 2;
+		w[k++] = 0x274;                                      // PTBP_UDW
+		w[k++] = ptG + 4;
+		w[k++] = 0;
+		w[k++] = MI_STORE_DATA_IMM | MI_SDI_GGTT | MI_SDI_NUM_DW(1);
+		w[k++] = mkG;
+		w[k++] = 0;
+		w[k++] = marker;
+		w[k++] = 0xa << 23;   // MI_BATCH_BUFFER_END
+		w[k++] = 0;
+		return k;
+	};
+	*mk = 0;
+	ptbp[0] = ptbp[1] = 0xdeadbeef;
+	flushRange(const_cast<uint32_t *>(mk), 4);
 	flushRange(const_cast<uint32_t *>(ptbp), 8);
-	// The batch stores PTBP_LDW/UDW (the page-table base the ENGINE has) into the misc page through the GGTT,
-	// then stores a marker at the bound VA. Sampling from inside the running batch has no timing race: whatever
-	// the registers hold while it runs is what gets stored. ADD_CS_OFFSET: the register is relative to the
-	// engine's MMIO base, as RING_CTX_TIMESTAMP in the ring prologue.
-	const uint32_t ptG = (uint32_t)gGgttBase + miscG + targetOff + 0xa10;
-	uint32_t k = 0;
-	w[k++] = MI_INSTR(0x24) | 1u << 22 | 1u << 19 | 2;   // MI_STORE_REGISTER_MEM | USE_GGTT | ADD_CS_OFFSET
-	w[k++] = 0x270;                                      // PTBP_LDW
-	w[k++] = ptG;
-	w[k++] = 0;
-	w[k++] = MI_INSTR(0x24) | 1u << 22 | 1u << 19 | 2;
-	w[k++] = 0x274;                                      // PTBP_UDW
-	w[k++] = ptG + 4;
-	w[k++] = 0;
-	w[k++] = MI_STORE_DATA_IMM | MI_SDI_GGTT | MI_SDI_NUM_DW(1);
-	w[k++] = (uint32_t)va;
-	w[k++] = 0;
-	w[k++] = 0xfeedf00d;
-	w[k++] = 0xa << 23;   // MI_BATCH_BUFFER_END
-	w[k++] = 0;
-	flushRange(w, k * 4);
+	uint32_t guard[16];
+	const uint32_t gn = emit(guard, (uint32_t)gGgttBase + miscG + targetOff + 0xa10,
+		(uint32_t)gGgttBase + miscG + targetOff + 0xa08, 0x600d600d);
+	for (uint32_t k = 0; k < gn; k++) const_cast<uint32_t *>(mk)[k - 8] = guard[k];   // +0xa00 = +0xa08 - 8
+	flushRange(const_cast<uint32_t *>(mk) - 2, gn * 4);
+	auto *w = static_cast<uint32_t *>(m->getBytesNoCopy());
+	const uint32_t wn = emit(w, (uint32_t)gGgttBase + miscG + targetOff + 0xa10,
+		(uint32_t)gGgttBase + miscG + targetOff + 0xa08, 0xfeedf00d);
+	flushRange(w, wn * 4);
 	BindCtx ctx = {};
 	ctx.clear = {0, ~0u, 0, 0};
 	XeQueue *q = nullptr;
@@ -7849,7 +7853,7 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	}
 	say("VF PPGTT batch in the kernel VM: %s (%d), seqno slot done %u start %u; marker 0x%08x -> %s\n",
 		err ? "FAILED" : "completed", err, q ? slotWord(q->slot, 0) : 0, q ? slotWord(q->slot, 1) : 0, *mk,
-		*mk == 0xfeedf00d ? "THE FETCH USED THE PPGTT" : *mk == 0xa << 23 ? "the fetch used the GGTT (the guard ran)" :
+		*mk == 0xfeedf00d ? "the fetch used the PPGTT" : *mk == 0x600d600d ? "the fetch used the GGTT" :
 		"neither: the job did not run to an end");
 	// What the batch saw in PTBP while running: the page-table base the ENGINE had (0: none was loaded).
 	say("the running batch read PTBP 0x%08x%08x%s\n", ptbp[1], ptbp[0],
