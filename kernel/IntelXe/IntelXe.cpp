@@ -339,6 +339,8 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, job_timeout_ms, CTLFLAG_RW, &gJobTimeoutMs,
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pt_pat, CTLFLAG_RW, &gPtPat, 0, "A/B: PAT index of page-table entries (3 = uncached as i915, 0 = WB as Linux xe); new binds and contexts take it");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pte_ae, CTLFLAG_RW, &gPteAe, 0, "A/B: 1 = every leaf PTE gets AE (device atomics) as before; 0 = without it (Linux sets it only for atomics-capable VMAs)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_batch, CTLFLAG_RW, &gVfGgttBatch, 0, "A/B: the golden recording's job executes a tiny batch through the GGTT instead of a ring-only job (is the batch or the PPGTT walk what CATs?)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, pdp_raw, CTLFLAG_RW, &gPdpRaw, 0, "A/B: the context's PDP0 is the raw PML4 address (as i915 writes it) instead of address|PRESENT|RW|PAT (as xe and we do)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, ctx_mode, CTLFLAG_RW, &gCtxMode, 0, "A/B: the context descriptor's addressing mode (i915: 3 = legacy 64-bit for a 4-level VM; 0 = advanced context)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, video, CTLFLAG_RW, &gVideoWanted, 0, "list the media GT's video decode engines (gt 1)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, media_slpc, CTLFLAG_RW, &gMediaSlpc, 0, "start SLPC on the media GuC (next media load)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vcs_single, CTLFLAG_RW, &gVcsSingle, 0, "rb7o: 1 = new video queues run on their first placement only (before rb7o); 0 = every placement in the GuC's logical mask, as xe (boot-arg -intelxe_vcssingle: 1)");

@@ -3464,6 +3464,10 @@ int gPtPat = 3, gPteAe = 1;
 // ring-only job. A CAT then says batches fail on the VF whatever the address space; a completed job says the PPGTT
 // walk is the only broken part.
 int gVfGgttBatch = 0;
+// debug.intelxe.pdp_raw / ctx_mode: the two remaining context conventions the oracle and we differ on. PDP0 as i915
+// writes it (the raw PML4 address; xe and we add PRESENT|RW|PAT), and the descriptor's addressing mode (i915: 3,
+// "legacy 64-bit" for a 4-level VM; 0 is "advanced context").
+int gPdpRaw = 0, gCtxMode = 3;
 
 static int vmMap(XeVm *vm, XeBo *bo, uint64_t off, uint64_t range, uint64_t addr, uint16_t pat, uint32_t flags,
 	BindCtx *ctx, bool kernelHuge = false) {
@@ -3734,7 +3738,7 @@ static const XeEngine *engineFor(uint16_t cls, uint16_t inst) {
 // class, NVL-S and later); the GuC maps logical ids to engines with the ADS mapping table (guc_mapping_table_init).
 static void queueRegister(XeQueue *q, bool enable) {
 	const XeEngine *eng = q->eng;
-	const uint32_t desc = (q->lrcGgtt + ringSize + gGgttBase) | 1u | 3u << 3 | 1u << 8;   // absolute GGTT
+	const uint32_t desc = (q->lrcGgtt + ringSize + gGgttBase) | 1u | (uint32_t)gCtxMode << 3 | 1u << 8;   // absolute GGTT
 	uint32_t reg[12] = {0x4502, 1, q->gucId, eng->gucClass, q->logicalMask, 0, 0, 0, 0, 0, desc, 0};
 	gDev->guc(reg, 12, eng->gt);
 	if (gCtxPolicies) {
@@ -3836,8 +3840,8 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	}
 	regs[CTX_RING_START] = q->lrcGgtt + gGgttBase;   // absolute: the GuC reads it in the PF's GGTT space
 	regs[CTX_RING_CTL] = (ringSize - 0x1000) | 1;
-	regs[CTX_PDP0_UDW] = (uint32_t)(pdeOf(vm->root) >> 32);
-	regs[CTX_PDP0_LDW] = (uint32_t)pdeOf(vm->root);
+	regs[CTX_PDP0_UDW] = (uint32_t)((gPdpRaw ? vm->root : pdeOf(vm->root)) >> 32);
+	regs[CTX_PDP0_LDW] = (uint32_t)(gPdpRaw ? vm->root : pdeOf(vm->root));
 	regs[CTX_ASID] = vm->asid;
 	uint32_t n = 0;
 	ring[n++] = MI_ARB_ON_OFF | MI_ARB_ENABLE;

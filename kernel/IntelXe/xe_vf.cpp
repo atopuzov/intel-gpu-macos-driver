@@ -14,7 +14,8 @@
 // never starts the service, so this sysctl - registered by vfSurvey - is how each level is tried without a reboot.
 SYSCTL_DECL(_debug_intelxe);
 extern struct sysctl_oid sysctl__debug_intelxe;   // the node itself (SYSCTL_DECL only declares its children list)
-extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte_ae, sysctl__debug_intelxe_vf_ggtt_batch;
+extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte_ae, sysctl__debug_intelxe_vf_ggtt_batch,
+	sysctl__debug_intelxe_pdp_raw, sysctl__debug_intelxe_ctx_mode;
 static int gVfRelayLevel = 0;          // the level last asked for (read back by the sysctl)
 static IntelXe *gVfDev = nullptr;      // the VF instance the sysctl runs on (set by vfSurvey)
 static int vfRelayHandler SYSCTL_HANDLER_ARGS {
@@ -520,6 +521,8 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_pt_pat);
 		sysctl_register_oid(&sysctl__debug_intelxe_pte_ae);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_batch);
+		sysctl_register_oid(&sysctl__debug_intelxe_pdp_raw);
+		sysctl_register_oid(&sysctl__debug_intelxe_ctx_mode);
 		vfOidRegistered = true;
 	}
 	int relay = 0;
@@ -537,6 +540,8 @@ int IntelXe::vfRun(int level) {
 // stop(): the VF sysctl goes before its parent node (debug.intelxe), which start registered in the VF path too.
 void vfSysctlUnregister() {
 	if (!vfOidRegistered) return;
+	sysctl_unregister_oid(&sysctl__debug_intelxe_ctx_mode);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_pdp_raw);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ggtt_batch);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pte_ae);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pt_pat);
