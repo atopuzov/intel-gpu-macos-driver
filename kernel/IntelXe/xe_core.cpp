@@ -7645,6 +7645,21 @@ uint64_t xeEvictNow(int pid) {
 	return freed;
 }
 
+// A queue whose job did not complete: what the engine's MMU registers hold right now, which is the question the
+// LRC image cannot answer - the live PDP entries are what the context restore actually loaded (all 0: it never
+// loaded them), plus the per-engine fault register, its TLB data and the ring head/tail. say(): debug.intelxe.state.
+static void engineMmDiag(XeQueue *q, const char *why) {
+	const uint32_t b = q->eng->base;
+	const uint64_t pdp0 = (uint64_t)gDev->mmio(b + 0x274) << 32 | gDev->mmio(b + 0x270);
+	auto *regs = lrcRegs(q);
+	lrcReadPrep(q, regs, 0x200);
+	const uint32_t f = gDev->mmio(0xcec4), t0 = gDev->mmio(0xceb8), t1 = gDev->mmio(0xcebc);
+	say("%s: engine base 0x%x: live PDP0 0x%llx (context image 0x%llx); ring h 0x%x t 0x%x acthd 0x%x; "
+		"fault 0x%x (%s) tlbdata 0x%x 0x%x; ctx ctl 0x%x asid 0x%x\n", why, b, pdp0,
+		(uint64_t)regs[CTX_PDP0_UDW] << 32 | regs[CTX_PDP0_LDW], gDev->mmio(b + 0x30), gDev->mmio(b + 0x34),
+		gDev->mmio(b + 0x74), f, f & 1 ? "valid" : "not valid", t0, t1, regs[CTX_CONTEXT_CONTROL], regs[CTX_ASID]);
+}
+
 // On a failed golden run: what the queue and the engine left behind. The seqno slot says how far the job got (0
 // completed, 1 the ring's start store, 2 the context timestamp it recorded, 3 a media job's engine), the LRC's ring
 // head/tail whether the ring moved, the flush scratch whether the pre-batch invalidation completed. say():
@@ -7659,6 +7674,7 @@ static void goldenDiag(const XeQueue *q, const XeFence &f) {
 		q->cls, q->gucId, q->slot, f.gen, q->gen, f.seqno, f.gen, q->seqno, q->submitted, q->tail,
 		slotWord(q->slot, 0), slotWord(q->slot, 1), slotWord(q->slot, 2), slotWord(q->slot, 3), scratch,
 		regs[CTX_RING_HEAD], regs[CTX_RING_TAIL], gGucState[gtIdx(q->eng->gt)][q->gucId]);
+	engineMmDiag(const_cast<XeQueue *>(q), "golden mm");
 }
 
 // One class's golden recording: a job on context a, a second context b so a is switched out and saved, and a's image
@@ -7771,6 +7787,7 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	}
 	say("VF PPGTT batch in the kernel VM: %s (%d), seqno slot done %u start %u\n", err ? "FAILED" : "completed", err,
 		q ? slotWord(q->slot, 0) : 0, q ? slotWord(q->slot, 1) : 0);
+	if (err && q) engineMmDiag(q, "ppgtt batch mm");
 	if (q) queueTeardown(q);
 	if (mapped) vmUnmap(vm, va, 0x1000, &ctx);
 	boPut(bo);
