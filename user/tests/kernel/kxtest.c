@@ -62,6 +62,14 @@ static uint32_t gemVramOrSys(uint64_t size, uint32_t flags, uint16_t caching) {
 	return g.handle;
 }
 
+// CPU<->GPU hand-off: the GPU writes memory by DMA, so on a machine whose CPU caches are not coherent with it
+// (this VM) a buffer the GPU wrote must leave the CPU cache before the CPU reads it, and one the CPU wrote must
+// reach memory before the GPU reads it. clflush is unprivileged and harmless where the hardware is coherent.
+static void cpuSync(void *p, size_t n) {
+	for (size_t i = 0; i < n; i += 64) __builtin_ia32_clflush((char *)p + i);
+	__sync_synchronize();
+}
+
 static void *map(uint32_t handle, uint64_t size) {
 	struct drm_xe_gem_mmap_offset m = {.handle = handle};
 	if (xioctl(DRM_IOCTL_XE_GEM_MMAP_OFFSET, &m)) return NULL;
@@ -191,7 +199,9 @@ int main(int argc, char **argv) {
 	bb[n++] = 0xa11ce002;
 	bb[n++] = 0xa << 23;         // MI_BATCH_BUFFER_END
 	bb[n++] = 0;
-	__sync_synchronize();
+	cpuSync(bb, 0x10000);
+	cpuSync(tg, 0x1000);
+	cpuSync(vr, 0x1000);
 
 	struct drm_xe_engine_class_instance eci = {.engine_class = DRM_XE_ENGINE_CLASS_COPY};
 	struct drm_xe_exec_queue_create qc = {.width = 1, .num_placements = 1, .vm_id = vc.vm_id,
@@ -224,18 +234,22 @@ int main(int argc, char **argv) {
 	CHECK(xioctl(DRM_IOCTL_SYNCOBJ_QUERY, &qa));
 	printf("exec: binary wait %s in %llu us, timeline wait %s, timeline value %llu\n", werr ? "FAILED" : "ok",
 		(t1 - t0) / 1000, twerr ? "FAILED" : "ok", qv);
+	cpuSync(tg, 0x1000);
+	cpuSync(vr, 0x1000);
 	printf("system BO 0x%08x, VRAM BO 0x%08x -> %s\n", tg[0], vr[0],
 		tg[0] == 0xa11ce001 && vr[0] == 0xa11ce002 ? "MESA-STYLE SUBMISSION WORKS" : "unexpected");
 
 	// a second round on the same queue, timeline point 6
 	tg[0] = 0;
 	bb[3] = 0xa11ce003;
-	__sync_synchronize();
+	cpuSync(bb, 0x10000);
+	cpuSync(tg, 0x1000);
 	syncs[1].timeline_value = 6;
 	ex.num_syncs = 2;
 	CHECK(xioctl(DRM_IOCTL_XE_EXEC, &ex));
 	point = 6;
 	CHECK(xioctl(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &tw));
+	cpuSync(tg, 0x1000);
 	printf("second exec: system BO 0x%08x\n", tg[0]);
 
 	struct drm_xe_exec_queue_destroy qd = {.exec_queue_id = qc.exec_queue_id};
@@ -254,7 +268,8 @@ int main(int argc, char **argv) {
 		uint32_t tag = 0xe0000000u | round << 16 | ei.engine_class << 8 | ei.engine_instance;
 		tg[0] = 0;
 		bb[3] = tag;
-		__sync_synchronize();
+		cpuSync(bb, 0x10000);
+		cpuSync(tg, 0x1000);
 		struct drm_xe_sync s1 = {.type = DRM_XE_SYNC_TYPE_SYNCOBJ, .flags = DRM_XE_SYNC_FLAG_SIGNAL, .handle = sc.handle};
 		struct drm_xe_exec x2 = {.exec_queue_id = c2.exec_queue_id, .num_syncs = 1, .syncs = (uint64_t)(uintptr_t)&s1,
 			.address = 0x100000, .num_batch_buffer = 1};
@@ -262,6 +277,7 @@ int main(int argc, char **argv) {
 		int xerr = xioctl(DRM_IOCTL_XE_EXEC, &x2);
 		w.timeout_nsec = (int64_t)absNs(2000000000ull);
 		int werr2 = xerr ? -1 : xioctl(DRM_IOCTL_SYNCOBJ_WAIT, &w);
+		cpuSync(tg, 0x1000);
 		printf("engine class %u inst %u job %u: exec %s, wait %s in %llu us, target 0x%08x %s\n", ei.engine_class,
 			ei.engine_instance, round, xerr ? "FAILED" : "ok", werr2 ? "FAILED" : "ok", (absNs(0) - a) / 1000, tg[0],
 			tg[0] == tag ? "OK" : "WRONG");
@@ -282,19 +298,23 @@ int main(int argc, char **argv) {
 		vbb[k++] = 0x20 << 23 | 2; vbb[k++] = 0x500000; vbb[k++] = 0; vbb[k++] = 0xb0000001;
 		vbb[k++] = 0x20 << 23 | 2; vbb[k++] = 0x600000; vbb[k++] = 0; vbb[k++] = 0xb0000000;
 		vbb[k++] = 0xa << 23; vbb[k++] = 0;
-		__sync_synchronize();
+		cpuSync(vbb, 0x10000);
 		for (uint32_t e = 0; e < eng->num_engines; e += 1) {
 			struct drm_xe_engine_class_instance ei = eng->engines[e].instance;
 			struct drm_xe_exec_queue_create c3 = {.width = 1, .num_placements = 1, .vm_id = vc.vm_id,
 				.instances = (uint64_t)(uintptr_t)&ei};
 			if (xioctl(DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &c3)) continue;
 			m1[0] = m0[0] = 0;
+			cpuSync(m1, 0x1000);
+			cpuSync(m0, 0x1000);
 			struct drm_xe_sync s3 = {.type = DRM_XE_SYNC_TYPE_SYNCOBJ, .flags = DRM_XE_SYNC_FLAG_SIGNAL, .handle = sc.handle};
 			struct drm_xe_exec x3 = {.exec_queue_id = c3.exec_queue_id, .num_syncs = 1, .syncs = (uint64_t)(uintptr_t)&s3,
 				.address = 0x400000, .num_batch_buffer = 1};
 			int e3 = xioctl(DRM_IOCTL_XE_EXEC, &x3);
 			w.timeout_nsec = (int64_t)absNs(2000000000ull);
 			int w3 = e3 ? -1 : xioctl(DRM_IOCTL_SYNCOBJ_WAIT, &w);
+			cpuSync(m1, 0x1000);
+			cpuSync(m0, 0x1000);
 			printf("VRAM batch on class %u inst %u: exec %s wait %s, PAT1 target 0x%08x, PAT0 target 0x%08x\n",
 				ei.engine_class, ei.engine_instance, e3 ? "FAIL" : "ok", w3 ? "FAIL" : "ok", m1[0], m0[0]);
 			struct drm_xe_exec_queue_destroy d3 = {.exec_queue_id = c3.exec_queue_id};

@@ -5413,7 +5413,10 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 		d0, d1, (uint64_t)(d1 & 0xf) << 44 | (uint64_t)d0 << 12, f & 1 ? "" : " (whatever was last latched there)");
 	for (uint32_t i = 0; i < gNumEngines; i++) {
 		const XeEngine &e = gEngines[i];
-		if (e.gt || (e.drmClass != 0 && e.drmClass != 4)) continue;
+		// every primary-GT engine: a copy-engine CAT needs the copy engine's registers read (its batch address is
+		// the one the walk below gets), not the render engine's zeros
+		if (e.gt) continue;
+		const char *nm = e.drmClass == 0 ? "rcs" : e.drmClass == 1 ? "bcs" : e.drmClass == 4 ? "ccs" : "xcs";
 		const uint32_t b = e.base, lrca = gDev->mmioRead(b + 0x240);
 		const XeQueue *on = nullptr;
 		for (uint32_t k = 0; k < kMaxGucIds && !on; k++) {
@@ -5421,7 +5424,7 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 			if (q && !isBindQ(q) && (lrca & ~0xfffu) - q->lrcGgtt < q->lrcLen) on = q;
 		}
 		g2hLog("  %s%u h %x t %x acthd %x lrca %x (%s %d) el %x:%x mi %x esr %x eir %x ipehr %x idone %x\n",
-			e.drmClass ? "ccs" : "rcs", e.phys, gDev->mmioRead(b + 0x34), gDev->mmioRead(b + 0x30), gDev->mmioRead(b + 0x74), lrca,
+			nm, e.phys, gDev->mmioRead(b + 0x34), gDev->mmioRead(b + 0x30), gDev->mmioRead(b + 0x74), lrca,
 			on ? (on->kernel ? "kernel" : on->name) : "-", on ? (int)on->gucId : -1, gDev->mmioRead(b + 0x238), gDev->mmioRead(b + 0x234),
 			gDev->mmioRead(b + 0x9c), gDev->mmioRead(b + 0xb8), gDev->mmioRead(b + 0xb0), gDev->mmioRead(b + 0x68), gDev->mmioRead(b + 0x6c));
 		// rb8c: the faulting context's batch: RING_BBADDR (the batch the command streamer runs) and the whole ACTHD
@@ -5439,7 +5442,7 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 		const uint32_t done = seqnoOf(q->slot);
 		if ((int32_t)(done - q->submitted) >= 0 && !q->tdr) continue;
 		n++;
-		g2hLog("  q %u %s class %u: done %u started %u submitted %u guc 0x%x tdr %u%s%s\n", q->gucId,
+		g2hLog("  q %u %s class %u: done %u started %u submitted %u guc 0x%x tdr %u%s%s (slot start %u ctxTs %u)\n", q->gucId,
 			q->kernel ? "kernel" : q->name, q->cls, done, slotWord(q->slot, 1), q->submitted, gGucState[0][q->gucId], q->tdr,
 			q->banned ? " banned" : "", q->schedOffSent ? " off-sent" : "");
 	}
@@ -5487,6 +5490,31 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 	if (walked) {
 		ptWalkDump(fq->vm, bbVa & ~0xfffull, "bb");
 		if ((acthdVa >> 12) != (bbVa >> 12)) ptWalkDump(fq->vm, acthdVa & ~0xfffull, "acthd");
+		// The batch VA's binding: what that walk should end at. The leaf's address is the BO's device address at the
+		// bound offset; one that differs is a page-table bug, one that matches says the tables are right and the
+		// engine is not reading them (the CAT then comes from the access, not the content). Read racily, as the
+		// walk above.
+		const XeBinding *hit = nullptr;
+		for (uint32_t i = 0; i < fq->vm->nBinds && !hit; i++) {
+			const XeBinding &bd = fq->vm->binds[i];
+			if (bbVa >= bd.addr && bbVa < bd.addr + bd.range) hit = &bd;
+		}
+		uint64_t leaf = 0;
+		for (const PtNode *nd = fq->vm->top; nd;) {
+			const uint32_t ix = (uint32_t)((bbVa >> (12 + 9 * nd->level)) & 511);
+			const uint64_t v = nd->e[ix];
+			const PtNode *c = nd->child ? nd->child[ix] : nullptr;
+			if (c) { nd = c; continue; }
+			leaf = v & ((1ull << 52) - 1) & ~0xfffull;
+			break;
+		}
+		uint64_t dma = 0, run = 0;
+		const uint64_t boOff = hit ? hit->off + (bbVa - hit->addr) : 0;
+		const bool haveDma = hit && hit->bo && hit->bo->sys && hit->bo->dma.lookup(boOff, &dma, &run);
+		g2hLog("  bb 0x%llx: leaf pa 0x%llx; binding %s\n", bbVa, leaf, hit ? "found" : "none");
+		if (haveDma)
+			g2hLog("  bb: bo device address 0x%llx at offset 0x%llx (run 0x%llx): %s\n", dma, boOff, run,
+				dma == leaf ? "the page table holds it" : "the page table does NOT hold it");
 	}
 	ptVerifyDump(fq->vm);
 }
