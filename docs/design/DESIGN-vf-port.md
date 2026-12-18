@@ -104,6 +104,11 @@ handshake is the first exchange that can return real configuration.
   is fixed up afterwards (xe_ggtt_shift_nodes). So IntelXe's ctSetup VF branch
   must not depend on a fully initialized GGTT allocator.
 - The PF reserves 2 MB at GGTT top for legacy i915 VFs; the VF just stays below.
+- The WORKING i915 VF probe (gen12vf_ggtt_probe, our oracle) is simpler than xe's:
+  no aperture (gmadr 0, mappable_end 0), GGTT total = roundup_pow2(GUC_GGTT_TOP)
+  ("safe guess as native expects the same minimum"), PTE inserts and invalidate
+  go through the VF2PF relay (Wa_22018453856). This is the model IntelXe's VF
+  GGTT should start from: base 0, full range, relay for PTE writes/flush.
 
 ## Safety rules
 
