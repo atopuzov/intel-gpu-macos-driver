@@ -97,6 +97,13 @@ int main(int argc, char **argv) {
 	struct drm_xe_exec ex = {.exec_queue_id = qc.exec_queue_id, .num_syncs = 1, .syncs = (uint64_t)(uintptr_t)&s,
 		.address = va, .num_batch_buffer = 1};
 	const int xerr = xioctl(DRM_IOCTL_XE_EXEC, &ex);
+	// GpuProbe.kext: the LIVE engine MMU registers while the job is (or should be) on the engine - the context image
+	// only shows what the driver wrote, this shows what the restore loaded (PDP all zero: never loaded).
+	{
+		char probe[1024];
+		size_t plen = sizeof probe;
+		if (sysctlbyname("debug.gpuprobe", probe, &plen, NULL, 0) == 0 && plen) printf("gpuprobe: %s\n", probe);
+	}
 	uint32_t handles[1] = {sc.handle};
 	struct drm_syncobj_wait ww = {.handles = (uint64_t)(uintptr_t)handles, .count_handles = 1,
 		.timeout_nsec = (int64_t)absNs(1000000000ull)};
@@ -107,11 +114,6 @@ int main(int argc, char **argv) {
 		werr ? "FAILED" : "ok", w[0x100 / 4],
 		w[0x100 / 4] == 0xfeedf00d ? "PPGTT IS HONORED (the store was translated by the page tables)" :
 		"PPGTT BYPASSED (the engine used the GGTT address)");
-	{   // GpuProbe.kext: the LIVE engine MMU registers right after the run (PDP: what the restore loaded)
-		char probe[1024];
-		size_t plen = sizeof probe;
-		if (sysctlbyname("debug.gpuprobe", probe, &plen, NULL, 0) == 0 && plen) printf("gpuprobe: %s\n", probe);
-	}
 	struct drm_xe_exec_queue_destroy qd = {.exec_queue_id = qc.exec_queue_id};
 	xioctl(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &qd);
 	struct drm_xe_vm_destroy vd = {.vm_id = vc.vm_id};
