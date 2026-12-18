@@ -355,6 +355,7 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_guc_wait_ms, CTLFLAG_RW, &gVfGucWaitMs, 
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_guc_busy_ms, CTLFLAG_RW, &gVfGucBusyMs, 0, "the MMIO GuC channel's extra wait when the GuC answers BUSY, in ms");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_reset_tries, CTLFLAG_RW, &gVfResetTries, 0, "how many times the GuC VF reset is re-posted on timeout (1 = never re-post, the Windows design)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_guc_retries, CTLFLAG_RW, &gVfGucRetries, 0, "how many times an HXG RETRY reply is re-posted (i915 re-posts; the Windows driver gives up)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_reset_delay_ms, CTLFLAG_RW, &gVfResetDelayMs, 0, "how long to wait between VF reset attempts (the GuC answers RETRY while it is not ready yet), in ms");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_skip_reset, CTLFLAG_RW, &gVfSkipReset, 0, "1 = skip the one-shot VF2GUC_VF_RESET (after a guest reboot, while the VF state on the host survives, the reset may answer RETRY forever)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, video, CTLFLAG_RW, &gVideoWanted, 0, "list the media GT's video decode engines (gt 1)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, media_slpc, CTLFLAG_RW, &gMediaSlpc, 0, "start SLPC on the media GuC (next media load)");

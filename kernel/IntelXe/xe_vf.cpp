@@ -21,7 +21,7 @@ extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte
 	sysctl__debug_intelxe_batch_ggtt, sysctl__debug_intelxe_pt_flush, sysctl__debug_intelxe_golden_wait_ms,
 	sysctl__debug_intelxe_vf_retry, sysctl__debug_intelxe_vf_retry_ms, sysctl__debug_intelxe_vf_guc_wait_ms,
 	sysctl__debug_intelxe_vf_guc_busy_ms, sysctl__debug_intelxe_vf_reset_tries, sysctl__debug_intelxe_vf_guc_retries,
-	sysctl__debug_intelxe_vf_skip_reset;
+	sysctl__debug_intelxe_vf_reset_delay_ms, sysctl__debug_intelxe_vf_skip_reset;
 static int gVfRelayLevel = 0;          // the level last asked for (read back by the sysctl)
 static IntelXe *gVfDev = nullptr;      // the VF instance the sysctl runs on (set by vfSurvey)
 static int vfRelayHandler SYSCTL_HANDLER_ARGS {
@@ -76,7 +76,7 @@ uint32_t gGgttBase;
 // re-post on BUSY/RETRY while Linux re-posts) is the model: one request, a bounded wait, never a storm of re-posts.
 // The budgets are sysctls (debug.intelxe.vf_guc_wait_ms / vf_guc_busy_ms / vf_reset_tries) because a slow-to-answer
 // GuC and a wedged one look alike from here.
-int gVfGucWaitMs = 50, gVfGucBusyMs = 2000, gVfResetTries = 10, gVfGucRetries = 0;
+int gVfGucWaitMs = 50, gVfGucBusyMs = 2000, gVfResetTries = 10, gVfGucRetries = 0, gVfResetDelayMs = 200;
 // debug.intelxe.vf_skip_reset: the VF reset is a one-shot request to the PF's GuC, and after a guest reboot (the VF
 // state on the host survives it) it may answer RETRY forever while the rest of the relay is still usable. 1 skips
 // VF2GUC_VF_RESET and goes straight to the version match - try it before asking for a host reboot.
@@ -122,17 +122,20 @@ int IntelXe::vfGucReset() {
 		return 0;
 	}
 	const uint32_t req[1] = {VF2GUC_VF_RESET};
+	// Every failure is retried, the RETRY reply included: the GuC answering RETRY is alive but not ready yet (an
+	// attempt right after the VF is assigned gets it), and the reset is the one-shot the rest of the bring-up needs.
+	int err = ETIMEDOUT;
 	for (uint32_t i = 0; i < (uint32_t)gVfResetTries; i++) {
+		if (i && gVfResetDelayMs > 0) IOSleep(gVfResetDelayMs);
 		uint32_t r[4] = {};
-		const int err = vfGucMmio(req, 1, r);
+		err = vfGucMmio(req, 1, r);
 		if (!err) {
 			LOG("VF: GuC VF reset done (reply 0x%08x)", r[0]);
 			return 0;
 		}
-		if (err != ETIMEDOUT) return err;
-		LOG("VF: GuC VF reset timed out, retry %u/%d", i + 1, gVfResetTries);
+		LOG("VF: GuC VF reset not accepted (%d), retry %u/%d", err, i + 1, gVfResetTries);
 	}
-	return ETIMEDOUT;
+	return err;
 }
 
 // xe vf_handshake_with_guc: VF2GUC_MATCH_VERSION proposes the VF interface version (BRANCH/MAJOR/MINOR, ANY = 0) and
@@ -585,6 +588,7 @@ int IntelXe::vfRun(int level) {
 void vfSysctlUnregister() {
 	if (!vfOidRegistered) return;
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_skip_reset);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_delay_ms);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_guc_retries);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_tries);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_guc_busy_ms);
