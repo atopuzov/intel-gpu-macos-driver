@@ -1615,6 +1615,17 @@ void IntelXe::vfSurvey() {
 	LOG("VF survey: GUC_STATUS 0x%08x WOPCM size 0x%08x offset 0x%08x", st, ws, wo);
 	const uint32_t s0 = rd(PCODE_SCRATCH0);
 	LOG("VF survey: PCODE_SCRATCH0 0x%08x (boot status %u), GU_CNTL 0x%08x", s0, (s0 >> 1) & 7, rd(GU_CNTL));
+	// Does the VF expose the GSM/GGTT window the PTE writes go through (ggttMap uses BAR0 + 0x800000)?
+	// A read is safe; this decides whether the direct PTE path could ever work here or the relay is mandatory.
+	{
+		const IOPhysicalLength len = bar0->getLength();
+		LOG("VF survey: BAR0 length 0x%llx - GSM window at +0x800000 %s", (unsigned long long)len,
+			len >= 0x800010 ? "present" : "NOT mapped");
+		if (len >= 0x800010) {
+			volatile uint64_t *gsm = reinterpret_cast<volatile uint64_t *>(reinterpret_cast<uint8_t *>(bar0->getVirtualAddress()) + 0x800000);
+			LOG("VF survey: GGTT PTE[0] 0x%016llx PTE[1] 0x%016llx", gsm[0], gsm[1]);
+		}
+	}
 	// xe next steps need the GuC relay (VF2PF handshake, then GGTT start/size, CTXs, DBs, sched groups, paging
 	// engines) and then the integrated-memory path and MSI-X: see docs/design/DESIGN-vf-port.md.
 	LOG("VF survey: relay handshake and self-config queries NOT implemented yet (DESIGN-vf-port.md)");
