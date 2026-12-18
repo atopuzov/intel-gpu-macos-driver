@@ -5,7 +5,10 @@
 // in the BO's CPU mapping the store was translated by the page tables (PPGTT honored); if not, the engine used the
 // GGTT (the misc page content, zeros up to the MI_BATCH_BUFFER_END a GGTT-batch golden run leaves at +0x900: run one
 // first, debug.intelxe.vf_ggtt_batch=1 + vf_relay=6, so a bypass cannot run into unmapped commands).
-//   ./vfppgtt [va-hex]   default 0xb4e3e000
+//   ./vfppgtt [va-hex] [engine-class]   default 0xb4e3e000, 0 (render)
+// The RENDER engine by default: a hung copy-engine context on this VF cannot be reset by the host's PF
+// ("bcs0 reset request timed out"), which breaks the VF's FLR and forces a host GuC reload - the render engine resets
+// cleanly. Do not run these diagnostics on the copy engine unless the host is expendable.
 // Build as kxtest (user/tests/kernel/kxtest.c header).
 #include <IOKit/IOKitLib.h>
 #include <errno.h>
@@ -63,6 +66,7 @@ static void cpuSync(void *p, size_t n) {
 
 int main(int argc, char **argv) {
 	const uint64_t va = argc > 1 ? strtoull(argv[1], NULL, 0) : 0xb4e3e000;
+	const uint16_t engClass = argc > 2 ? (uint16_t)atoi(argv[2]) : 0;
 	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IntelXe"));
 	if (!svc || IOServiceOpen(svc, mach_task_self(), 0, &conn)) {
 		fprintf(stderr, "no IntelXe service\n");
@@ -83,7 +87,7 @@ int main(int argc, char **argv) {
 	w[n++] = 0xa << 23;                      // MI_BATCH_BUFFER_END
 	w[n++] = 0;
 	cpuSync(w, 0x10000);
-	struct drm_xe_engine_class_instance eci = {.engine_class = DRM_XE_ENGINE_CLASS_COPY};
+	struct drm_xe_engine_class_instance eci = {.engine_class = engClass};
 	struct drm_xe_exec_queue_create qc = {.width = 1, .num_placements = 1, .vm_id = vc.vm_id, .instances = (uint64_t)(uintptr_t)&eci};
 	CHECK(xioctl(DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &qc));
 	struct drm_syncobj_create sc = {0};
@@ -97,7 +101,8 @@ int main(int argc, char **argv) {
 		.timeout_nsec = (int64_t)absNs(1000000000ull)};
 	const int werr = xerr ? -1 : xioctl(DRM_IOCTL_SYNCOBJ_WAIT, &ww);
 	cpuSync(w, 0x10000);
-	printf("va 0x%llx: exec %s wait %s; self-store marker 0x%08x -> %s\n", (unsigned long long)va, xerr ? "FAILED" : "ok",
+	printf("va 0x%llx class %u: exec %s wait %s; self-store marker 0x%08x -> %s\n", (unsigned long long)va, engClass,
+		xerr ? "FAILED" : "ok",
 		werr ? "FAILED" : "ok", w[0x100 / 4],
 		w[0x100 / 4] == 0xfeedf00d ? "PPGTT IS HONORED (the store was translated by the page tables)" :
 		"PPGTT BYPASSED (the engine used the GGTT address)");
