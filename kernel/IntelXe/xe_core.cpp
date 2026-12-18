@@ -2269,6 +2269,20 @@ void IntelXe::gucPollGt(uint32_t gt) {
 						gGucState[g][d0] |= kSchedOff;
 						if (gTdrWait[g][d0]) watch = true;   // the job watchdog waits for it
 						if (gLrHead) kick = true;            // lrmode: a preemption cycle may be complete (lrRun)
+					} else if (d0 < kMaxGucIds && d1 && !gt) {
+						// The engine has just had this context put on it: what do its MMU registers hold NOW?
+						// The LRC image says what the driver wrote; these say what the restore actually loaded
+						// (RING_PDP0-3 at base+0x270.., ring head/tail). Engine bases are the driver's own
+						// constants, so no queue lookup is needed under this lock.
+						for (uint32_t ei = 0; ei < gNumEngines; ei++) {
+							const XeEngine &e = gEngines[ei];
+							if (e.gt) continue;
+							const uint32_t b = e.base;
+							g2hLog("sched enable guc_id %u: engine 0x%x PDP 0x%x%08x 0x%x%08x 0x%x%08x 0x%x%08x h 0x%x t 0x%x\n",
+								d0, b, gDev->mmio(b + 0x274), gDev->mmio(b + 0x270), gDev->mmio(b + 0x27c),
+								gDev->mmio(b + 0x278), gDev->mmio(b + 0x284), gDev->mmio(b + 0x280),
+								gDev->mmio(b + 0x28c), gDev->mmio(b + 0x288), gDev->mmio(b + 0x34), gDev->mmio(b + 0x30));
+						}
 					}
 					wake = true;
 					break;
