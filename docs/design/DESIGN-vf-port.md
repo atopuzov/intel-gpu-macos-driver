@@ -139,6 +139,21 @@ ack, then the normal invalidate. The ABI struct names are in i915_sriov_types.h.
 - One boot attempt per change; >= 5 minutes between restarts (real-time sleep);
   a wedge is diagnosed from the previous boot's log, not by retrying.
 
+## Confirmed on the VM (2026-12-18, IntelXe 0.1.18, live through debug.intelxe.vf_relay)
+
+- GuC VF interface: **0.1.26.0** (the GuC accepts the 1.2 proposal and reports 1.26).
+- VF/PF ABI: **1.0**, over the MMIO relay and over the CT relay.
+- Self-config: **GGTT 0xb393d000 + 0x239fa000 (569 MB)**, **8192 contexts**,
+  **36 doorbells**, tile mask 0, GMD ID 0x03118004 (graphics 12.70 rev 4), sched
+  groups disabled. KLV 0x8a0a/0x8a0b/0x8a01/0x8a02/0x8a0c fail (optional
+  tuning, not provisioned), 0x3003 fails (needs GuC 1.36).
+- Runtime fuses (the PF answers all of i915's mtl_early_regs): RPM_CONFIG0
+  0x80000014, FUSE4 0x231, MIRROR_FUSE3 0x1, PAVP_FUSE1 0x23800, EU_ENABLE 0xff
+  (8 EU), GEOMETRY_DSS 0xf, COMPUTE_DSS 0xf, CTC_MODE 4, HUC_LOAD_INFO 0,
+  GSC HECI1 FWSTS5 0xa0003. The VF is a small slice of the GPU.
+- GGTT PTE relay accepted by the PF (opcode 0x02, one PTE per message).
+- The CT comes up with relayed PTEs and the CT relay handshake round-trips.
+
 ## Implementation state (2026-12-18, IntelXe 0.1.18, kernel/IntelXe/xe_vf.cpp)
 
 Implemented, every exchange logged (`intelxe_vf_relay=1..4`):
