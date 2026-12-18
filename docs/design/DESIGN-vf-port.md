@@ -204,12 +204,15 @@ Working on the VM, confirmed live: the GuC MMIO channel, the VF/PF MMIO relay
 and the CT relay handshake, MSI-X, and system-memory page tables. The VF service
 registers in the IORegistry (no Metal claim, no `IntelXeReady`).
 
-The current blocker: at level 6, `recordGolden` creates a GuC context and submits
-a batch, but the GuC never runs it (`error 101` = `ETIME` at the wait; teardown
-cannot confirm a schedule disable). The oracle says a VF's submission init is
-mandatory (`i915 __vf_guc_init` runs `intel_guc_submission_init`, SLPC/GUCRC
-off), and xe registers contexts with CT KLVs (`XE_GUC_ACTION_REGISTER_CONTEXT`),
-not through the ADS.
+The current state: at level 6 the VF executes real GPU work - `recordGolden`
+records the render and copy golden contexts ("golden context class 0:
+recorded"). The earlier `ETIME` there was the GGTT address model: layout
+constants are VF-relative (the relay's OFFSET field is), but addresses
+programmed into hardware (context ring start and descriptor, HWS_PGA, seqno
+and scratch stores) must be absolute - they now add `gGgttBase`
+(= the GGTT start KLV). The next layer is the user-facing submission
+(contexts and doorbells from the PF's count, VM_BIND, `up`), then the
+XGDR-equivalent relay, then IntelVirtualFB.
 
 How to look:
 
