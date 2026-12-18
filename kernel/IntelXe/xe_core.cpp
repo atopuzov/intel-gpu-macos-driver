@@ -2107,8 +2107,10 @@ int IntelXe::bringUp() {
 	if (gUsm && gUmDpa && gUmDpa < vramEnd) vramEnd = gUmDpa;
 	vramVisible = bar2->getLength() < vramEnd ? bar2->getLength() & ~0xffffull : vramEnd;
 	say("BAR2 window %llu MB, VRAM for BOs %llu MB\n", vramVisible >> 20, vramEnd >> 20);
-	wr(0x4194, rd(0x4194) | 1u << 6);   // Wa_16023588340: XE2_GAMREQSTRM_CTRL CG_DIS_CNTLBUS
-	wr(0xb194 + 3 * 8, 0xf);             //                 XEHPC_L3CLOS_MASK(3)
+	if (gXePlat->graphicsVerx100 >= 2000) {   // Xe2 only (Wa_16023588340 is a Xe2 workaround)
+		wr(0x4194, rd(0x4194) | 1u << 6);   // Wa_16023588340: XE2_GAMREQSTRM_CTRL CG_DIS_CNTLBUS
+		wr(0xb194 + 3 * 8, 0xf);             //                 XEHPC_L3CLOS_MASK(3)
+	}
 	fuseInfoInit();
 	pcStart();
 	forcewake(false);
@@ -3426,7 +3428,8 @@ static XeVm *vmCreate(uint32_t asid, bool scratch = true) {
 	vm->bindTl.last = {{0, ~0u, 0, 0}, {0, ~0u, 0, 0}};
 	vm->bindTl.id = bindTlId();
 	vm->scratch = scratch;
-	if (!(vm->top = ptNodeNew((int)gPtRootLevel, 0, scratch))) {
+	const int rootLevel = gPtRootLevel ? gPtRootLevel : (int)gXePlat->vmMaxLevel;   // xe_vm.c: the root at vm_max_level
+	if (!(vm->top = ptNodeNew(rootLevel, 0, scratch))) {
 		vmFreeNow(vm);
 		return nullptr;
 	}
@@ -3479,7 +3482,7 @@ int gPdpRaw = 1, gCtxMode = 3;
 // a golden image is copied), FORCE_RESTORE in the descriptor at submission (lrc_update_regs returns
 // lrc_descriptor(ce) | CTX_DESC_FORCE_RESTORE - the engine restores the context, PDP included, whatever
 // CONTEXT_CONTROL says), CTX_ASID never written, and a PML4 root (our level 3: level 4 is the PML5 index).
-int gCtxRestore = 0, gAsidWrite = 0, gForceRestore = 1, gPtRootLevel = 3;
+int gCtxRestore = 0, gAsidWrite = 0, gForceRestore = 1, gPtRootLevel = 0;   // 0: the platform's vmMaxLevel
 // debug.intelxe.batch_ggtt / pt_flush / golden_wait_ms / vf_retry: live levers for the remaining questions.
 // batch_ggtt: every batch is emitted with MI_BATCH_BUFFER_START in GGTT mode (bit 8 clear), the identity-GGTT
 // design's core instruction, so a user batch at a GGTT-window VA can be tried without a rebuild. pt_flush: the

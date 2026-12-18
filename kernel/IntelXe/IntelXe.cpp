@@ -1890,6 +1890,18 @@ void IntelXe::gucStatus(uint32_t gt) {
 // The media GT takes the same tables as plain registers at +0x380000 (xe2_pat_ops program_media = program_pat with
 // pat_media_pta = xe2_pat_pta on dGFX; regs_are_mcr false for media < 20, uc_index 3).
 void IntelXe::programPatMocs(uint32_t gt) {
+	// The platform's tables (xe_pat.c, xe_mocs.c): Xe2 and Xe_LPG use the SAME register bits for different
+	// meanings, so a table is never shared between them. Xe_LPG (xelpg_pat_table): 5 entries, L4 policy 3:2
+	// (0 WB, 1 WT, 3 UC), coherency 1:0; (mtl_mocs_desc): 16 entries, IG_PAT 8, L3 policy 5:4, L3 lookup 7,
+	// L3 global 6, L4 policy 3:2, unused entries = index 1.
+	if (gXePlat->graphicsVerx100 < 2000) {   // Xe_LPG / Xe_HPG-class
+		static const uint32_t pat[5] = {0x0, 0x4, 0xc, 0x2, 0x3};
+		for (int i = 0; i < 5; i++) wr(gt + patReg(i), pat[i]);
+		static const uint32_t mocs[16] = {0x0b0, 0x1b0, 0x190, 0x19c, 0x1d0, 0x1dc, 0x110, 0x11c,
+			0x150, 0x15c, 0x1b0, 0x1b0, 0x1b0, 0x1b0, 0x1b4, 0x150};
+		for (int i = 0; i < 16; i++) wr(gt + GLOBAL_MOCS0 + i * 4, mocs[i]);
+		return;
+	}
 	#define XE2_PAT(np, comp, clos, l3, l4, coh) ((np) << 10 | (comp) << 9 | (clos) << 6 | (l3) << 4 | (l4) << 2 | (coh))
 	static const uint32_t pat[28] = {
 		XE2_PAT(0, 0, 0, 0, 3, 0), XE2_PAT(0, 0, 0, 0, 3, 2), XE2_PAT(0, 0, 0, 0, 3, 3), XE2_PAT(0, 0, 0, 3, 3, 0),
