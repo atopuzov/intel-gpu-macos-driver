@@ -1130,6 +1130,7 @@ bool IntelXe::start(IOService *provider) {
 		// on a VF: its forcewake/GuC/memory init can wedge the firmware.
 		LOG("8086:%04x (%s): SR-IOV VF detected - the VF bring-up path is not implemented yet, not starting", id, plat->name);
 		setProperty("IntelXeVfDetected", kOSBooleanTrue);
+		vfSurvey();
 		return false;
 	}
 	if (!fwIs(plat->gucFw, kGucFwName) || !fwIs(plat->hucFw, kHucFwName)) {
@@ -1601,6 +1602,22 @@ bool IntelXe::mapBar0() {
 		return false;
 	}
 	return true;
+}
+
+// Read-only VF survey, in the order of xe_gt_sriov_vf_query_config: what the PF provisioned, as far as it is safe
+// to read without the GuC relay. Every value is logged - on a VF most configuration lives behind the relay, not in
+// MMIO, so the log says what was read and what still needs the relay.
+void IntelXe::vfSurvey() {
+	const uint32_t g = rd(GMD_ID), m = rd(MEDIA_GT_GSI_OFFSET + GMD_ID);
+	LOG("VF survey: GMD_ID 0x%08x (graphics %u.%02u rev %u), media 0x%08x", g, g >> 22, (g >> 14) & 0xff, g & 0x3f, m);
+	LOG("VF survey: GSMBASE 0x%08x%08x DSMBASE 0x%08x%08x", rd(GSMBASE + 4), rd(GSMBASE), rd(DSMBASE + 4), rd(DSMBASE));
+	const uint32_t st = rd(GUC_STATUS), ws = rd(GUC_WOPCM_SIZE), wo = rd(DMA_GUC_WOPCM_OFFSET);
+	LOG("VF survey: GUC_STATUS 0x%08x WOPCM size 0x%08x offset 0x%08x", st, ws, wo);
+	const uint32_t s0 = rd(PCODE_SCRATCH0);
+	LOG("VF survey: PCODE_SCRATCH0 0x%08x (boot status %u), GU_CNTL 0x%08x", s0, (s0 >> 1) & 7, rd(GU_CNTL));
+	// xe next steps need the GuC relay (VF2PF handshake, then GGTT start/size, CTXs, DBs, sched groups, paging
+	// engines) and then the integrated-memory path and MSI-X: see docs/design/DESIGN-vf-port.md.
+	LOG("VF survey: relay handshake and self-config queries NOT implemented yet (DESIGN-vf-port.md)");
 }
 
 int IntelXe::probe() {
