@@ -779,6 +779,7 @@ static void vmKernAdd(XeVm *vm, const XeFence &f) {
 // candidate, and one physical range for the CPU map), any blocks otherwise.
 // contiguous: one physical run wherever it goes (scan-out: NMXAccel's pin gives the display one DPA range).
 static bool vramAllocBo(XeBo *bo, uint64_t size, bool visible, bool contiguous = false) {
+	if (!xePlatformBar2IsVram(gXePlat)) return false;   // integrated (a VF): no VRAM of our own, BOs go to system memory
 	VBlock *bl = nullptr;
 	bool hi = false;
 	IOLockLock(gResLock);
@@ -2133,9 +2134,12 @@ int IntelXe::vfDeviceInit() {
 	recordGolden();
 	if (gIrqWanted && !irqOn && !irqInit()) say("VF device init: no MSI interrupt\n");
 	if (irqOn) irqGtEnable();
-	say("VF device init done: GGTT window 0x%llx+0x%llx, page tables in system memory, %s; submission not implemented\n",
+	// The VF is functionally up: its GuC runs our contexts (the golden records above), its page tables are system
+	// memory and its GGTT is the PF's window with relayed PTEs. The first client ioctl is the next thing to test.
+	up = true;
+	say("VF device init done: GGTT window 0x%llx+0x%llx, page tables in system memory, %s; device up\n",
 		(unsigned long long)vfGgttStart, (unsigned long long)vfGgttSize, irqOn ? "MSI-X on" : "no MSI");
-	return ENODEV;   // not up: the next layer is the context/submission setup
+	return 0;
 }
 
 // ─── G2H (xe_guc_ct.c g2h_read / parse_g2h_msg / process_g2h_msg) ─────────────────────────────────────────────────
