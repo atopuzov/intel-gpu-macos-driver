@@ -7654,7 +7654,7 @@ static int goldenClass(XeVm *vm, const XeEngine &e, const uint32_t *svg, uint32_
 	if (!err) {
 		stage = "submit a";
 		uint64_t batch = 0;
-		if (gVfGgttBatch) {   // a GGTT batch (MI_BATCH_BUFFER_END) in the misc page: batches themselves vs the PPGTT walk
+		if (gVfGgttBatch == 1) {   // a GGTT batch (MI_BATCH_BUFFER_END) in the misc page: batches themselves vs the PPGTT walk
 			auto *m = reinterpret_cast<uint32_t *>(gDev->miscBytes() + targetOff + 0x900);
 			m[0] = 0xa << 23;
 			m[1] = 0;
@@ -7713,12 +7713,57 @@ static int goldenClass(XeVm *vm, const XeEngine &e, const uint32_t *svg, uint32_
 	return err;
 }
 
+// VF diagnostic (debug.intelxe.vf_ggtt_batch 2): a batch in the KERNEL VM's own PPGTT - a system BO bound by
+// IntelXe's normal bind path into the fresh kernel VM, executed by a kernel queue. Completed: the VF's PPGTT walk
+// works and a user VM's setup is what fails. CAT: the walk is broken for every VM on the VF.
+static int vfPpgttBatchTest(XeVm *vm) {
+	auto *bo = static_cast<XeBo *>(IOMallocZero(sizeof(XeBo)));
+	IOBufferMemoryDescriptor *m = gDev->allocSys(0x1000, false);
+	if (!bo || !m) {
+		if (m) m->release();
+		if (bo) IOFree(bo, sizeof(*bo));
+		return ENOMEM;
+	}
+	bo->refs = 1;
+	bo->size = 0x1000;
+	bo->sys = m;
+	OSAddAtomic64(0x1000, const_cast<SInt64 *>(&gSysUsed));
+	int err = bo->dma.map(m) ? 0 : ENOMEM;
+	auto *w = static_cast<uint32_t *>(m->getBytesNoCopy());
+	w[0] = 0xa << 23;   // MI_BATCH_BUFFER_END
+	w[1] = 0;
+	flushRange(w, 8);
+	const uint64_t va = 0x100000;
+	BindCtx ctx = {};
+	ctx.clear = {0, ~0u, 0, 0};
+	XeQueue *q = nullptr;
+	XeFence f {};
+	bool mapped = false;
+	if (!err) err = vmMap(vm, bo, 0, 0x1000, va, 2, 0, &ctx, true), mapped = !err;
+	if (!err) {
+		OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&vm->ptGen));   // the queue's first batch invalidates its TLB
+		err = queueCreate(vm, 0, 0, &q);
+	}
+	if (!err) {
+		err = queueSubmitKernel(q, va, &f);
+		if (!err) err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(f); });
+		if (!err && q->banned) err = EIO;   // the ban completed the fence, not the job
+	}
+	say("VF PPGTT batch in the kernel VM: %s (%d), seqno slot done %u start %u\n", err ? "FAILED" : "completed", err,
+		q ? slotWord(q->slot, 0) : 0, q ? slotWord(q->slot, 1) : 0);
+	if (q) queueTeardown(q);
+	if (mapped) vmUnmap(vm, va, 0x1000, &ctx);
+	boPut(bo);
+	return err;
+}
+
 // xe_gt_record_default_lrcs: per engine class run a job on one context, switch to a second context so the first is
 // saved, and keep its image (PPHWSP + context registers) as the class's golden context, where the ADS already points
 // (guc_golden_lrc_populate). The render context carries our LRC workarounds from its ring prologue.
 static int recordGolden() {
 	XeVm *vm = vmCreate(0xffff0);
 	if (!vm) return ENOMEM;
+	if (gVfGgttBatch == 2) vfPpgttBatchTest(vm);   // the VF's PPGTT walk in the kernel VM (diagnostic, its own result logged)
 	int err = 0;
 	bool done[5] = {};
 	for (uint32_t i = 0; i < gNumEngines && !err; i++) {
