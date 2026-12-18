@@ -57,6 +57,10 @@ The LMEM query is DGFX-only (an integrated ARL VF skips it, as xe does).
 B1. GuC VF bring-up: use the preloaded GuC (no firmware upload - the oracle
     i915 `__vf_guc_init` does CT+submission only), open the VF relay channel,
     run the VF2PF handshake (major/minor ABI), and read the GuC version.
+    The oracle's VF GuC init in full (intel_guc.c __vf_guc_init): CT init,
+    submission init, then SLPC supported/selected = false and GUCRC off -
+    the PF owns power management. IntelXe equivalents: the GuC/CT setup in
+    xe_core.cpp (find its CT rings and HXG send path for the branch).
 B2. Self-config queries over the relay: GGTT start/size, contexts,
     doorbells, sched groups, paging engines - log every value.
 B3. Integrated memory path for the VF: GSM-only setup, skipping VRAM/BAR2.
