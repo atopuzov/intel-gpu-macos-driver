@@ -2013,6 +2013,12 @@ void IntelXe::pcStart() {
 // ─── bring-up: engine state, GuC with the copy class, CT, VRAM and the shared pages (gDevLock) ──────────────────
 int IntelXe::bringUp() {
 	if (up) return 0;
+	// A VF never runs the PF bring-up: its GuC is the PF's (preloaded), it has no VRAM of its own and no
+	// forcewake. The VF path is driven from debug.intelxe.vf_relay (xe_vf.cpp) until it owns a start path.
+	if (gIsVf) {
+		say("bring-up: SR-IOV VF - use debug.intelxe.vf_relay (xe_vf.cpp), the PF path is not run\n");
+		return ENODEV;
+	}
 	// lnl: everything below places objects in VRAM through BAR2 (BOs, page tables, LRCs, the UM queues, the display's
 	// buffers). BAR2 is VRAM only on a discrete part; on an integrated one from 12.70 it is the LMEMBAR (GSM, then the
 	// stolen DSM), and the integrated memory path does not exist yet (docs/design/DESIGN-lunar-lake.md). start refuses

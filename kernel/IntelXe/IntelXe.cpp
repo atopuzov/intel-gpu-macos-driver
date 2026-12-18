@@ -1125,13 +1125,12 @@ bool IntelXe::start(IOService *provider) {
 			plat->missing);
 	}
 	if (gIsVf) {
-		// milestone A: the VF is detected and named; the VF bring-up (mailbox, memory regions, GGTT, GuC relay,
-		// interrupts - xe-sriov / i915-sriov as the oracle) is not implemented yet. Never run the PF-only path
-		// on a VF: its forcewake/GuC/memory init can wedge the firmware.
-		LOG("8086:%04x (%s): SR-IOV VF detected - the VF bring-up path is not implemented yet, not starting", id, plat->name);
+		// A VF never runs the PF-only bring-up (forcewake, GuC upload, memory init can wedge the PF's firmware).
+		// The service is still registered - the VF bring-up is driven by debug.intelxe.vf_relay (xe_vf.cpp) -
+		// but the GPU is not claimed for Metal and IntelXeReady is not set until that bring-up starts the driver.
+		LOG("8086:%04x (%s): SR-IOV VF - PF-only bring-up skipped, debug.intelxe.vf_relay drives the VF path", id, plat->name);
 		setProperty("IntelXeVfDetected", kOSBooleanTrue);
 		vfSurvey();
-		return false;
 	}
 	if (!fwIs(plat->gucFw, kGucFwName) || !fwIs(plat->hucFw, kHucFwName)) {
 		LOG("8086:%04x (%s): built-in firmware %s, %s; the platform needs %s, %s", id, plat->name, kGucFwName, kHucFwName,
@@ -1159,7 +1158,7 @@ bool IntelXe::start(IOService *provider) {
 	if (plat->maxGtPerTile < 2) gVideoWanted = 0;
 	pci->retain();
 	gDev = this;
-	sysctl_register_oid(&sysctl__debug_intelxe);
+	if (!gIsVf) sysctl_register_oid(&sysctl__debug_intelxe);   // a VF registered it in vfSurvey (with vf_relay)
 	sysctl_register_oid(&sysctl__debug_intelxe_step);
 	sysctl_register_oid(&sysctl__debug_intelxe_state);
 	if (!gGuardLock) gGuardLock = IOSimpleLockAlloc();
@@ -1236,7 +1235,7 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_dump);
 	xeAspmRegister(true);   // debug.intelxe.aspm, aspm_l1 (xe_aspm.cpp)
 	INTELXE_PM_OIDS(INTELXE_REG_OID)
-	publishVram();   // VRAM size for System Information (again after the bring-up)
+	publishVram();   // VRAM size for System Information (again after the bring-up); a VF has none of its own
 	// The GPU's name in About This Mac / System Information comes from the PCI device's "model" (data, NUL included,
 	// as OpenCore DeviceProperties set it); without one the display section was titled "#display".
 	// One name per device id: data/platforms.json "supported" "model" (tools/parity/devices.py checks that this file
@@ -1281,7 +1280,9 @@ bool IntelXe::start(IOService *provider) {
 	gDmaMapper = IOMapper::copyMapperForDevice(pci);
 	pcieExtTags(true);   // before the bring-up's first DMA (GuC load)
 	pwrLock = IORecursiveLockAlloc();
-	if (!intelxeBootArg("IntelXe", "-intelxe_lazy", dummy, sizeof(dummy))) bringUpAsync();
+	if (gIsVf) {
+		// No PF bring-up thread on a VF: nothing to bring up until the VF path (debug.intelxe.vf_relay) does.
+	} else if (!intelxeBootArg("IntelXe", "-intelxe_lazy", dummy, sizeof(dummy))) bringUpAsync();
 	else if ((guardCall = thread_call_allocate_with_options([](thread_call_param_t p0, thread_call_param_t) {
 		auto *d = static_cast<IntelXe *>(p0);   // no bring-up thread: the boot guard on its own
 		if (OSDictionary *m = IOService::serviceMatching("IODTNVRAM")) {
@@ -1295,7 +1296,8 @@ bool IntelXe::start(IOService *provider) {
 	// NMXAccel (nullmoth's IOGraphicsAccelerator2 for AMD/Intel, src/nullmoth) starts only on a device its GPU driver
 	// has claimed: mark the PCI device and re-run matching on it. The Metal plugin behind NMXAccel reaches the GPU
 	// through Mesa ANV and our user client; the GPU is brought up on its first ioctl. -intelxe_nometal leaves it unclaimed.
-	if (!intelxeBootArg("IntelXe", "-intelxe_nometal", dummy, sizeof(dummy))) {
+	// A VF claims nothing until its bring-up starts the driver (the GPU is not usable yet).
+	if (!gIsVf && !intelxeBootArg("IntelXe", "-intelxe_nometal", dummy, sizeof(dummy))) {
 		pci->setProperty("nmxgpu-claimed", kOSBooleanTrue);
 		pci->registerService();
 	}
@@ -1337,6 +1339,7 @@ void IntelXe::stop(IOService *provider) {
 	if (gFwHold && bar0) { fwHold(false); gFwHold = 0; }
 	irqTeardown();   // while BAR0 is still mapped: the tile master enable is cleared before the handler goes
 	xeAspmRegister(false);
+	vfSysctlUnregister();   // the VF path's debug.intelxe.vf_relay, before its parent node goes
 	sysctl_unregister_oid(&sysctl__debug_intelxe_dump);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_display_irqs);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_surfvram_wsfull);

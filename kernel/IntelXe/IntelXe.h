@@ -396,6 +396,8 @@ extern int gNonpriv;
 // IntelXeFB's display interrupt handler. Order and the rest: xe_core.cpp.
 extern IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock;
 extern int gIrqWanted;
+extern bool gIsVf;          // SR-IOV VF detected at probe (VF_CAP): the PF-only bring-up never runs (xe_vf.cpp)
+void vfSysctlUnregister();   // xe_vf.cpp: drops debug.intelxe.vf_relay (stop, before its parent node)
 // debug.intelxe.stats
 struct IntelXeStats {
 	uint32_t irqs, gtIrqs, displayIrqs, g2h[2], h2gFailed, h2gFull, fallbackWakes, rescued, jobsDirect, jobsDeferred,

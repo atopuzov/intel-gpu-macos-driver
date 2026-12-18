@@ -12,6 +12,7 @@
 // debug.intelxe.vf_relay: run the VF bring-up at a level on demand (sudo sysctl debug.intelxe.vf_relay=4). The VF path
 // never starts the service, so this sysctl - registered by vfSurvey - is how each level is tried without a reboot.
 SYSCTL_DECL(_debug_intelxe);
+extern struct sysctl_oid sysctl__debug_intelxe;   // the node itself (SYSCTL_DECL only declares its children list)
 static int gVfRelayLevel = 0;          // the level last asked for (read back by the sysctl)
 static IntelXe *gVfDev = nullptr;      // the VF instance the sysctl runs on (set by vfSurvey)
 static int vfRelayHandler SYSCTL_HANDLER_ARGS {
@@ -458,6 +459,9 @@ void IntelXe::vfSurvey() {
 	// starts the service, so debug.intelxe is the only trigger).
 	gVfDev = this;
 	if (!vfOidRegistered) {
+		// The parent node too: the VF path returns before start() registers it, and a child under an
+		// unregistered parent is invisible to sysctl.
+		sysctl_register_oid(&sysctl__debug_intelxe);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_relay);
 		vfOidRegistered = true;
 	}
@@ -471,4 +475,12 @@ void IntelXe::vfSurvey() {
 // The public entry the debug.intelxe.vf_relay handler uses (vfRelayHandler above).
 int IntelXe::vfRun(int level) {
 	return vfBringup(level);
+}
+
+// stop(): the VF sysctl goes before its parent node (debug.intelxe), which start registered in the VF path too.
+void vfSysctlUnregister() {
+	if (!vfOidRegistered) return;
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_relay);
+	vfOidRegistered = false;
+	gVfDev = nullptr;
 }
