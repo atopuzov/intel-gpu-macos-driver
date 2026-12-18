@@ -3426,7 +3426,7 @@ static XeVm *vmCreate(uint32_t asid, bool scratch = true) {
 	vm->bindTl.last = {{0, ~0u, 0, 0}, {0, ~0u, 0, 0}};
 	vm->bindTl.id = bindTlId();
 	vm->scratch = scratch;
-	if (!(vm->top = ptNodeNew(4, 0, scratch))) {
+	if (!(vm->top = ptNodeNew((int)gPtRootLevel, 0, scratch))) {
 		vmFreeNow(vm);
 		return nullptr;
 	}
@@ -3468,6 +3468,13 @@ int gVfGgttBatch = 0;
 // writes it (the raw PML4 address; xe and we add PRESENT|RW|PAT), and the descriptor's addressing mode (i915: 3,
 // "legacy 64-bit" for a 4-level VM; 0 is "advanced context").
 int gPdpRaw = 0, gCtxMode = 3;
+// debug.intelxe.ctx_restore / asid_write / force_restore / pt_root_level: the remaining context conventions the
+// subagent's oracle diff ranked (logs/subagent-ppgtt-diff-2026-12-18.md section 10). ctx_restore 0: the empty image's
+// CONTEXT_CONTROL has CTX_CTRL_ENGINE_CTX_RESTORE_INHIBIT set (as before); 1: i915's normal value (restore enabled,
+// 0x00090008). asid_write 0: CTX_ASID left 0 (xe writes it only where has_asid - not Xe_LPG). force_restore: the
+// descriptor's FORCE_RESTORE bit (i915 sets it on every submission). pt_root_level: the PPGTT root level (4 as
+// before; 3 = the platform's vmMaxLevel, xe's xe_vm.c root level on Xe_LPG).
+int gCtxRestore = 0, gAsidWrite = 1, gForceRestore = 0, gPtRootLevel = 4;
 
 static int vmMap(XeVm *vm, XeBo *bo, uint64_t off, uint64_t range, uint64_t addr, uint16_t pat, uint32_t flags,
 	BindCtx *ctx, bool kernelHuge = false) {
@@ -3738,7 +3745,8 @@ static const XeEngine *engineFor(uint16_t cls, uint16_t inst) {
 // class, NVL-S and later); the GuC maps logical ids to engines with the ADS mapping table (guc_mapping_table_init).
 static void queueRegister(XeQueue *q, bool enable) {
 	const XeEngine *eng = q->eng;
-	const uint32_t desc = (q->lrcGgtt + ringSize + gGgttBase) | 1u | (uint32_t)gCtxMode << 3 | 1u << 8;   // absolute GGTT
+	const uint32_t desc = (q->lrcGgtt + ringSize + gGgttBase) | 1u | (uint32_t)gCtxMode << 3 | 1u << 8 |
+		(gForceRestore ? 1u << 2 : 0);   // absolute GGTT
 	uint32_t reg[12] = {0x4502, 1, q->gucId, eng->gucClass, q->logicalMask, 0, 0, 0, 0, 0, desc, 0};
 	gDev->guc(reg, 12, eng->gt);
 	if (gCtxPolicies) {
@@ -3836,13 +3844,13 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	} else {
 		lrcSetOffsets(regs, eng->drmClass == 0 ? xe2_rcs_offsets : eng->drmClass == 1 ? xe2_bcs_offsets : xe2_xcs_offsets,
 			eng->base);
-		regs[CTX_CONTEXT_CONTROL] = kXeCtxCtrlEmpty;
+		regs[CTX_CONTEXT_CONTROL] = gCtxRestore ? 0x00090008u : kXeCtxCtrlEmpty;
 	}
 	regs[CTX_RING_START] = q->lrcGgtt + gGgttBase;   // absolute: the GuC reads it in the PF's GGTT space
 	regs[CTX_RING_CTL] = (ringSize - 0x1000) | 1;
 	regs[CTX_PDP0_UDW] = (uint32_t)((gPdpRaw ? vm->root : pdeOf(vm->root)) >> 32);
 	regs[CTX_PDP0_LDW] = (uint32_t)(gPdpRaw ? vm->root : pdeOf(vm->root));
-	regs[CTX_ASID] = vm->asid;
+	regs[CTX_ASID] = gAsidWrite ? vm->asid : 0;
 	uint32_t n = 0;
 	ring[n++] = MI_ARB_ON_OFF | MI_ARB_ENABLE;
 	if (eng->drmClass == 0) {

@@ -341,6 +341,10 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, pte_ae, CTLFLAG_RW, &gPteAe, 0, "A/B: 1 = e
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_batch, CTLFLAG_RW, &gVfGgttBatch, 0, "A/B: the golden recording's job executes a tiny batch through the GGTT instead of a ring-only job (is the batch or the PPGTT walk what CATs?)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pdp_raw, CTLFLAG_RW, &gPdpRaw, 0, "A/B: the context's PDP0 is the raw PML4 address (as i915 writes it) instead of address|PRESENT|RW|PAT (as xe and we do)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, ctx_mode, CTLFLAG_RW, &gCtxMode, 0, "A/B: the context descriptor's addressing mode (i915: 3 = legacy 64-bit for a 4-level VM; 0 = advanced context)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, ctx_restore, CTLFLAG_RW, &gCtxRestore, 0, "A/B: the empty image's CONTEXT_CONTROL: 0 = restore inhibited (as before), 1 = i915's normal 0x00090008 (restore enabled, PDP/ASID loaded at switch-in)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, asid_write, CTLFLAG_RW, &gAsidWrite, 0, "A/B: 1 = CTX_ASID is the VM's ASID (as before); 0 = 0 (xe writes it only where has_asid, not on Xe_LPG)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, force_restore, CTLFLAG_RW, &gForceRestore, 0, "A/B: 1 = the context descriptor gets FORCE_RESTORE (bit 2), as i915 sets it on every submission");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, pt_root_level, CTLFLAG_RW, &gPtRootLevel, 0, "A/B: the PPGTT root level: 4 as before, 3 = the platform's vmMaxLevel (xe's root level on Xe_LPG)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, video, CTLFLAG_RW, &gVideoWanted, 0, "list the media GT's video decode engines (gt 1)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, media_slpc, CTLFLAG_RW, &gMediaSlpc, 0, "start SLPC on the media GuC (next media load)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vcs_single, CTLFLAG_RW, &gVcsSingle, 0, "rb7o: 1 = new video queues run on their first placement only (before rb7o); 0 = every placement in the GuC's logical mask, as xe (boot-arg -intelxe_vcssingle: 1)");
