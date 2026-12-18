@@ -7659,8 +7659,9 @@ static int goldenClass(XeVm *vm, const XeEngine &e, const uint32_t *svg, uint32_
 			m[0] = 0xa << 23;
 			m[1] = 0;
 			flushRange(m, 8);
-			batch = miscG + targetOff + 0x900;
-			say("golden context class %u: executing a GGTT batch at 0x%x\n", e.drmClass, targetOff + 0x900);
+			// Absolute (window base + layout offset): what the engine sees, as for every hardware address on a VF.
+			batch = (uint64_t)gGgttBase + miscG + targetOff + 0x900;
+			say("golden context class %u: executing a GGTT batch at 0x%llx\n", e.drmClass, batch);
 		}
 		err = queueSubmitKernel(a, batch, &fa, nSvg ? svg : nullptr, nSvg);
 	}

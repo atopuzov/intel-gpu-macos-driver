@@ -96,6 +96,9 @@ static uint64_t absNs(uint64_t fromNow) {
 }
 
 int main(int argc, char **argv) {
+	// A numeric first argument moves the batch BO (and the execs that run it) to that VA: a VA whose page-table
+	// walk indices are all nonzero exercises different tables than 0x100000, whose indices are 0 at levels 1-4.
+	const uint64_t batchVa = argc > 1 && strcmp(argv[1], "load") ? strtoull(argv[1], NULL, 0) : 0x100000;
 	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IntelXe"));
 	if (!svc || IOServiceOpen(svc, mach_task_self(), 0, &conn)) {
 		fprintf(stderr, "no IntelXe service\n");
@@ -182,7 +185,7 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "map failed\n");
 		return 1;
 	}
-	CHECK(bind(vc.vm_id, batch, 0x100000, 0x10000, 2));
+	CHECK(bind(vc.vm_id, batch, batchVa, 0x10000, 2));
 	CHECK(bind(vc.vm_id, target, 0x200000, 0x1000, 2));
 	CHECK(bind(vc.vm_id, vbo, 0x300000, 0x10000, 3));
 
@@ -216,7 +219,7 @@ int main(int argc, char **argv) {
 		{.type = DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ, .flags = DRM_XE_SYNC_FLAG_SIGNAL, .handle = tl.handle, .timeline_value = 5},
 	};
 	struct drm_xe_exec ex = {.exec_queue_id = qc.exec_queue_id, .num_syncs = 2, .syncs = (uint64_t)(uintptr_t)syncs,
-		.address = 0x100000, .num_batch_buffer = 1};
+		.address = batchVa, .num_batch_buffer = 1};
 	uint64_t t0 = absNs(0);
 	CHECK(xioctl(DRM_IOCTL_XE_EXEC, &ex));
 	uint32_t handles[1] = {sc.handle};
@@ -272,7 +275,7 @@ int main(int argc, char **argv) {
 		cpuSync(tg, 0x1000);
 		struct drm_xe_sync s1 = {.type = DRM_XE_SYNC_TYPE_SYNCOBJ, .flags = DRM_XE_SYNC_FLAG_SIGNAL, .handle = sc.handle};
 		struct drm_xe_exec x2 = {.exec_queue_id = c2.exec_queue_id, .num_syncs = 1, .syncs = (uint64_t)(uintptr_t)&s1,
-			.address = 0x100000, .num_batch_buffer = 1};
+			.address = batchVa, .num_batch_buffer = 1};
 		uint64_t a = absNs(0);
 		int xerr = xioctl(DRM_IOCTL_XE_EXEC, &x2);
 		w.timeout_nsec = (int64_t)absNs(2000000000ull);
