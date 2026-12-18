@@ -336,6 +336,8 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, usm, CTLFLAG_RD, &gUsm, 0, "rb7j: GuC page 
 SYSCTL_INT(_debug_intelxe, OID_AUTO, lrc_vram, CTLFLAG_RW, &gLrcVram, 0, "new exec queues: LRC and ring in VRAM (xe_lrc_init XE_BO_FLAG_VRAM_IF_DGFX); 0 = system memory as before rb7");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, rc_yield, CTLFLAG_RW, &gRcYield, 0, "GuC render/compute yield policy (Linux: 80 ms, 20% to CCS) at the next GuC load or GT reset; 0 = not sent");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, job_timeout_ms, CTLFLAG_RW, &gJobTimeoutMs, 0, "job watchdog: ban a queue whose oldest job has not completed for this long; 0 = off");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, pt_pat, CTLFLAG_RW, &gPtPat, 0, "A/B: PAT index of page-table entries (3 = uncached as i915, 0 = WB as Linux xe); new binds and contexts take it");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, pte_ae, CTLFLAG_RW, &gPteAe, 0, "A/B: 1 = every leaf PTE gets AE (device atomics) as before; 0 = without it (Linux sets it only for atomics-capable VMAs)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, video, CTLFLAG_RW, &gVideoWanted, 0, "list the media GT's video decode engines (gt 1)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, media_slpc, CTLFLAG_RW, &gMediaSlpc, 0, "start SLPC on the media GuC (next media load)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vcs_single, CTLFLAG_RW, &gVcsSingle, 0, "rb7o: 1 = new video queues run on their first placement only (before rb7o); 0 = every placement in the GuC's logical mask, as xe (boot-arg -intelxe_vcssingle: 1)");

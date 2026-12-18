@@ -379,6 +379,7 @@ static constexpr uint32_t HUC_KERNEL_LOAD_INFO = 0xc1dc;   // HUC_LOAD_SUCCESSFU
 extern int gMediaSlpc;
 extern int gSlpcMin, gSlpcMax, gSlpcIgnoreEff, gSlpcStrategy, gSlpcProfile, gSlpcParamId, gSlpcParamVal;
 extern int gGucRc, gRc6Ctl, gFwHold, gMmioAddr, gRangeInval, gHugePages, gCtxPolicies, gJobTimeoutMs, gRcYield;
+extern int gPtPat, gPteAe;   // A/B levers for the page-table encoding (xe_core.cpp)
 // rb7o: debug.intelxe.vcs_single (boot-arg -intelxe_vcssingle): 1 = new video queues on their first placement only (before rb7o)
 extern int gVcsSingle;
 extern int gTlbEveryBatch;   // rb7k

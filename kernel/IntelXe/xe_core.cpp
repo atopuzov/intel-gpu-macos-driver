@@ -3076,8 +3076,6 @@ static void ptPageFree(uint64_t dpa) {
 	IOLockUnlock(gResLock);
 }
 
-static uint64_t pdeOf(uint64_t dpa) { return dpa | 1 | 2 | 1ull << 3 | 1ull << 4; }   // PAT 3: VRAM page tables
-
 // pte_encode_pat_index: PAT0 bit 3, PAT1 bit 4, PAT2 bit 7 on a 4 KB PTE / bit 12 on a huge leaf, PAT3 62, PAT4 61
 static uint64_t patBits(uint16_t pat, int level = 0) {
 	uint64_t b = 0;
@@ -3088,6 +3086,8 @@ static uint64_t patBits(uint16_t pat, int level = 0) {
 	if (pat & 16) b |= 1ull << 61;
 	return b;
 }
+
+static uint64_t pdeOf(uint64_t dpa) { return dpa | 1 | 2 | patBits((uint16_t)gPtPat, 1); }   // page-table PAT: debug.intelxe.pt_pat
 
 // Scratch (xe_vm_create_scratch, __xe_pt_empty_pte): an empty entry at levels 0-2 is a NULL PTE (reads 0, writes
 // dropped; 2 MB / 1 GB huge at levels 1 / 2, DM and PAT WB as pte_encode_addr builds it), at levels 3 and 4 a PDE to a
@@ -3277,7 +3277,7 @@ struct MapReq {
 		return true;
 	}
 	uint64_t leaf(uint64_t pa, int level) const {
-		uint64_t v = pa | 1 | patBits(pat, level) | 1ull << 10;   // AE (XE_USM_PPGTT_PTE_AE: device atomics)
+		uint64_t v = pa | 1 | patBits(pat, level) | (gPteAe ? 1ull << 10 : 0);   // AE (XE_USM_PPGTT_PTE_AE: device atomics)
 		if (!(flags & DRM_XE_VM_BIND_FLAG_READONLY)) v |= 2;
 		if (bo->vram) v |= 1ull << 11;   // DM
 		if (level) v |= 1ull << 7;       // PS
@@ -3455,6 +3455,10 @@ int gVcsSingle = 0;   // rb7o debug.intelxe.vcs_single: 1 = video queues on thei
 // driver keeps 10 s (Linux's DRM_XE_JOB_TIMEOUT_MAX, Kconfig.profile) for both, giving a started job twice Linux's run
 // time. 0 = off. (rb8e: WAS described as having no run-time check, which the TDR has had since 0.1.0.)
 int gJobTimeoutMs = 10000;
+// debug.intelxe.pt_pat / pte_ae: A/B levers for the VF batch CAT (a PPGTT walk that the tables answer correctly):
+// the PAT index of page-table entries (i915: uncached, 3; Linux xe: WB, 0) and the leaf's AE bit (device atomics,
+// which Linux sets only for an atomics-capable VMA, not on every leaf). New binds and new page tables take them.
+int gPtPat = 3, gPteAe = 1;
 
 static int vmMap(XeVm *vm, XeBo *bo, uint64_t off, uint64_t range, uint64_t addr, uint16_t pat, uint32_t flags,
 	BindCtx *ctx, bool kernelHuge = false) {
@@ -5046,7 +5050,7 @@ static void ptWalkDump(const XeVm *vm, uint64_t va, const char *what) {
 		const uint32_t lvl = n->level, i = (uint32_t)((va >> (12 + 9 * lvl)) & 511);
 		const uint64_t sh = n->e[i], gpu = vram64(n->dpa)[i];
 		const PtNode *c = n->child ? n->child[i] : nullptr;
-		k += snprintf(b + k, sizeof(b) - (size_t)k, " L%u[%u]", lvl, i);
+		k += snprintf(b + k, sizeof(b) - (size_t)k, " L%u[%u]=0x%llx", lvl, i, sh);
 		if (sh != gpu) g2hLog("  walk %s: L%u[%u] of table 0x%llx: shadow 0x%llx, VRAM 0x%llx DIFFER\n", what, lvl, i, n->dpa, sh, gpu);
 		if (c && sh != pdeOf(c->dpa))
 			g2hLog("  walk %s: L%u[%u] 0x%llx does not name its table 0x%llx\n", what, lvl, i, sh, c->dpa);
