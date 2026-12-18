@@ -380,6 +380,7 @@ extern int gMediaSlpc;
 extern int gSlpcMin, gSlpcMax, gSlpcIgnoreEff, gSlpcStrategy, gSlpcProfile, gSlpcParamId, gSlpcParamVal;
 extern int gGucRc, gRc6Ctl, gFwHold, gMmioAddr, gRangeInval, gHugePages, gCtxPolicies, gJobTimeoutMs, gRcYield;
 extern int gPtPat, gPteAe;   // A/B levers for the page-table encoding (xe_core.cpp)
+extern int gVfGgttBatch;     // the golden job runs a GGTT batch instead of a ring-only job (xe_core.cpp)
 // rb7o: debug.intelxe.vcs_single (boot-arg -intelxe_vcssingle): 1 = new video queues on their first placement only (before rb7o)
 extern int gVcsSingle;
 extern int gTlbEveryBatch;   // rb7k

@@ -3459,6 +3459,11 @@ int gJobTimeoutMs = 10000;
 // the PAT index of page-table entries (i915: uncached, 3; Linux xe: WB, 0) and the leaf's AE bit (device atomics,
 // which Linux sets only for an atomics-capable VMA, not on every leaf). New binds and new page tables take them.
 int gPtPat = 3, gPteAe = 1;
+// debug.intelxe.vf_ggtt_batch: the golden recording's job executes a tiny batch (MI_BATCH_BUFFER_END in the GGTT-mapped
+// misc page) through the GGTT - MI_BATCH_BUFFER_START without the PPGTT flag, as the ring's own jumps - instead of a
+// ring-only job. A CAT then says batches fail on the VF whatever the address space; a completed job says the PPGTT
+// walk is the only broken part.
+int gVfGgttBatch = 0;
 
 static int vmMap(XeVm *vm, XeBo *bo, uint64_t off, uint64_t range, uint64_t addr, uint16_t pat, uint32_t flags,
 	BindCtx *ctx, bool kernelHuge = false) {
@@ -4080,7 +4085,7 @@ static uint32_t jobPre(const XeQueue *q, uint64_t batch, uint32_t seq, bool flus
 	dw[n++] = 0;
 	dw[n++] = seq;
 	if (batch) {   // batch 0: a ring-only job (golden context recording, an exec without batch that has in-fences)
-		dw[n++] = MI_INSTR(0x31) | 1u << 8 | 1;   // MI_BATCH_BUFFER_START, PPGTT, XE_INSTR_NUM_DW(3)
+		dw[n++] = MI_INSTR(0x31) | (gVfGgttBatch ? 0 : 1u << 8) | 1;   // MI_BATCH_BUFFER_START: PPGTT, or GGTT (vf_ggtt_batch)
 		dw[n++] = (uint32_t)batch;
 		dw[n++] = (uint32_t)(batch >> 32);
 	}
@@ -7648,7 +7653,16 @@ static int goldenClass(XeVm *vm, const XeEngine &e, const uint32_t *svg, uint32_
 	int err = queueCreate(vm, e.drmClass, e.logical, &a);
 	if (!err) {
 		stage = "submit a";
-		err = queueSubmitKernel(a, 0, &fa, nSvg ? svg : nullptr, nSvg);
+		uint64_t batch = 0;
+		if (gVfGgttBatch) {   // a GGTT batch (MI_BATCH_BUFFER_END) in the misc page: batches themselves vs the PPGTT walk
+			auto *m = reinterpret_cast<uint32_t *>(gDev->miscBytes() + targetOff + 0x900);
+			m[0] = 0xa << 23;
+			m[1] = 0;
+			flushRange(m, 8);
+			batch = miscG + targetOff + 0x900;
+			say("golden context class %u: executing a GGTT batch at 0x%x\n", e.drmClass, targetOff + 0x900);
+		}
+		err = queueSubmitKernel(a, batch, &fa, nSvg ? svg : nullptr, nSvg);
 	}
 	if (!err) {
 		stage = "wait a";
