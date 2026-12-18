@@ -72,6 +72,7 @@ struct IntelXeDpaRun { uint64_t dpa, len; };   // intelxeScanoutPin v2: one phys
 // Without a mapper (OpenCore DisableIoMapper) the segments are the physical addresses, as before. Up to 46-bit device
 // addresses (Xe2 dGPU dma_mask_size).
 extern IOMapper *gDmaMapper;   // the B580's own mapper (IOMapper::copyMapperForDevice), nullptr = the system default
+extern bool gIsVf;             // SR-IOV VF detected at probe (VF_CAP): the PF-only bring-up never runs (xe_vf.cpp)
 struct DmaMap {
 	IODMACommand *cmd {nullptr};
 	IODMACommand::Segment64 *seg {nullptr};
@@ -130,7 +131,9 @@ private:
 	struct VfRuntimeReg { uint32_t offset, value; };
 	VfRuntimeReg vfRuntimeRegs[16] {};
 	uint32_t vfRuntimeRegN {0};
-	uint32_t rd(uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(bar0->getVirtualAddress() + off); }
+	uint32_t rd(uint32_t off) {
+		return gIsVf ? vfRegRead(off) : *reinterpret_cast<volatile uint32_t *>(bar0->getVirtualAddress() + off);
+	}
 	void wr(uint32_t off, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(bar0->getVirtualAddress() + off) = v; }
 	bool waitFor(uint32_t off, uint32_t mask, uint32_t val, uint32_t us, uint32_t *last = nullptr);
 	bool mapBar0();
@@ -139,6 +142,7 @@ private:
 	void vfSurvey();   // the read-only VF register survey, then vfBringup when the boot-arg asks for it (xe_vf.cpp)
 	// xe_vf.cpp: the VF bring-up (docs/design/DESIGN-vf-port.md milestone B), every step logged.
 	int vfBringup(int level);
+	uint32_t vfRegRead(uint32_t off);   // rd() on a VF: the PF's runtime value, else MMIO (xe_gt_sriov_vf_read32)
 	int vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4]);
 	int vfGucReset();
 	int vfGucMatchVersion(uint32_t *found);
@@ -396,7 +400,6 @@ extern int gNonpriv;
 // IntelXeFB's display interrupt handler. Order and the rest: xe_core.cpp.
 extern IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock;
 extern int gIrqWanted;
-extern bool gIsVf;          // SR-IOV VF detected at probe (VF_CAP): the PF-only bring-up never runs (xe_vf.cpp)
 void vfSysctlUnregister();   // xe_vf.cpp: drops debug.intelxe.vf_relay (stop, before its parent node)
 // debug.intelxe.stats
 struct IntelXeStats {

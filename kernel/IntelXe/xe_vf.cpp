@@ -317,6 +317,17 @@ int IntelXe::vfCtRelayHandshake() {
 	return major ? 0 : ENODATA;
 }
 
+// ─── The register view of a VF ────────────────────────────────────────────────────────────────────────────────
+// xe_gt_sriov_vf_read32: a register the PF owns (the runtime list it answered for) reads as the PF's value; GMD_ID
+// comes from the GMD ID KLV; everything else is the MMIO read (zero on a VF for the PF-only ones). rd() routes
+// here when gIsVf, so the existing bring-up code reads correct fuses without a VF branch of its own.
+uint32_t IntelXe::vfRegRead(uint32_t off) {
+	for (uint32_t i = 0; i < vfRuntimeRegN; i++)
+		if (vfRuntimeRegs[i].offset == off) return vfRuntimeRegs[i].value;
+	if (off == GMD_ID && vfGmdid) return vfGmdid;
+	return *reinterpret_cast<volatile uint32_t *>(bar0->getVirtualAddress() + off);
+}
+
 // ─── Planning against the PF's provisioning (read-only) ──────────────────────────────────────────────────────
 // The driver's fixed GGTT layout (IntelXe.h) against the window the PF provisions. The offsets are VF-relative
 // (the relay's OFFSET field is relative to the VF's GGTT region), so only the window size limits them; vfGgttStart
@@ -436,6 +447,9 @@ int IntelXe::vfBringup(int level) {
 			}
 		}
 	}
+	// The overlay in action: these come from the PF's runtime list, not MMIO (which reads zero here).
+	LOG("VF register view: GMD_ID 0x%08x FUSE4 0x%08x EU 0x%08x geometry DSS 0x%08x compute DSS 0x%08x", rd(GMD_ID),
+		rd(kXeFuse4), rd(XELP_EU_ENABLE), rd(XELP_GT_GEOMETRY_DSS_ENABLE), rd(XEHP_GT_COMPUTE_DSS_ENABLE));
 	char line[256] = {};
 	snprintf(line, sizeof(line), "GuC %u.%u.%u.%u, PF ABI %u.%u, GGTT 0x%llx+0x%llx, contexts %u, doorbells %u, tile 0x%x, GMD_ID 0x%08x, sched groups %d, paging %u",
 		vfGucVersion >> 24, (vfGucVersion >> 16) & 0xff, (vfGucVersion >> 8) & 0xff, vfGucVersion & 0xff,
