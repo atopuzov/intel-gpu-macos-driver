@@ -341,6 +341,7 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, pte_ae, CTLFLAG_RW, &gPteAe, 0, "A/B: 1 = e
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_batch, CTLFLAG_RW, &gVfGgttBatch, 0, "A/B: the golden recording's job executes a tiny batch through the GGTT instead of a ring-only job (is the batch or the PPGTT walk what CATs?)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pdp_raw, CTLFLAG_RW, &gPdpRaw, 0, "A/B: the context's PDP0 is the raw PML4 address (as i915 writes it) instead of address|PRESENT|RW|PAT (as xe and we do)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, ctx_mode, CTLFLAG_RW, &gCtxMode, 0, "A/B: the context descriptor's addressing mode (i915: 3 = legacy 64-bit for a 4-level VM; 0 = advanced context)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, pdp_mode, CTLFLAG_RW, &gPdpMode, 0, "A/B: 0 = PDP0 is the root table's address (xe, i915 4-level); 1 = PDP0..3 are the root's entries 0..3 (i915 non-4-level, with ctx_mode 1)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, ctx_restore, CTLFLAG_RW, &gCtxRestore, 0, "A/B: the empty image's CONTEXT_CONTROL: 0 = restore inhibited (as before), 1 = i915's normal 0x00090008 (restore enabled, PDP/ASID loaded at switch-in)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, asid_write, CTLFLAG_RW, &gAsidWrite, 0, "A/B: 1 = CTX_ASID is the VM's ASID (as before); 0 = 0 (xe writes it only where has_asid, not on Xe_LPG)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, force_restore, CTLFLAG_RW, &gForceRestore, 0, "A/B: 1 = the context descriptor gets FORCE_RESTORE (bit 2), as i915 sets it on every submission");

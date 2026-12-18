@@ -15,7 +15,8 @@
 SYSCTL_DECL(_debug_intelxe);
 extern struct sysctl_oid sysctl__debug_intelxe;   // the node itself (SYSCTL_DECL only declares its children list)
 extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte_ae, sysctl__debug_intelxe_vf_ggtt_batch,
-	sysctl__debug_intelxe_pdp_raw, sysctl__debug_intelxe_ctx_mode, sysctl__debug_intelxe_ctx_restore,
+	sysctl__debug_intelxe_pdp_raw, sysctl__debug_intelxe_ctx_mode, sysctl__debug_intelxe_pdp_mode,
+	sysctl__debug_intelxe_ctx_restore,
 	sysctl__debug_intelxe_asid_write, sysctl__debug_intelxe_force_restore, sysctl__debug_intelxe_pt_root_level,
 	sysctl__debug_intelxe_batch_ggtt, sysctl__debug_intelxe_pt_flush, sysctl__debug_intelxe_golden_wait_ms,
 	sysctl__debug_intelxe_vf_retry, sysctl__debug_intelxe_vf_retry_ms, sysctl__debug_intelxe_vf_guc_wait_ms,
@@ -551,6 +552,7 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_batch);
 		sysctl_register_oid(&sysctl__debug_intelxe_pdp_raw);
 		sysctl_register_oid(&sysctl__debug_intelxe_ctx_mode);
+		sysctl_register_oid(&sysctl__debug_intelxe_pdp_mode);
 		sysctl_register_oid(&sysctl__debug_intelxe_ctx_restore);
 		sysctl_register_oid(&sysctl__debug_intelxe_asid_write);
 		sysctl_register_oid(&sysctl__debug_intelxe_force_restore);
@@ -596,6 +598,7 @@ void vfSysctlUnregister() {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_force_restore);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_asid_write);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ctx_restore);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_pdp_mode);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ctx_mode);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pdp_raw);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ggtt_batch);

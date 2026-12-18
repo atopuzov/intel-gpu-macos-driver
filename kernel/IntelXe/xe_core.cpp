@@ -3863,8 +3863,16 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	}
 	regs[CTX_RING_START] = q->lrcGgtt + gGgttBase;   // absolute: the GuC reads it in the PF's GGTT space
 	regs[CTX_RING_CTL] = (ringSize - 0x1000) | 1;
-	regs[CTX_PDP0_UDW] = (uint32_t)((gPdpRaw ? vm->root : pdeOf(vm->root)) >> 32);
-	regs[CTX_PDP0_LDW] = (uint32_t)(gPdpRaw ? vm->root : pdeOf(vm->root));
+	if (gPdpMode) {   // i915's non-4-level model: the root table's first entries go into the PDP registers
+		for (uint32_t i = 0; i < 4; i++) {
+			const uint64_t v = vm->top->e[i];
+			regs[CTX_PDP0_UDW + i * 2] = (uint32_t)(v >> 32);
+			regs[CTX_PDP0_LDW + i * 2] = (uint32_t)v;
+		}
+	} else {
+		regs[CTX_PDP0_UDW] = (uint32_t)((gPdpRaw ? vm->root : pdeOf(vm->root)) >> 32);
+		regs[CTX_PDP0_LDW] = (uint32_t)(gPdpRaw ? vm->root : pdeOf(vm->root));
+	}
 	regs[CTX_ASID] = gAsidWrite ? vm->asid : 0;
 	uint32_t n = 0;
 	ring[n++] = MI_ARB_ON_OFF | MI_ARB_ENABLE;
