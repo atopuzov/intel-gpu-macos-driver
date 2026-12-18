@@ -82,6 +82,19 @@ B5. Hand the initialized VF to NMXAccel/NMXAGDC (IntelVirtualFB panel).
 - Preloaded GuC: skip the firmware fetch/upload; bring up CT + submission
   only, SLPC and GUCRC off (the B1 spec above).
 
+## B1 protocol - the VF2PF handshake (from xe, abi/guc_relay_actions_abi.h)
+
+Sent as an HXG REQUEST over the CT (IntelXe::ctSend(action, len, gt, request=true)):
+
+- msg[0]: ORIGIN=HOST, TYPE=REQUEST, ACTION = GUC_RELAY_ACTION_VF2PF_HANDSHAKE (0x0001)
+- msg[1]: bits 31:16 MAJOR, bits 15:0 MINOR (MAJOR_ANY = 0 proposes any)
+- response: 2 dwords; msg[0] must be MBZ, msg[1] = accepted MAJOR | MINOR
+- the negotiated version is kept as the PF version and gates every later relay
+  query (KLV reads) and the migration features
+
+On this VF everything below the relay reads zero (survey 2026-12-18), so the
+handshake is the first exchange that can return real configuration.
+
 ## Safety rules
 
 - Never touch PF-only registers; reads first, one write at a time.
