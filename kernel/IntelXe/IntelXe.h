@@ -327,9 +327,14 @@ static inline IOMemoryMap *gDevVram() { return gDev->vramMap(); }
 static constexpr uint32_t fwG = 0x800000, adsG = 0x900000, ctG = 0x1400000, miscG = 0x1500000, lrcG = 0x1600000;
 static constexpr uint32_t hwspOff = 0, targetOff = 0x1000;                             // inside misc
 static constexpr uint32_t ringSize = 0x4000, lrcSize = 0x2000;                         // copy class: PPHWSP + 1 page
+// GGTT window per exec queue LRC: ring + context image (Xe_LPG render/compute: PPHWSP + 13 pages = 0xE000;
+// Xe2: 3-4 pages) with room to spare. kSlots: the slot index space (one LRC window and one seqno qword per slot);
+// 1024 x 0x20000 fills the same 128 MB LRC pool that 4096 x 0x8000 did.
+static constexpr uint32_t lrcSlotBytes = 0x20000, kSlots = 1024;
 // Misc pages: BCS0 HWSP at 0, test target at 0x1000, per-engine HWSPs from 0x2000 (RCS0, CCS0-3), zeroed golden
 // contexts per GuC class (xe_gt_lrc_size: copy 8 KB, render 16 KB, compute 12 KB on Xe2).
-static constexpr uint32_t goldenOff = 0x8000, goldenRcsOff = 0xa000, goldenCcsOff = 0xe000, miscSize = 0x11000;
+// Golden contexts: copy 8 KB at 0x8000, render and compute 14 pages each above it (miscSize leaves room).
+static constexpr uint32_t goldenOff = 0x8000, goldenRcsOff = 0xa000, goldenCcsOff = 0x18000, miscSize = 0x24000;
 
 // The primary GT's engines (xe_hw_engine.c engine_infos) this driver drives.
 struct XeEngine {

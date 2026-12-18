@@ -138,7 +138,7 @@ static void idFree(uint64_t *bits, uint32_t id) { bits[id / 64] &= ~(1ull << (id
 
 // guc_ids per GuC: 0-15 stay for the bring-up steps' test contexts. Slots: an exec queue's 32 KB LRC window in the GGTT
 // (lrcPoolG) and its seqno qword (seqnoG) share one index. ASIDs: 1 is step 9's, kernel VMs use 0xffff0 and up.
-static constexpr uint32_t kMaxGucIds = 4096, kGucIdFirst = 16, kSlots = 4096, kAsidFirst = 2, kAsidEnd = 65536;
+static constexpr uint32_t kMaxGucIds = 4096, kGucIdFirst = 16, kAsidFirst = 2, kAsidEnd = 65536;
 static uint64_t gGucIdBits[2][kMaxGucIds / 64], gSlotBits[kSlots / 64], gAsidBits[kAsidEnd / 64];
 static uint32_t gAsidNext = kAsidFirst;
 static volatile uint32_t gSlotGen[kSlots];
@@ -3472,6 +3472,9 @@ int gVfGgttBatch = 0;
 // raw PML4 address (`ASSIGN_CTX_PML4` writes px_dma with no flags; xe adds PRESENT|RW|PAT) and the descriptor's
 // addressing mode is 3 ("legacy 64-bit" for a 4-level VM; 0 is "advanced context").
 int gPdpRaw = 1, gCtxMode = 3;
+// debug.intelxe.pdp_mode: 0 - PDP0 = the root table's address (xe, i915 4-level); 1 - PDP0..3 = root entries 0..3
+// (i915's non-4-level path: ASSIGN_CTX_PDP writes PDP table ENTRIES into the four registers, used with mode 1).
+int gPdpMode = 0;
 // debug.intelxe.ctx_restore / asid_write / force_restore / pt_root_level: the remaining context conventions the
 // subagent's oracle diff ranked (logs/subagent-ppgtt-diff-2026-12-18.md section 10). ctx_restore 0: the empty image's
 // CONTEXT_CONTROL has CTX_CTRL_ENGINE_CTX_RESTORE_INHIBIT set (as before); 1: i915's normal value (restore enabled,
@@ -3819,8 +3822,8 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	q->gucId = idAlloc(gGucIdBits[g], kGucIdFirst, kMaxGucIds, nullptr);
 	if (q->slot != ~0u) q->gen = ++gSlotGen[q->slot];
 	IOLockUnlock(gResLock);
-	static_assert(ringSize + 0x4000 <= 0x8000, "an LRC fits its 32 KB GGTT window");
-	if (q->slot == ~0u || q->gucId == ~0u || ringSize + eng->lrcSize > 0x8000 || !lrcAlloc(q, ringSize + eng->lrcSize)) {
+	static_assert(ringSize + 0xE000 <= lrcSlotBytes, "an LRC fits its GGTT window (a Xe_LPG context image is up to 14 pages)");
+	if (q->slot == ~0u || q->gucId == ~0u || ringSize + eng->lrcSize > lrcSlotBytes || !lrcAlloc(q, ringSize + eng->lrcSize)) {
 		IOLockLock(gResLock);
 		if (q->slot != ~0u) idFree(gSlotBits, q->slot);
 		if (q->gucId != ~0u) idFree(gGucIdBits[g], q->gucId);
@@ -3828,7 +3831,7 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 		IOFree(q, sizeof(*q));
 		return ENOMEM;
 	}
-	q->lrcGgtt = lrcPoolG + q->slot * 0x8000;
+	q->lrcGgtt = lrcPoolG + q->slot * lrcSlotBytes;
 	seqnoSet(q->slot, 0);
 	slotClearEngine(q->slot);   // rb7o: no engine yet (not the slot's previous queue's)
 

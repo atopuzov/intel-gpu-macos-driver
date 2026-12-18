@@ -3425,11 +3425,15 @@ int IntelXe::firstBatchSetupOnly() {
 	gFuse4 = rd(0x9114);   // XEHP_FUSE4: CCS_EN_MASK 19:16, CFEG_WMTP_DISABLE 20 (waaudit: lrc_setup, xe_waaudit.h)
 	uint32_t ccs = (gFuse4 >> 16) & 0xf & xePlatformEngines(gXePlat, XE_HW_ENGINE_CCS0, 4);
 	gNumEngines = 0;
-	gEngines[gNumEngines++] = {0, 0, 0, 0, 0x2000, 0x4000, 0x2000};       // RENDER: PPHWSP + 3 pages
+	// The context image size per class from xe_gt_lrc_size: Xe2 render 4 pages, Xe_LPG 14 (PPHWSP + 13).
+	const uint32_t rcsLrc = gXePlat->graphicsVerx100 >= 2000 ? 0x4000 : 0xE000;
+	gEngines[gNumEngines++] = {0, 0, 0, 0, 0x2000, rcsLrc, 0x2000};      // RENDER
 	gEngines[gNumEngines++] = {1, 0, 0, 3, 0x22000, 0x2000, hwspOff};      // COPY: PPHWSP + 1 page
 	static const uint32_t ccsBase[4] = {0x1a000, 0x1c000, 0x1e000, 0x26000};
 	for (uint16_t i = 0, l = 0; i < 4; i++)
-		if (ccs & 1u << i) gEngines[gNumEngines++] = {4, l++, i, 4, ccsBase[i], 0x3000, 0x3000u + i * 0x1000};   // COMPUTE: + 2 pages
+		if (ccs & 1u << i)   // COMPUTE: Xe2 3 pages, Xe_LPG 14 as render
+			gEngines[gNumEngines++] = {4, l++, i, 4, ccsBase[i], gXePlat->graphicsVerx100 >= 2000 ? 0x3000u : 0xE000u,
+				0x3000u + i * 0x1000};
 	for (uint32_t i = 0; i < gNumEngines; i++) {
 		const XeEngine &e = gEngines[i];
 		uint32_t readMocs = e.drmClass == 4 ? 4 : 3;     // dGFX Xe2 compute reads through the WB MOCS entry

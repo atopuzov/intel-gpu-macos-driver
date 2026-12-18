@@ -378,7 +378,7 @@ void IntelXe::vfGgttPlan() {
 		{"ADS", adsG, 1ull << 20},                                  // the ADS blob and private data
 		{"CT", ctG, 0x2000 + (uint64_t)kG2hDwords * 4},            // CT descriptors and both rings
 		{"misc", miscG, miscSize},                                  // HWSPs and the golden contexts
-		{"LRC pool", lrcPoolG, 4096ull * 0x8000},                   // one 16 MB region per exec queue
+		{"LRC pool", lrcPoolG, (uint64_t)kSlots * lrcSlotBytes},    // one window per exec queue
 	};
 	for (auto &s : slots)
 		LOG("VF GGTT plan: %-8s 0x%08llx..0x%08llx %s", s.name, (unsigned long long)s.start,
