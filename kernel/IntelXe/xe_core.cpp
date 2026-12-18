@@ -3668,7 +3668,7 @@ static const XeEngine *engineFor(uint16_t cls, uint16_t inst) {
 // class, NVL-S and later); the GuC maps logical ids to engines with the ADS mapping table (guc_mapping_table_init).
 static void queueRegister(XeQueue *q, bool enable) {
 	const XeEngine *eng = q->eng;
-	const uint32_t desc = (q->lrcGgtt + ringSize) | 1u | 3u << 3 | 1u << 8;
+	const uint32_t desc = (q->lrcGgtt + ringSize + gGgttBase) | 1u | 3u << 3 | 1u << 8;   // absolute GGTT
 	uint32_t reg[12] = {0x4502, 1, q->gucId, eng->gucClass, q->logicalMask, 0, 0, 0, 0, 0, desc, 0};
 	gDev->guc(reg, 12, eng->gt);
 	if (gCtxPolicies) {
@@ -3768,7 +3768,7 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 			eng->base);
 		regs[CTX_CONTEXT_CONTROL] = kXeCtxCtrlEmpty;
 	}
-	regs[CTX_RING_START] = q->lrcGgtt;
+	regs[CTX_RING_START] = q->lrcGgtt + gGgttBase;   // absolute: the GuC reads it in the PF's GGTT space
 	regs[CTX_RING_CTL] = (ringSize - 0x1000) | 1;
 	regs[CTX_PDP0_UDW] = (uint32_t)(pdeOf(vm->root) >> 32);
 	regs[CTX_PDP0_LDW] = (uint32_t)pdeOf(vm->root);
@@ -3971,7 +3971,7 @@ static uint32_t dsTlbWordG();
 // (debug.intelxe.gpgpu_preempt then applies from the queue's next normal-path job).
 static uint32_t jobPre(const XeQueue *q, uint64_t batch, uint32_t seq, bool flush, uint32_t jt, uint32_t *dw, uint32_t n,
 	uint32_t tlbWait = 0, bool preemptLri = true) {
-	const uint32_t seqAddr = seqnoG + q->slot * kSlotBytes;
+	const uint32_t seqAddr = seqnoG + q->slot * kSlotBytes + gGgttBase;
 	const bool rc = q->eng->drmClass == 0 || q->eng->drmClass == 4, compute = q->eng->drmClass == 4;
 	if (jt) jtSrm(dw, n, jt);
 	if (rc) {
@@ -3992,7 +3992,7 @@ static uint32_t jobPre(const XeQueue *q, uint64_t batch, uint32_t seq, bool flus
 		if (tlbWait) n = xeSemWaitGte(dw, n, dsTlbWordG(), tlbWait);   // tlbinring
 		if (flush) {
 			dw[n++] = MI_INSTR(0x26) | 1u << 14 | 2 | MI_INVALIDATE_TLB;   // MI_FLUSH_DW, OP_STOREDW, IMM_DW
-			dw[n++] = kFlushScratchG | 1u << 2;                             // MI_FLUSH_DW_USE_GTT
+			dw[n++] = kFlushScratchG + gGgttBase | 1u << 2;                             // MI_FLUSH_DW_USE_GTT
 			dw[n++] = 0;
 			dw[n++] = seq;
 		}
@@ -4048,7 +4048,7 @@ static uint32_t jobPost(const XeQueue *q, const uint32_t *inl, uint32_t nInl, ui
 		dw[n++] = (uint32_t)(uf->value >> 32);
 	};
 	const bool hasUf = uf && uf->used;
-	const uint32_t seqAddr = seqnoG + q->slot * kSlotBytes;
+	const uint32_t seqAddr = seqnoG + q->slot * kSlotBytes + gGgttBase;
 	const bool rc = q->eng->drmClass == 0 || q->eng->drmClass == 4, compute = q->eng->drmClass == 4;
 	for (uint32_t i = 0; i < nInl; i++) dw[n++] = inl[i];   // kernel commands in the ring itself (VRAM clears)
 	if (jt) jtSrm(dw, n, jt + 8);

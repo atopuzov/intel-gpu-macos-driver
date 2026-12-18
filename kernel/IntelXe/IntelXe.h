@@ -73,6 +73,10 @@ struct IntelXeDpaRun { uint64_t dpa, len; };   // intelxeScanoutPin v2: one phys
 // addresses (Xe2 dGPU dma_mask_size).
 extern IOMapper *gDmaMapper;   // the B580's own mapper (IOMapper::copyMapperForDevice), nullptr = the system default
 extern bool gIsVf;             // SR-IOV VF detected at probe (VF_CAP): the PF-only bring-up never runs (xe_vf.cpp)
+// The VF's GGTT window base in the PF's GGTT address space (0 on a PF). Our layout constants are VF-relative - the
+// relay's OFFSET field is relative - but every address programmed into hardware (context ring start, HWS_PGA, CTB
+// KLVs, seqno/scratch stores) is absolute, so those add gGgttBase. Set once the GGTT start KLV is known.
+extern uint32_t gGgttBase;
 struct DmaMap {
 	IODMACommand *cmd {nullptr};
 	IODMACommand::Segment64 *seg {nullptr};

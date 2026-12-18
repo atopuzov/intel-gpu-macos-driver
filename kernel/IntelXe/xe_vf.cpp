@@ -57,6 +57,9 @@ static constexpr uint32_t HXG_TYPE_SUCCESS = 7u, HXG_TYPE_FAILURE = 6u;
 static constexpr uint32_t VF2GUC_RELAY_TO_PF = 0x5103, GUC2VF_RELAY_FROM_PF = 0x5102;
 static constexpr uint32_t kRelayTimeoutMs = 2000;   // xe RELAY_TIMEOUT_MSEC
 
+// The VF GGTT window base: added wherever a GGTT address is programmed into hardware (the relay OFFSET stays relative).
+uint32_t gGgttBase;
+
 // ─── The GuC MMIO channel ───────────────────────────────────────────────────────────────────────────────────────
 // One MMIO HXG exchange on the VF's GuC channel (xe_guc_mmio_send_recv): the request dwords go into VF_SW_FLAG(0..3),
 // GUC_HOST_INTERRUPT notifies, the reply header and payload come back from the same registers. Unlike mmioSend this
@@ -405,6 +408,7 @@ int IntelXe::vfBringup(int level) {
 		int e = vfQueryKLV(KLV_GGTT_START, v, 2);
 		if (!e) {
 			vfGgttStart = (uint64_t)v[1] << 32 | v[0];
+			gGgttBase = (uint32_t)vfGgttStart;   // every programmed GGTT address is absolute
 			LOG("VF self-config: GGTT start 0x%llx", (unsigned long long)vfGgttStart);
 		} else {
 			LOG("VF self-config: GGTT start -> %d", e);

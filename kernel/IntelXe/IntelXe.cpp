@@ -3408,7 +3408,7 @@ int IntelXe::firstBatchSetupOnly() {
 		wr(e.base + 0xd4, 0xc080u << 16 | 0xc080u);
 		wr(e.base + 0x50, 1u << 28 | 1u << 12);                        // RING_PSMI_CTL: Wa_16023105232
 		engineExtras(e.base, e.drmClass);   // rb7p: NONPRIV whitelist slots, FF_SLICE_CS_CHICKEN1 (render)
-		wr(e.base + 0x80, miscG + e.hwsp);                            // RING_HWS_PGA
+		wr(e.base + 0x80, miscG + e.hwsp + gGgttBase);                            // RING_HWS_PGA
 	}
 	if (ccs) wr(0x14800, 1u << 16 | 1u);                              // RCU_MODE: CCS enable
 
