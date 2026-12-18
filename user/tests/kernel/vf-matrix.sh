@@ -1,0 +1,62 @@
+#!/bin/bash
+# vf-matrix.sh: one clean VF test matrix per boot. The VF's GuC scheduling degrades after several hung contexts in
+# one boot, so the order matters: the most informative test runs first, on the freshest device. Knobs are live
+# (AGENTS.md, live-first development); this script only sets them and runs the user-space tests.
+#   sudo ./vf-matrix.sh          (root: it writes debug.intelxe sysctls)
+set -u
+REPO=$(cd "$(dirname "$0")/../../.." && pwd)
+OUT=/private/tmp/opencode
+LOG=/Users/aco/devel/virt/logs/vf-matrix-$(date +%H%M%S).log
+mkdir -p "$OUT"
+exec > >(tee -a "$LOG") 2>&1
+echo "boot: $(sysctl -n kern.boottime)"
+echo "kext: $(kmutil showloaded --list-only 2>/dev/null | grep 'IntelXe (')"
+cat_err() { sysctl -n debug.intelxe.stats 2>/dev/null | tr ';' '\n' | grep -oE 'CAT errors [0-9]+' | head -1; }
+say() { echo; echo "== $*"; }
+set_k() { sysctl -w "$@" >/dev/null 2>&1 || echo "   (sysctl failed: $*)"; }
+
+# tools (rebuilt every boot: /private/tmp does not survive)
+clang -arch x86_64 -O1 -I "$REPO/kernel/IntelXe/uapi" -o "$OUT/vfppgtt" "$REPO/user/tests/kernel/vfppgtt.c" -framework IOKit -framework CoreFoundation || exit 1
+clang -arch x86_64 -O1 -I "$REPO/kernel/IntelXe/uapi" -o "$OUT/kxtest-bin" "$REPO/user/tests/kernel/kxtest.c" -framework IOKit -framework CoreFoundation || exit 1
+
+# 0. bring the VF up with the GGTT-batch guard: it writes MI_BATCH_BUFFER_END at misc+0x900, so a bypassed PPGTT
+#    fetch runs into a clean end instead of unmapped commands, and it is the baseline that the GuC schedules at all.
+say "baseline: VF bring-up with a GGTT batch"
+set_k debug.intelxe.vf_ggtt_batch=1
+set_k debug.intelxe.vf_relay=0
+set_k debug.intelxe.vf_relay=6
+sleep 1
+sysctl -n debug.intelxe.state | tail -8
+if ! sysctl -n debug.intelxe.state | grep -q 'device up'; then echo "   device not up: the matrix stops (power cycle needed)"; exit 0; fi
+
+# 1. the level-shift theory: the platform's 3-level root + the context restore enabled.
+say "test 1: pt_root_level=3 ctx_restore=1"
+set_k debug.intelxe.pt_root_level=3 debug.intelxe.ctx_restore=1
+$OUT/vfppgtt | tail -1
+if $OUT/vfppgtt 2>/dev/null | grep -q 'PPGTT IS HONORED'; then echo "   FIX: the platform root level + restore"; exit 0; fi
+set_k debug.intelxe.pt_root_level=4 debug.intelxe.ctx_restore=0
+
+# 2. identity-GGTT instruction: with batch_ggtt every batch start is GGTT; at 0xb4e3e000 the GGTT maps the misc
+#    page, so a clean completion (no CAT, no stores) proves the instruction mode is honored - the lever the
+#    identity design needs.
+say "test 2: batch_ggtt=1 at the GGTT-window VA"
+set_k debug.intelxe.batch_ggtt=1
+$OUT/vfppgtt 0xb4e3e000 | tail -1
+set_k debug.intelxe.batch_ggtt=0
+
+# 3. the delayed golden retry: a context the GuC never scheduled at first can run after a pause.
+say "test 3: golden with a delayed retry (vf_retry_ms=500, vf_retry=2)"
+set_k debug.intelxe.vf_retry_ms=500 debug.intelxe.vf_retry=2
+set_k debug.intelxe.vf_relay=0
+set_k debug.intelxe.vf_relay=6
+sleep 1
+sysctl -n debug.intelxe.state | grep -E 'golden context|device init' | tail -6
+set_k debug.intelxe.vf_retry_ms=0 debug.intelxe.vf_retry=1
+
+# 4. the control matrix with everything at its default (a bypassed PPGTT completes through the GGTT content).
+say "test 4: defaults (control)"
+$OUT/vfppgtt | tail -1
+
+echo
+echo "done; log: $LOG"
+echo "stats: $(sysctl -n debug.intelxe.stats | tr ';' '\n' | grep -iE 'CAT errors' | head -1)"
