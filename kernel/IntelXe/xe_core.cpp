@@ -3248,6 +3248,10 @@ static void ptReplace(PtNode *n, uint32_t i, uint64_t v, uint64_t va, uint64_t s
 // for a 2 MB entry the TLB wants an invalidation of at least 16 MB (send_tlb_inval_ppgtt), which the 4 KB pages the bind
 // changes underneath would not give. WAS not touched: only the sub-range was invalidated.
 static PtNode *ptSplit(PtNode *n, uint32_t i, uint64_t base, BindCtx *ctx) {
+	if (n->level == 0 || !n->child) {   // a 4 KB leaf has no child table to split into (an unaligned range)
+		g2hLog("ptSplit: level %u entry %u at 0x%llx cannot be split (a range not page-aligned?)\n", n->level, i, base);
+		return nullptr;
+	}
 	const uint64_t old = n->e[i];
 	PtNode *c = ptNodeNew(n->level - 1, old, n->scratch);
 	if (!c) return nullptr;
@@ -7802,9 +7806,11 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	// stores a marker, then ends. The SAME code sits in the GGTT at the bound VA, with the other marker: the VA
 	// is inside the GGTT window, so if the engine resolves the address through the GGTT (the bypass), it runs the
 	// GGTT copy and the marker says so; if it walks the PPGTT, it runs our BO's copy. PTBP is stored either way.
-	const uint64_t va = (uint64_t)gGgttBase + miscG + targetOff + 0xa00;   // window VA
-	auto *mk = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + targetOff + 0xa08);
-	auto *ptbp = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + targetOff + 0xa10);
+	// Page-aligned (the bind checks require it; an unaligned VA made ptRange split a level-0 leaf): the third page
+	// of the misc test area is the guard/marker page.
+	const uint64_t va = (uint64_t)gGgttBase + miscG + 0x2000;   // window VA
+	auto *mk = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + 0x2008);
+	auto *ptbp = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + 0x2010);
 	auto emit = [](uint32_t *w, uint32_t ptG, uint32_t mkG, uint32_t marker) {
 		uint32_t k = 0;
 		w[k++] = MI_INSTR(0x24) | 1u << 22 | 1u << 19 | 2;   // MI_STORE_REGISTER_MEM | USE_GGTT | ADD_CS_OFFSET
@@ -7828,14 +7834,14 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	flushRange(const_cast<uint32_t *>(mk), 4);
 	flushRange(const_cast<uint32_t *>(ptbp), 8);
 	uint32_t guard[16];
-	const uint32_t gn = emit(guard, (uint32_t)gGgttBase + miscG + targetOff + 0xa10,
-		(uint32_t)gGgttBase + miscG + targetOff + 0xa08, 0x600d600d);
+	const uint32_t gn = emit(guard, (uint32_t)gGgttBase + miscG + 0x2010,
+		(uint32_t)gGgttBase + miscG + 0x2008, 0x600d600d);
 	uint32_t *guardG = const_cast<uint32_t *>(mk) - 2;   // +0xa00 (mk is +0xa08); a signed base, not mk[k - 8]
 	for (uint32_t k = 0; k < gn; k++) guardG[k] = guard[k];
 	flushRange(guardG, gn * 4);
 	auto *w = static_cast<uint32_t *>(m->getBytesNoCopy());
-	const uint32_t wn = emit(w, (uint32_t)gGgttBase + miscG + targetOff + 0xa10,
-		(uint32_t)gGgttBase + miscG + targetOff + 0xa08, 0xfeedf00d);
+	const uint32_t wn = emit(w, (uint32_t)gGgttBase + miscG + 0x2010,
+		(uint32_t)gGgttBase + miscG + 0x2008, 0xfeedf00d);
 	flushRange(w, wn * 4);
 	BindCtx ctx = {};
 	ctx.clear = {0, ~0u, 0, 0};
