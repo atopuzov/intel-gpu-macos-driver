@@ -138,3 +138,37 @@ ack, then the normal invalidate. The ABI struct names are in i915_sriov_types.h.
 - Never touch PF-only registers; reads first, one write at a time.
 - One boot attempt per change; >= 5 minutes between restarts (real-time sleep);
   a wedge is diagnosed from the previous boot's log, not by retrying.
+
+## Implementation state (2026-12-18, IntelXe 0.1.18, kernel/IntelXe/xe_vf.cpp)
+
+Implemented, every exchange logged (`intelxe_vf_relay=1..4`):
+
+- L1: GuC MMIO channel (`vfGucMmio`, all four reply dwords), `VF2GUC_VF_RESET`
+  (0x5507, 10 timeout retries), `VF2GUC_MATCH_VERSION` (0x5500, asks 1.2,
+  falls back to ANY and reports), the VF/PF MMIO relay service (0x5005,
+  magic-echo checked) with the 1.0 handshake (i915 `vf_handshake_with_pf_mmio`).
+- L2: self-config KLVs - GGTT start/size, contexts, doorbells, begin ids,
+  tile mask, exec quantum, preempt timeout, sched priority, GMD ID, sched
+  groups, paging engines - each queried and logged on its own; then the GGTT
+  plan (the fixed layout against the PF window) and the submission plan
+  (context/doorbell ranges).
+- L3: runtime registers over `GET_RUNTIME` (opcode 0x10) for GMD_ID, GSMBASE,
+  DSMBASE, GUC_STATUS, WOPCM, PCODE_SCRATCH0, cached for later read32.
+- L4: CT setup and the xe-style CT relay handshake (0x5103/0x5102) with a
+  G2H reader that logs every message. `ggttMap`'s VF branch sends every PTE
+  write through the PF relay (`UPDATE_GGTT`, opcode 0x02, VF-relative offset)
+  and never writes the MMIO TLB invalidation register.
+
+Not yet implemented (the next layer, in dependency order):
+
+1. The VF start path: let `start()` register the service on a VF, with
+   `bringUp()` branching to the VF sequence instead of the PF one.
+2. Integrated memory (B3): system-memory-only BOs, no BAR2/LMEM, no VRAM
+   buddies - sized by DESIGN-lunar-lake.md at 2000-2500 lines; the VF shares it.
+3. Preloaded GuC: skip `loadGuc` entirely (no WOPCM, no firmware upload, no
+   ADS); CT + submission init only, SLPC and GUCRC off (oracle `__vf_guc_init`).
+4. Forcewake no-ops on a VF (the PF owns the power domains).
+5. Submission with the PF's context/doorbell ranges, VF-gated LRC images and
+   workarounds, MSI-X interrupts.
+6. The XGDR-equivalent user client against IntelXe (the directive's clean
+   relay for sandboxed processes), then IntelVirtualFB on IntelXe.

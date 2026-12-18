@@ -25,6 +25,7 @@ static constexpr uint32_t kGucVerWanted = 1u << 16 | 2u << 8;
 static constexpr uint32_t KLV_GGTT_START = 0x0001, KLV_GGTT_SIZE = 0x0002,
 	KLV_NUM_CONTEXTS = 0x0004, KLV_TILE_MASK = 0x0005, KLV_NUM_DOORBELLS = 0x0006,
 	KLV_BEGIN_DOORBELL_ID = 0x8a0a, KLV_BEGIN_CONTEXT_ID = 0x8a0b,
+	KLV_EXEC_QUANTUM = 0x8a01, KLV_PREEMPT_TIMEOUT = 0x8a02, KLV_SCHED_PRIORITY = 0x8a0c,
 	KLV_GLOBAL_GMD_ID = 0x3000, KLV_GLOBAL_SCHED_GROUPS = 0x3001, KLV_GLOBAL_NUM_PAGING = 0x3003;
 // HXG message fields (abi/guc_messages_abi.h): ORIGIN bit 31 (host 0, GuC 1), TYPE 30:28. H2G: REQUEST 0,
 // FAST_REQUEST 2. G2H: RESPONSE_SUCCESS 7, RESPONSE_FAILURE 6, BUSY 3, RETRY 5.
@@ -284,8 +285,40 @@ int IntelXe::vfCtRelayHandshake() {
 	return major ? 0 : ENODATA;
 }
 
-// ─── The bring-up sequence ────────────────────────────────────────────────────────────────────────────────────
-// Milestone B, every step logged and the first blocking failure returned: GuC MMIO VF reset and interface version,
+// ─── Planning against the PF's provisioning (read-only) ──────────────────────────────────────────────────────
+// The driver's fixed GGTT layout (IntelXe.h) against the window the PF provisions. The offsets are VF-relative
+// (the relay's OFFSET field is relative to the VF's GGTT region), so only the window size limits them; vfGgttStart
+// is added when an address is handed to the GuC. Pure arithmetic over the queried values, logged slot by slot.
+void IntelXe::vfGgttPlan() {
+	if (!vfGgttSize) {
+		LOG("VF GGTT plan: no window from the PF, nothing can be placed");
+		return;
+	}
+	LOG("VF GGTT window: 0x%llx..0x%llx (%llu MB)", (unsigned long long)vfGgttStart,
+		(unsigned long long)(vfGgttStart + vfGgttSize - 1), (unsigned long long)(vfGgttSize >> 20));
+	struct { const char *name; uint64_t start, size; } slots[] = {
+		{"firmware", fwG, 4ull << 20},                              // the GuC image, rounded up
+		{"ADS", adsG, 1ull << 20},                                  // the ADS blob and private data
+		{"CT", ctG, 0x2000 + (uint64_t)kG2hDwords * 4},            // CT descriptors and both rings
+		{"misc", miscG, miscSize},                                  // HWSPs and the golden contexts
+		{"LRC pool", lrcPoolG, 4096ull * 0x8000},                   // one 16 MB region per exec queue
+	};
+	for (auto &s : slots)
+		LOG("VF GGTT plan: %-8s 0x%08llx..0x%08llx %s", s.name, (unsigned long long)s.start,
+			(unsigned long long)(s.start + s.size - 1), s.start + s.size <= vfGgttSize ? "fits" : "OUTSIDE the window");
+}
+
+// The PF's context and doorbell ranges against what the driver numbers: context 0 first, one doorbell per context.
+// Logged only - the submission path (xe_guc_submit_init in the oracle) must be taught the ranges first.
+void IntelXe::vfSubmissionPlan() {
+	if (!vfNumCtxs) LOG("VF submission plan: the PF gave no contexts (KLV missing)");
+	else
+		LOG("VF submission plan: contexts %u..%u, doorbells %u..%u, %s",
+			vfBeginCtx, vfBeginCtx + vfNumCtxs - 1, vfBeginDb, vfBeginDb + (vfNumDbs ? vfNumDbs - 1 : 0),
+			vfBeginCtx ? "nonzero first context: the driver's 0-based numbering must be shifted" : "0-based as the driver assumes");
+}
+
+// ─── The bring-up sequence ────────────────────────────────────────────────────────────────────────────────────// Milestone B, every step logged and the first blocking failure returned: GuC MMIO VF reset and interface version,
 // the VF/PF MMIO relay handshake, the self-config KLVs the PF provisions (level 2), the runtime registers (level 3),
 // and the CT relay path (level 4, needs the VF's GGTT window to cover our CT slot). Levels: intelxe_vf_relay boot-arg.
 int IntelXe::vfBringup(int level) {
@@ -310,8 +343,9 @@ int IntelXe::vfBringup(int level) {
 		struct { uint32_t key; const char *name; uint32_t *v; } k32[] = {
 			{KLV_NUM_CONTEXTS, "contexts", &vfNumCtxs}, {KLV_NUM_DOORBELLS, "doorbells", &vfNumDbs},
 			{KLV_TILE_MASK, "tile mask", &vfTileMask}, {KLV_BEGIN_DOORBELL_ID, "first doorbell", &vfBeginDb},
-			{KLV_BEGIN_CONTEXT_ID, "first context", &vfBeginCtx}, {KLV_GLOBAL_GMD_ID, "GMD_ID", &vfGmdid},
-			{KLV_GLOBAL_NUM_PAGING, "paging engines", &vfPagingEngines},
+			{KLV_BEGIN_CONTEXT_ID, "first context", &vfBeginCtx}, {KLV_EXEC_QUANTUM, "exec quantum", &vfExecQuantum},
+			{KLV_PREEMPT_TIMEOUT, "preempt timeout", &vfPreemptTimeout}, {KLV_SCHED_PRIORITY, "sched priority", &vfSchedPriority},
+			{KLV_GLOBAL_GMD_ID, "GMD_ID", &vfGmdid}, {KLV_GLOBAL_NUM_PAGING, "paging engines", &vfPagingEngines},
 		};
 		for (auto &k : k32) {
 			uint32_t v = 0;
@@ -346,6 +380,8 @@ int IntelXe::vfBringup(int level) {
 		} else {
 			LOG("VF self-config: sched groups -> %d", se);
 		}
+		vfGgttPlan();
+		vfSubmissionPlan();
 	}
 	if (level >= 3) vfQueryRuntimeMmio();
 	if (level >= 4) {

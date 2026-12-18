@@ -123,6 +123,7 @@ private:
 	// until vfBringup ran; vfPfVersion nonzero means the PF relay answered (ggttMap's VF PTE path needs it).
 	uint64_t vfGgttStart {0}, vfGgttSize {0};
 	uint32_t vfNumCtxs {0}, vfNumDbs {0}, vfBeginCtx {0}, vfBeginDb {0}, vfTileMask {0};
+	uint32_t vfExecQuantum {0}, vfPreemptTimeout {0}, vfSchedPriority {0};
 	uint32_t vfGucVersion {0}, vfPfVersion {0}, vfGmdid {0}, vfPagingEngines {0};
 	int32_t vfSchedGroups {-1};
 	uint32_t vfRelayId {0};
@@ -147,6 +148,8 @@ private:
 	int vfQueryRuntimeMmio();
 	int vfPrintRuntime();   // the runtime registers the PF returned (xe_gt_sriov_vf_read32's cache)
 	int vfRelayGgttUpdate(uint32_t offset, uint64_t pte);
+	void vfGgttPlan();         // our fixed GGTT slots against the PF's window (read-only)
+	void vfSubmissionPlan();   // the PF's context/doorbell ranges against what the driver numbers
 	int ctRecv(uint32_t *buf, uint32_t bufLen, uint32_t *got, uint32_t wantAction, uint32_t timeoutMs, uint32_t gt = 0);
 	int vfCtRelayHandshake();
 	int pcodeInitStatus();         // takes gPcodeLock
