@@ -67,6 +67,21 @@ B3. Integrated memory path for the VF: GSM-only setup, skipping VRAM/BAR2.
 B4. Interrupts (MSI-X) and the first GGTT write through the mailbox.
 B5. Hand the initialized VF to NMXAccel/NMXAGDC (IntelVirtualFB panel).
 
+## B1 in IntelXe - the concrete surface (found 2026-12-18)
+
+- `IntelXe::ctSetup(gt)` (IntelXe.cpp): allocates the CT blocks, `ggttMap`s them,
+  writes the CTB descriptor KLVs with HOST2GUC_SELF_CFG, then enables CTB.
+  VF branch: the GGTT slot must come from the VF's PF-provisioned range
+  (queried via the relay in B2 - chicken-and-egg the oracle also has: the VF
+  writes its CTB registers itself, the GGTT range comes from KLVs later).
+- `IntelXe::ctSend(action, len, gt, request)`: unchanged on a VF - the relay
+  handshake is an HXG request with GUC_RELAY_ACTION_VF2PF_HANDSHAKE.
+- `IntelXe::mmioSend`: the MMIO HXG path; on a VF the same registers are used,
+  but no forcewake (the VF has none - the oracle's uncore VF fixes).
+- `ggttMap`: must use the VF-provisioned GGTT window.
+- Preloaded GuC: skip the firmware fetch/upload; bring up CT + submission
+  only, SLPC and GUCRC off (the B1 spec above).
+
 ## Safety rules
 
 - Never touch PF-only registers; reads first, one write at a time.
