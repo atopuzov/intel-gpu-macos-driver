@@ -5459,7 +5459,12 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 		n++;
 		g2hLog("  q %u %s class %u: done %u started %u submitted %u guc 0x%x tdr %u%s%s (slot start %u ctxTs %u)\n", q->gucId,
 			q->kernel ? "kernel" : q->name, q->cls, done, slotWord(q->slot, 1), q->submitted, gGucState[0][q->gucId], q->tdr,
-			q->banned ? " banned" : "", q->schedOffSent ? " off-sent" : "");
+			q->banned ? " banned" : "", q->schedOffSent ? " off-sent" : "", slotWord(q->slot, 1), slotWord(q->slot, 2));
+		if (n == 1) {   // the seqno page: the GGTT PTE the GPU writes through (0 = the writes go nowhere)
+			const uint64_t pte = (uint64_t)gDev->mmioRead(0x800004 + seqnoG) << 32 | gDev->mmioRead(0x800000 + seqnoG);
+			g2hLog("  seqno page: GGTT PTE 0x%llx%s\n", pte & ~0xfffull,
+				(pte & 1) ? "" : " (not present: the GPU's seqno writes go nowhere)");
+		}
 	}
 	engineDumpMm(fq);
 	ptStatDump();
