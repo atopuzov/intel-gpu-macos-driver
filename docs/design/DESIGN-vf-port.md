@@ -95,6 +95,16 @@ Sent as an HXG REQUEST over the CT (IntelXe::ctSend(action, len, gt, request=tru
 On this VF everything below the relay reads zero (survey 2026-12-18), so the
 handshake is the first exchange that can return real configuration.
 
+## GGTT on a VF (xe_ggtt.c, read 2026-12-18)
+
+- A VF has NO aperture: the GGTT window is PF-provisioned, base/size queried over
+  the relay (GGTT_START/GGTT_SIZE KLVs), valid only within [wopcm, GUC_GGTT_TOP].
+- Ordering nuance from the oracle: the VF query runs during GuC init "when
+  ggtt_size = 0" - the CT comes up before the GGTT is initialized, and the GGTT
+  is fixed up afterwards (xe_ggtt_shift_nodes). So IntelXe's ctSetup VF branch
+  must not depend on a fully initialized GGTT allocator.
+- The PF reserves 2 MB at GGTT top for legacy i915 VFs; the VF just stays below.
+
 ## Safety rules
 
 - Never touch PF-only registers; reads first, one write at a time.
