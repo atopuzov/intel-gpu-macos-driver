@@ -207,6 +207,7 @@ private:
 public:
 	// xe_core.cpp: the device behind the user client (bringUp with gDevLock held)
 	int bringUp();
+	int vfRun(int level);   // xe_vf.cpp: the VF bring-up, from start() or debug.intelxe.vf_relay
 	void pcStart();        // SLPC start and parameters, GuC RC (xe_guc_pc_start, xe_guc_rc_enable): bring-up and GT reset
 	int gtReset();         // xe_gt.c gt_reset_worker: GDRST full, then the GT, GuC and CT set up again (gDevLock)
 	void gtStop();         // xe_gt_shutdown: GDRST full only (gDevLock)

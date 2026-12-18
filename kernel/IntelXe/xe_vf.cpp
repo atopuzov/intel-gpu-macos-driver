@@ -7,6 +7,25 @@
 // VF state - so every exchange logs its request and reply: the log is the only evidence of what happened.
 #include "IntelXe.h"
 #include "uapi/intelxe_bootargs.h"
+#include <sys/sysctl.h>
+
+// debug.intelxe.vf_relay: run the VF bring-up at a level on demand (sudo sysctl debug.intelxe.vf_relay=4). The VF path
+// never starts the service, so this sysctl - registered by vfSurvey - is how each level is tried without a reboot.
+SYSCTL_DECL(_debug_intelxe);
+static int gVfRelayLevel = 0;          // the level last asked for (read back by the sysctl)
+static IntelXe *gVfDev = nullptr;      // the VF instance the sysctl runs on (set by vfSurvey)
+static int vfRelayHandler SYSCTL_HANDLER_ARGS {
+	int level = gVfRelayLevel;
+	const int err = sysctl_handle_int(oidp, &level, 0, req);
+	if (err || !req->newptr || !gVfDev) return err;
+	gVfRelayLevel = level;
+	LOG("VF relay: debug.intelxe.vf_relay=%d, running", level);
+	if (level) gVfDev->vfRun(level);
+	return 0;
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, vf_relay, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfRelayHandler, "I",
+	"run the VF bring-up at this level (1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime regs, 4 + CT relay)");
+static bool vfOidRegistered = false;
 
 // ─── ABI (Linux xe / i915 headers, named per exchange below) ─────────────────────────────────────────────────────
 // GuC MMIO VF actions (abi/guc_actions_sriov_abi.h): requests in VF_SW_FLAG(0..3), replies in the same registers.
@@ -435,10 +454,21 @@ void IntelXe::vfSurvey() {
 		}
 	}
 	// Everything the PF provisions comes back through the relay (docs/design/DESIGN-vf-port.md): run as much of
-	// the bring-up as the boot-arg asks for.
+	// the bring-up as asked for. The sysctl lets each level be tried after boot without rebooting (this path never
+	// starts the service, so debug.intelxe is the only trigger).
+	gVfDev = this;
+	if (!vfOidRegistered) {
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_relay);
+		vfOidRegistered = true;
+	}
 	int relay = 0;
 	if (intelxeBootArg("IntelXe", "intelxe_vf_relay", &relay, sizeof relay) && relay)
 		vfBringup(relay);
 	else
-		LOG("VF survey: the relay bring-up is off - boot-arg intelxe_vf_relay=1 (or 2..4) runs it");
+		LOG("VF survey: the relay bring-up is off - sudo sysctl debug.intelxe.vf_relay=1 (or 2..4) runs it");
+}
+
+// The public entry the debug.intelxe.vf_relay handler uses (vfRelayHandler above).
+int IntelXe::vfRun(int level) {
+	return vfBringup(level);
 }
