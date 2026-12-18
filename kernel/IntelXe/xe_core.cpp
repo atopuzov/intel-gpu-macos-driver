@@ -365,6 +365,19 @@ static volatile uint64_t *vram64(uint64_t dpa) {
 	return reinterpret_cast<volatile uint64_t *>(gDevVram()->getVirtualAddress() + dpa);
 }
 
+// The GPU walks page tables by DMA: every entry written through vram64() must be visible to that walk before the
+// engine can use the table. In the BAR2 window (VRAM page tables) the writes are write-combining, so an sfence orders
+// them; in system memory (the integrated path) they are ordinary cached writes, so each written entry is flushed -
+// otherwise the walk reads a stale line (an older table, or the BO that had the page before), which the engine
+// reports as a CAT error.
+static void ptFlush(const volatile void *p, size_t len) {
+	if (xePlatformBar2IsVram(gXePlat)) {
+		asm volatile("sfence" : : : "memory");
+		return;
+	}
+	flushRange(const_cast<void *>(p), len);
+}
+
 // ─── objects ───────────────────────────────────────────────────────────────────────────────────────────────────────
 // XeFence (xe_tlbinval.h): slot == ~0u signaled, kXeTlbSlot (rb8d) a TLB invalidation, else an exec queue's seqno slot
 struct XeBo;
@@ -2034,6 +2047,34 @@ void IntelXe::pcStart() {
 	wr(0xa210, 1u << 0);
 }
 
+// The fuse-derived engine state and the reference clock, read once by each bring-up path (xe_gt_init_hwconfig,
+// xe_gt_clock_init): read-only register reads, so the VF runs it too (its rd() serves the PF's runtime register list).
+static void fuseInfoInit() {
+	gWmtpFused = gDev->mmio(kXeFuse4) & kXeCfegWmtpDisable;   // catpatch (xe_gt.c has_wmtp_disabled)
+	gGeomDss = gDev->mmio(XELP_GT_GEOMETRY_DSS_ENABLE);
+	gCompDss = gDev->mmio(XEHP_GT_COMPUTE_DSS_ENABLE);
+	gEuMask = gDev->mmio(XELP_EU_ENABLE);
+	uint32_t fuse3 = gDev->mmio(0x9118);   // MIRROR_FUSE3: node enable 31:16, L3 mode pattern 7:4
+	gL3Mask = 0;
+	for (uint32_t b = 0; b < 16; b++)
+		if (fuse3 >> 16 & 1u << b) gL3Mask |= (uint64_t)((fuse3 >> 4) & 0xf) << (b * 4);
+	// FF_MODE is not masked: keep the power-on value, set DIS_MESH_PARTIAL_AUTOSTRIP | DIS_MESH_AUTOSTRIP and
+	// VS_HIT_MAX_VALUE 25:20 = 0x3f (Wa_14021490052, lrc tuning)
+	gFfMode = (gDev->mmio(0x6210) & ~(0x3fu << 20)) | 1u << 16 | 1u << 15 | 0x3fu << 20;
+	uint32_t c0 = gDev->mmio(0xd00);       // RPM_CONFIG0 (xe_gt_clock_init)
+	static const uint32_t freq[] = {24000000, 19200000, 38400000, 25000000};
+	gRefClock = ((c0 >> 3) & 7) < 4 ? freq[(c0 >> 3) & 7] >> (3 - ((c0 >> 1) & 3)) : 0;
+}
+
+// The PCI identity and the system memory size: what the device query and the BO accounting answer with.
+static void deviceIdentityInit() {
+	IOPCIDevice *p = gDev->pciDevice();
+	gDev->devId = p ? p->configRead16(kIOPCIConfigDeviceID) : 0;
+	gDev->revId = p ? p->configRead8(kIOPCIConfigRevisionID) : 0;
+	size_t sz = sizeof(gSysTotal);
+	sysctlbyname("hw.memsize", &gSysTotal, &sz, nullptr, 0);
+}
+
 // ─── bring-up: engine state, GuC with the copy class, CT, VRAM and the shared pages (gDevLock) ──────────────────
 int IntelXe::bringUp() {
 	if (up) return 0;
@@ -2058,7 +2099,6 @@ int IntelXe::bringUp() {
 	if (!bar2) bar2 = pci->mapDeviceMemoryWithRegister(0x18, kIOMapWriteCombineCache);
 	if (!bar2) return ENXIO;
 	if (!forcewake(true)) return ETIMEDOUT;
-	gWmtpFused = rd(kXeFuse4) & kXeCfegWmtpDisable;   // catpatch (xe_gt.c has_wmtp_disabled)
 	vramEnd = vramUsableEnd();
 	// rb7j: the GuC's UM queues at the top stay out of the BO allocator (set here too, in case no full GuC load came
 	// first; the GuC loads that follow use the same range)
@@ -2068,25 +2108,10 @@ int IntelXe::bringUp() {
 	say("BAR2 window %llu MB, VRAM for BOs %llu MB\n", vramVisible >> 20, vramEnd >> 20);
 	wr(0x4194, rd(0x4194) | 1u << 6);   // Wa_16023588340: XE2_GAMREQSTRM_CTRL CG_DIS_CNTLBUS
 	wr(0xb194 + 3 * 8, 0xf);             //                 XEHPC_L3CLOS_MASK(3)
-	gGeomDss = rd(XELP_GT_GEOMETRY_DSS_ENABLE);
-	gCompDss = rd(XEHP_GT_COMPUTE_DSS_ENABLE);
-	gEuMask = rd(XELP_EU_ENABLE);
-	uint32_t fuse3 = rd(0x9118);         // MIRROR_FUSE3: node enable 31:16, L3 mode pattern 7:4
-	gL3Mask = 0;
-	for (uint32_t b = 0; b < 16; b++)
-		if (fuse3 >> 16 & 1u << b) gL3Mask |= (uint64_t)((fuse3 >> 4) & 0xf) << (b * 4);
-	// FF_MODE is not masked: keep the power-on value, set DIS_MESH_PARTIAL_AUTOSTRIP | DIS_MESH_AUTOSTRIP and
-	// VS_HIT_MAX_VALUE 25:20 = 0x3f (Wa_14021490052, lrc tuning)
-	gFfMode = (rd(0x6210) & ~(0x3fu << 20)) | 1u << 16 | 1u << 15 | 0x3fu << 20;
-	uint32_t c0 = rd(0xd00);             // RPM_CONFIG0 (xe_gt_clock_init)
-	static const uint32_t freq[] = {24000000, 19200000, 38400000, 25000000};
-	gRefClock = ((c0 >> 3) & 7) < 4 ? freq[(c0 >> 3) & 7] >> (3 - ((c0 >> 1) & 3)) : 0;
+	fuseInfoInit();
 	pcStart();
 	forcewake(false);
-	devId = pci->configRead16(kIOPCIConfigDeviceID);
-	revId = pci->configRead8(kIOPCIConfigRevisionID);
-	size_t sz = sizeof(gSysTotal);
-	sysctlbyname("hw.memsize", &gSysTotal, &sz, nullptr, 0);
+	deviceIdentityInit();
 
 	IOLockLock(gResLock);
 	const bool vramOk = buddyInit(&gVis, vramUserStart, vramVisible) && buddyInit(&gHi, vramVisible, vramEnd);
@@ -2122,6 +2147,10 @@ int IntelXe::vfDeviceInit() {
 		say("VF device init: no GGTT window from the PF (%d)\n", qerr);
 		return ENODEV;
 	}
+	// The values the PF's bring-up reads from the GT (fuses, reference clock, PCI identity, RAM size): the VF reads
+	// the registers through its relay, so the device query and the BO accounting answer with real values here too.
+	fuseInfoInit();
+	deviceIdentityInit();
 	// The engine registers (VF-owned), the GT-level workarounds/PAT/MOCS and the GuC load skipped in its VF branch.
 	const int eerr = firstBatchSetupOnly();
 	if (eerr) {
@@ -2131,9 +2160,15 @@ int IntelXe::vfDeviceInit() {
 	if (!gSeqnoMem) gSeqnoMem = alloc(kSlots * kSlotBytes, false);
 	if (!gSeqnoMem || ggttMap(gSeqnoMem, seqnoG)) return ENOMEM;
 	if (scratchInit()) return ENOMEM;   // page tables in system memory: the integrated path's first real user
-	recordGolden();
+	const int gerr = recordGolden();
 	if (gIrqWanted && !irqOn && !irqInit()) say("VF device init: no MSI interrupt\n");
 	if (irqOn) irqGtEnable();
+	// Up only once the golden contexts were recorded on every engine class: without them the contexts have no
+	// saved image and the first user submission fails in the GuC instead (a CAT error or a lost schedule).
+	if (gerr) {
+		say("VF device init: golden contexts failed (%d): device NOT up\n", gerr);
+		return gerr;
+	}
 	// The VF is functionally up: its GuC runs our contexts (the golden records above), its page tables are system
 	// memory and its GGTT is the PF's window with relayed PTEs. The first client ioctl is the next thing to test.
 	up = true;
@@ -2517,6 +2552,10 @@ uint32_t xeGgttInvalidate(uint32_t gt) {
 	if (!gDev) return 0;   // set in IntelXe::start before any GGTT mapping
 	const bool viaGuc = gDev->up && gTlbLock && !gResetting && !gSuspended && !gDev->suspended && !gWedged &&
 		!gDev->h2gDead[0];
+	// A VF has no MMIO TLB invalidation register to write (i915's gen12vf_ggtt_invalidate only ever uses the GuC,
+	// and only when it is ready), and the PF applied the relayed PTE updates on its side: without a ready CT
+	// there is nothing left to do.
+	if (gIsVf && !viaGuc) return 0;
 	if (!viaGuc) {
 		gDev->ggttInvalidateMmio(gt);
 		gGgttSt.mmio++;
@@ -2524,7 +2563,7 @@ uint32_t xeGgttInvalidate(uint32_t gt) {
 		return 0;
 	}
 	const bool media = gDev->mediaOn();
-	if (gt && !media) {
+	if (gt && !media && !gIsVf) {
 		gDev->ggttInvalidateMmio(gt);   // a media GT whose GuC is being loaded: its MMIO path
 		dgPut(gDgMisc, kDgGgttMmio, 0, 0, 0, 0, gt, 0, 0);   // catdiag
 	}
@@ -2538,10 +2577,12 @@ uint32_t xeGgttInvalidate(uint32_t gt) {
 	if (media) gDev->guc(a, 3, MEDIA_GT_GSI_OFFSET);
 	dgTlb(seq, a[2], 0, 0, 0, !err, media);   // catdiag
 	IOLockUnlock(gTlbLock);
-	if (err) {   // the H2G did not go out: the MMIO path for this one; a later completion covers the seqno
-		gDev->ggttInvalidateMmio(0);
-		gGgttSt.mmio++;
-		dgPut(gDgMisc, kDgGgttMmio, 0, 0, 0, 0, 0, 0, 0);   // catdiag
+	if (err) {   // the H2G did not go out: the MMIO path for this one (the PF only); a later completion covers the seqno
+		if (!gIsVf) {
+			gDev->ggttInvalidateMmio(0);
+			gGgttSt.mmio++;
+			dgPut(gDgMisc, kDgGgttMmio, 0, 0, 0, 0, 0, 0, 0);   // catdiag
+		}
 		return 0;
 	}
 	gGgttSt.guc++;
@@ -2567,6 +2608,14 @@ bool xeGgttInvalWait(uint32_t seq) {
 		gGgttSt.timeouts++;
 		g2hLog("GGTT invalidation %u: no completion within %llu ms (done %u/%u)\n", seq, kTlbWaitNs / 1000000ull,
 			gDev->tlbDone, gDev->mTlbDone);
+		// A DONE the GuC never sent holds every later invalidation behind it (they complete in order, and each
+		// queue's LRC mapping waits for its own): move the done counters past it, as tlbStallCheck does at the
+		// fence timeout (xe_tlb_inval_fence_timeout signals it done), and say so.
+		IOLockLock(gTlbLock);
+		if (!xeSeqDone(gDev->tlbDone, seq)) gDev->tlbDone = seq;
+		if (gDev->mediaOn() && !xeSeqDone(gDev->mTlbDone, seq)) gDev->mTlbDone = seq;
+		IOLockUnlock(gTlbLock);
+		xeTlbWordPublish();
 		return false;
 	}
 	return !err;
@@ -3064,6 +3113,7 @@ static int scratchInit() {
 		const uint64_t v = emptyEntry(lvl, true);
 		volatile uint64_t *p = vram64(t);
 		for (int i = 0; i < 512; i++) p[i] = v;
+		ptFlush(p, 4096);
 	}
 	return 0;
 }
@@ -3088,7 +3138,9 @@ static void ptSet(PtNode *n, uint32_t idx, uint64_t v) {
 	if (old == empty && v != empty) n->used++;
 	else if (old != empty && v == empty) n->used--;
 	n->e[idx] = v;
-	vram64(n->dpa)[idx] = v;
+	volatile uint64_t *gpu = vram64(n->dpa);
+	gpu[idx] = v;
+	ptFlush(&gpu[idx], 8);
 }
 
 // A table at `level` whose entries stand for parent entry `from` (a huge leaf to split, or empty).
@@ -3120,8 +3172,8 @@ static PtNode *ptNodeNew(int level, uint64_t from, bool scratch) {
 	// stores to different lines may become visible in any order, and a walk by a running batch that met the new parent
 	// entry first would read the page's previous contents (an older table, or a BO's data: a CAT error). xe writes a new
 	// table well before the update that links it (xe_pt_stage_bind, then the commit), with locked operations between;
-	// here the two are back to back.
-	asm volatile("sfence" : : : "memory");
+	// here the two are back to back. In system memory the same holds for cached lines: ptFlush pushes them out.
+	ptFlush(gpu, 4096);
 	return n;
 }
 
@@ -7526,6 +7578,84 @@ uint64_t xeEvictNow(int pid) {
 	return freed;
 }
 
+// On a failed golden run: what the queue and the engine left behind. The seqno slot says how far the job got (0
+// completed, 1 the ring's start store, 2 the context timestamp it recorded, 3 a media job's engine), the LRC's ring
+// head/tail whether the ring moved, the flush scratch whether the pre-batch invalidation completed. say():
+// debug.intelxe.state keeps it.
+static void goldenDiag(const XeQueue *q, const XeFence &f) {
+	auto *misc = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes());
+	const uint32_t scratch = misc[(kFlushScratchG - miscG) / 4];
+	auto *regs = lrcRegs(const_cast<XeQueue *>(q));
+	lrcReadPrep(const_cast<XeQueue *>(q), regs + CTX_RING_HEAD, 8);
+	say("golden diag class %u guc_id %u: slot %u gen %u (queue %u), fence %u gen %u; seqno %u submitted %u tail 0x%x; "
+		"slot done %u start %u ctxTs %u engine %u; flush scratch %u; LRC head 0x%x tail 0x%x; guc state 0x%x\n",
+		q->cls, q->gucId, q->slot, f.gen, q->gen, f.seqno, f.gen, q->seqno, q->submitted, q->tail,
+		slotWord(q->slot, 0), slotWord(q->slot, 1), slotWord(q->slot, 2), slotWord(q->slot, 3), scratch,
+		regs[CTX_RING_HEAD], regs[CTX_RING_TAIL], gGucState[gtIdx(q->eng->gt)][q->gucId]);
+}
+
+// One class's golden recording: a job on context a, a second context b so a is switched out and saved, and a's image
+// kept. Every stage is named on failure.
+static int goldenClass(XeVm *vm, const XeEngine &e, const uint32_t *svg, uint32_t nSvg) {
+	XeQueue *a = nullptr, *b = nullptr;
+	XeFence fa {}, fb {};
+	const char *stage = "create a";
+	gGoldenOk[e.gucClass] = false;
+	// Each stage named on failure: on a VF the GuC accepted the context but never ran it (ETIME at the wait),
+	// so which stage failed is the first thing the log must say.
+	int err = queueCreate(vm, e.drmClass, e.logical, &a);
+	if (!err) {
+		stage = "submit a";
+		err = queueSubmitKernel(a, 0, &fa, nSvg ? svg : nullptr, nSvg);
+	}
+	if (!err) {
+		stage = "wait a";
+		err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(fa); });
+	}
+	if (!err) {
+		stage = "create b";
+		err = queueCreate(vm, e.drmClass, e.logical, &b);
+	}
+	if (!err) {
+		stage = "submit b";
+		err = queueSubmitKernel(b, 0, &fb);
+	}
+	if (!err) {
+		stage = "wait b";
+		err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(fb); });
+	}
+	if (!err) {
+		uint8_t *src = a->lrcCpu + ringSize;
+		uint8_t *dst = gDev->miscBytes() + (e.gucClass == 0 ? goldenRcsOff : e.gucClass == 4 ? goldenCcsOff : goldenOff);
+		if (a->lrcBlk) gDev->l2Flush();   // the context save went through the GPU's L2
+		lrcReadPrep(a, src, e.lrcSize);
+		memcpy(dst, src, e.lrcSize);
+		flushRange(dst, e.lrcSize);
+		gGoldenOk[e.gucClass] = true;
+		if (e.gucClass == 0) {   // waaudit + catpatch: what a context saved from the engine's power-on state holds
+			const auto *r = reinterpret_cast<const uint32_t *>(dst + 0x1000);
+			gGoldenCtxCtl = r[CTX_CONTEXT_CONTROL];
+			gGoldenCc1Reg = r[kXeCtxCsChicken1 - 1];
+			gGoldenCc1 = r[kXeCtxCsChicken1];
+		}
+	}
+	say("golden context class %u: %s%s\n", e.drmClass, err ? "FAILED" : "recorded",
+		!nSvg ? "" : " (Wa_14019789679: SVG state)");
+	if (err) say("golden context class %u: error %d at '%s'\n", e.drmClass, err, stage);
+	if (err) {
+		if (b) goldenDiag(b, fb);
+		else if (a) goldenDiag(a, fa);
+	}
+	if (!err && e.gucClass == 0)
+		say("golden render context: saved CONTEXT_CONTROL 0x%08x, CS_CHICKEN1 slot [0x%x] = 0x%08x (%s); "
+			"debug.intelxe.default_lrc %d\n", gGoldenCtxCtl, gGoldenCc1Reg, gGoldenCc1,
+			xeGpgpuName(xeCtxGpgpuLevel(reinterpret_cast<const uint32_t *>(gDev->miscBytes() + goldenRcsOff + 0x1000))),
+			gDefaultLrc);
+	if (b) queueTeardown(b);
+	if (a) queueTeardown(a);
+	return err;
+}
+
 // xe_gt_record_default_lrcs: per engine class run a job on one context, switch to a second context so the first is
 // saved, and keep its image (PPHWSP + context registers) as the class's golden context, where the ADS already points
 // (guc_golden_lrc_populate). The render context carries our LRC workarounds from its ring prologue.
@@ -7538,10 +7668,6 @@ static int recordGolden() {
 		const XeEngine &e = gEngines[i];
 		if (done[e.gucClass]) continue;
 		done[e.gucClass] = true;
-		XeQueue *a = nullptr, *b = nullptr;
-		XeFence fa, fb;
-		const char *stage = "create a";
-		gGoldenOk[e.gucClass] = false;
 		// waaudit: Wa_14019789679 (xe_wa_oob.rules:35-36; xe_gt.c emit_wa_job -> xe_lrc_emit_hwe_state_instructions):
 		// the render golden context's job carries the SVG 3DSTATE instructions (zero payload), as the job's commands
 		// after its invalidating PIPE_CONTROL, where Linux's WA batch runs. debug.intelxe.wa_skip bit 0 leaves them out.
@@ -7549,54 +7675,13 @@ static int recordGolden() {
 		uint32_t nSvg = 0;
 		if (!((uint32_t)gWaSkip & kXeWaSkipSvgState) && xeWa14019789679({gXePlat->graphicsVerx100, 0, false}, e.drmClass))
 			nSvg = xeSvgStateEmit(svg, xeSvgStateDwords(), gXePlat->graphicsVerx100);
-		// Each stage named on failure: on a VF the GuC accepted the context but never ran it (ETIME at the wait),
-		// so which stage failed is the first thing the log must say.
-		err = queueCreate(vm, e.drmClass, e.logical, &a);
-		if (!err) {
-			stage = "submit a";
-			err = queueSubmitKernel(a, 0, &fa, nSvg ? svg : nullptr, nSvg);
+		err = goldenClass(vm, e, svg, nSvg);
+		// On a VF the first context on an engine after boot can miss its scheduling once and run afterwards (the
+		// failure is diagnosed above and in goldenDiag); one retry tells that apart from a real failure.
+		if (err && gIsVf) {
+			say("golden context class %u: retrying once on the VF\n", e.drmClass);
+			err = goldenClass(vm, e, svg, nSvg);
 		}
-		if (!err) {
-			stage = "wait a";
-			err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(fa); });
-		}
-		if (!err) {
-			stage = "create b";
-			err = queueCreate(vm, e.drmClass, e.logical, &b);
-		}
-		if (!err) {
-			stage = "submit b";
-			err = queueSubmitKernel(b, 0, &fb);
-		}
-		if (!err) {
-			stage = "wait b";
-			err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(fb); });
-		}
-		if (!err) {
-			uint8_t *src = a->lrcCpu + ringSize;
-			uint8_t *dst = gDev->miscBytes() + (e.gucClass == 0 ? goldenRcsOff : e.gucClass == 4 ? goldenCcsOff : goldenOff);
-			if (a->lrcBlk) gDev->l2Flush();   // the context save went through the GPU's L2
-			lrcReadPrep(a, src, e.lrcSize);
-			memcpy(dst, src, e.lrcSize);
-			flushRange(dst, e.lrcSize);
-			gGoldenOk[e.gucClass] = true;
-			if (e.gucClass == 0) {   // waaudit + catpatch: what a context saved from the engine's power-on state holds
-				const auto *r = reinterpret_cast<const uint32_t *>(dst + 0x1000);
-				gGoldenCtxCtl = r[CTX_CONTEXT_CONTROL];
-				gGoldenCc1Reg = r[kXeCtxCsChicken1 - 1];
-				gGoldenCc1 = r[kXeCtxCsChicken1];
-			}
-		}
-		say("golden context class %u: %s%s\n", e.drmClass, err ? "FAILED" : "recorded",
-			!nSvg ? "" : " (Wa_14019789679: SVG state)");
-		if (err) say("golden context class %u: error %d at '%s'\n", e.drmClass, err, stage);
-		if (!err && e.gucClass == 0)
-			say("golden render context: saved CONTEXT_CONTROL 0x%08x, CS_CHICKEN1 slot [0x%x] = 0x%08x (%s); "
-				"debug.intelxe.default_lrc %d\n", gGoldenCtxCtl, gGoldenCc1Reg, gGoldenCc1,
-				xeGpgpuName(xeCtxGpgpuLevel(reinterpret_cast<const uint32_t *>(gDev->miscBytes() + goldenRcsOff + 0x1000))),
-				gDefaultLrc);
-		if (b) queueTeardown(b);
-		if (a) queueTeardown(a);
 	}
 	vmPut(vm);
 	return err;
@@ -9701,6 +9786,7 @@ static int pmCopyAll(bool toSys) {
 static void ptRewrite(const PtNode *n) {
 	volatile uint64_t *gpu = vram64(n->dpa);
 	for (uint32_t i = 0; i < 512; i++) gpu[i] = n->e[i];
+	ptFlush(gpu, 4096);
 	if (n->child)
 		for (uint32_t i = 0; i < 512; i++)
 			if (n->child[i]) ptRewrite(n->child[i]);
@@ -9881,6 +9967,7 @@ int xeResume() {
 	for (int lvl = 2; lvl <= 3; lvl++) {
 		volatile uint64_t *p = vram64(lvl == 2 ? gScratchL2 : gScratchL3);
 		for (int i = 0; i < 512; i++) p[i] = emptyEntry(lvl, true);
+		ptFlush(p, 4096);
 	}
 	if (gMigVm) ptRewrite(gMigVm->top);
 	IOLockLock(gClientsLock);

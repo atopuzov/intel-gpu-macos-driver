@@ -45,6 +45,23 @@ static uint32_t gem(uint64_t size, uint32_t placement, uint32_t flags, uint16_t 
 	return g.handle;
 }
 
+// A BO in VRAM where the device has it, in system memory otherwise: an integrated device (and our virtual Intel
+// VF) has no VRAM region, so the placement check refuses bit 1 (EINVAL). The rest of the test then still exercises
+// submission, binds and PAT indices on the same BO, which is what it is for.
+static uint32_t gemVramOrSys(uint64_t size, uint32_t flags, uint16_t caching) {
+	struct drm_xe_gem_create g = {.size = size, .placement = 2, .flags = flags, .cpu_caching = caching};
+	if (xioctl(DRM_IOCTL_XE_GEM_CREATE, &g)) {
+		g.placement = 1;
+		g.flags &= ~(uint32_t)DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM;
+		if (xioctl(DRM_IOCTL_XE_GEM_CREATE, &g)) {
+			fprintf(stderr, "GEM_CREATE failed: %d\n", errno);
+			exit(1);
+		}
+		printf("(no VRAM region: this BO is in system memory)\n");
+	}
+	return g.handle;
+}
+
 static void *map(uint32_t handle, uint64_t size) {
 	struct drm_xe_gem_mmap_offset m = {.handle = handle};
 	if (xioctl(DRM_IOCTL_XE_GEM_MMAP_OFFSET, &m)) return NULL;
@@ -151,7 +168,7 @@ int main(int argc, char **argv) {
 	}
 	uint32_t batch = gem(0x10000, 1, 0, DRM_XE_GEM_CPU_CACHING_WB);
 	uint32_t target = gem(0x1000, 1, 0, DRM_XE_GEM_CPU_CACHING_WB);
-	uint32_t vbo = gem(0x10000, 2, DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM, DRM_XE_GEM_CPU_CACHING_WC);
+	uint32_t vbo = gemVramOrSys(0x10000, DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM, DRM_XE_GEM_CPU_CACHING_WC);
 	uint32_t *bb = map(batch, 0x10000), *tg = map(target, 0x1000), *vr = map(vbo, 0x10000);
 	if (!bb || !tg || !vr) {
 		fprintf(stderr, "map failed\n");
@@ -255,7 +272,7 @@ int main(int argc, char **argv) {
 	// Mesa's layout: batch in CPU-visible VRAM written through the WC mapping, target in system memory bound with
 	// PAT 1 (Mesa's cached-coherent index), and the same target again with PAT 0.
 	{
-		uint32_t vb = gem(0x10000, 2, DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM, DRM_XE_GEM_CPU_CACHING_WC);
+		uint32_t vb = gemVramOrSys(0x10000, DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM, DRM_XE_GEM_CPU_CACHING_WC);
 		uint32_t t1 = gem(0x1000, 1, 0, DRM_XE_GEM_CPU_CACHING_WB), t0 = gem(0x1000, 1, 0, DRM_XE_GEM_CPU_CACHING_WB);
 		uint32_t *vbb = map(vb, 0x10000), *m1 = map(t1, 0x1000), *m0 = map(t0, 0x1000);
 		CHECK(bind(vc.vm_id, vb, 0x400000, 0x10000, 0));
