@@ -29,32 +29,36 @@ sleep 1
 sysctl -n debug.intelxe.state | tail -8
 if ! sysctl -n debug.intelxe.state | grep -q 'device up'; then echo "   device not up: the matrix stops (power cycle needed)"; exit 0; fi
 
-# 1. the level-shift theory: the platform's 3-level root + the context restore enabled.
-say "test 1: pt_root_level=3 ctx_restore=1"
-set_k debug.intelxe.pt_root_level=3 debug.intelxe.ctx_restore=1
-$OUT/vfppgtt | tail -1
-if $OUT/vfppgtt 2>/dev/null | grep -q 'PPGTT IS HONORED'; then echo "   FIX: the platform root level + restore"; exit 0; fi
-set_k debug.intelxe.pt_root_level=4 debug.intelxe.ctx_restore=0
+# 1. FORCE_RESTORE: i915 hands the GuC lrc_descriptor(ce) | CTX_DESC_FORCE_RESTORE on EVERY submission (lrc_update_regs),
+#    which makes the engine restore the context (the PDP included) whatever CONTEXT_CONTROL says. We never set it.
+say "test 1: force_restore=1"
+set_k debug.intelxe.force_restore=1
+out=$($OUT/vfppgtt 2>&1 | tail -1); echo "$out"
+if echo "$out" | grep -q 'PPGTT IS HONORED'; then echo "   FIX: FORCE_RESTORE"; exit 0; fi
 
-# 2. identity-GGTT instruction: with batch_ggtt every batch start is GGTT; at 0xb4e3e000 the GGTT maps the misc
+# 2. the full i915 convention: FORCE_RESTORE + the 4-level PML4 root + the raw PDP0 address.
+say "test 2: force_restore=1 pt_root_level=3 pdp_raw=1"
+set_k debug.intelxe.pt_root_level=3 debug.intelxe.pdp_raw=1
+out=$($OUT/vfppgtt 2>&1 | tail -1); echo "$out"
+if echo "$out" | grep -q 'PPGTT IS HONORED'; then echo "   FIX: the i915 context convention"; exit 0; fi
+
+# 3. plus the context restore enabled (the earlier hang test).
+say "test 3: + ctx_restore=1"
+set_k debug.intelxe.ctx_restore=1
+out=$($OUT/vfppgtt 2>&1 | tail -1); echo "$out"
+if echo "$out" | grep -q 'PPGTT IS HONORED'; then echo "   FIX: FORCE_RESTORE with restore enabled"; exit 0; fi
+set_k debug.intelxe.force_restore=0 debug.intelxe.pt_root_level=4 debug.intelxe.pdp_raw=0 debug.intelxe.ctx_restore=0
+
+# 4. the identity-GGTT instruction: with batch_ggtt every batch start is GGTT; at 0xb4e3e000 the GGTT maps the misc
 #    page, so a clean completion (no CAT, no stores) proves the instruction mode is honored - the lever the
 #    identity design needs.
-say "test 2: batch_ggtt=1 at the GGTT-window VA"
+say "test 4: batch_ggtt=1 at the GGTT-window VA"
 set_k debug.intelxe.batch_ggtt=1
 $OUT/vfppgtt 0xb4e3e000 | tail -1
 set_k debug.intelxe.batch_ggtt=0
 
-# 3. the delayed golden retry: a context the GuC never scheduled at first can run after a pause.
-say "test 3: golden with a delayed retry (vf_retry_ms=500, vf_retry=2)"
-set_k debug.intelxe.vf_retry_ms=500 debug.intelxe.vf_retry=2
-set_k debug.intelxe.vf_relay=0
-set_k debug.intelxe.vf_relay=6
-sleep 1
-sysctl -n debug.intelxe.state | grep -E 'golden context|device init' | tail -6
-set_k debug.intelxe.vf_retry_ms=0 debug.intelxe.vf_retry=1
-
-# 4. the control matrix with everything at its default (a bypassed PPGTT completes through the GGTT content).
-say "test 4: defaults (control)"
+# 5. the control matrix with everything at its default (a bypassed PPGTT completes through the GGTT content).
+say "test 5: defaults (control)"
 $OUT/vfppgtt | tail -1
 
 echo
