@@ -7536,6 +7536,7 @@ static int recordGolden() {
 		done[e.gucClass] = true;
 		XeQueue *a = nullptr, *b = nullptr;
 		XeFence fa, fb;
+		const char *stage = "create a";
 		gGoldenOk[e.gucClass] = false;
 		// waaudit: Wa_14019789679 (xe_wa_oob.rules:35-36; xe_gt.c emit_wa_job -> xe_lrc_emit_hwe_state_instructions):
 		// the render golden context's job carries the SVG 3DSTATE instructions (zero payload), as the job's commands
@@ -7544,11 +7545,29 @@ static int recordGolden() {
 		uint32_t nSvg = 0;
 		if (!((uint32_t)gWaSkip & kXeWaSkipSvgState) && xeWa14019789679({gXePlat->graphicsVerx100, 0, false}, e.drmClass))
 			nSvg = xeSvgStateEmit(svg, xeSvgStateDwords(), gXePlat->graphicsVerx100);
-		if ((err = queueCreate(vm, e.drmClass, e.logical, &a)) || (err = queueSubmitKernel(a, 0, &fa, nSvg ? svg : nullptr, nSvg)))
-			break;
-		err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(fa); });
-		if (!err && !(err = queueCreate(vm, e.drmClass, e.logical, &b)) && !(err = queueSubmitKernel(b, 0, &fb)))
+		// Each stage named on failure: on a VF the GuC accepted the context but never ran it (ETIME at the wait),
+		// so which stage failed is the first thing the log must say.
+		err = queueCreate(vm, e.drmClass, e.logical, &a);
+		if (!err) {
+			stage = "submit a";
+			err = queueSubmitKernel(a, 0, &fa, nSvg ? svg : nullptr, nSvg);
+		}
+		if (!err) {
+			stage = "wait a";
+			err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(fa); });
+		}
+		if (!err) {
+			stage = "create b";
+			err = queueCreate(vm, e.drmClass, e.logical, &b);
+		}
+		if (!err) {
+			stage = "submit b";
+			err = queueSubmitKernel(b, 0, &fb);
+		}
+		if (!err) {
+			stage = "wait b";
 			err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(fb); });
+		}
 		if (!err) {
 			uint8_t *src = a->lrcCpu + ringSize;
 			uint8_t *dst = gDev->miscBytes() + (e.gucClass == 0 ? goldenRcsOff : e.gucClass == 4 ? goldenCcsOff : goldenOff);
@@ -7566,6 +7585,7 @@ static int recordGolden() {
 		}
 		say("golden context class %u: %s%s\n", e.drmClass, err ? "FAILED" : "recorded",
 			!nSvg ? "" : " (Wa_14019789679: SVG state)");
+		if (err) say("golden context class %u: error %d at '%s'\n", e.drmClass, err, stage);
 		if (!err && e.gucClass == 0)
 			say("golden render context: saved CONTEXT_CONTROL 0x%08x, CS_CHICKEN1 slot [0x%x] = 0x%08x (%s); "
 				"debug.intelxe.default_lrc %d\n", gGoldenCtxCtl, gGoldenCc1Reg, gGoldenCc1,

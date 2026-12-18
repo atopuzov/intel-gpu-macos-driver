@@ -196,3 +196,30 @@ Bring-up levels of `debug.intelxe.vf_relay` (xe_vf.cpp): 1 GuC MMIO + PF relay,
 2 + self-config KLVs, 3 + runtime registers, 4 + CT relay, 5 + MSI-X,
 6 + device init (`vfDeviceInit`: GGTT mappings through the relay, system-memory
 page tables, golden contexts, interrupts).
+
+## Where we stand (2026-12-18) and what to look at
+
+Working on the VM, confirmed live: the GuC MMIO channel, the VF/PF MMIO relay
+(handshake, runtime registers, GGTT PTE updates), the self-config KLVs, the CT
+and the CT relay handshake, MSI-X, and system-memory page tables. The VF service
+registers in the IORegistry (no Metal claim, no `IntelXeReady`).
+
+The current blocker: at level 6, `recordGolden` creates a GuC context and submits
+a batch, but the GuC never runs it (`error 101` = `ETIME` at the wait; teardown
+cannot confirm a schedule disable). The oracle says a VF's submission init is
+mandatory (`i915 __vf_guc_init` runs `intel_guc_submission_init`, SLPC/GUCRC
+off), and xe registers contexts with CT KLVs (`XE_GUC_ACTION_REGISTER_CONTEXT`),
+not through the ADS.
+
+How to look:
+
+- `sudo sysctl debug.intelxe.vf_relay=6` re-runs the whole sequence live; the
+  value is the level, any level 1..6 can be re-run without a reboot.
+- `sysctl -n debug.intelxe.state` is the step report (`say()` output - the
+  golden-context stage and error are named there).
+- `sudo /sbin/dmesg | grep IntelXe` is the kernel buffer: `LOG()` output only
+  (the unified log does not carry post-boot IOLog from this kext).
+- `ioreg -l -w0 -r -n IntelXe` shows `IntelXeVfBringup` (the summary line) and
+  `IntelXeVfDetected`.
+- A changed kext needs `kmutil load -z` + one reboot; `kextunload` works live
+  but a changed binary is refused by kernelmanagerd.
