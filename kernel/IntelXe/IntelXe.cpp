@@ -345,6 +345,10 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, ctx_restore, CTLFLAG_RW, &gCtxRestore, 0, "
 SYSCTL_INT(_debug_intelxe, OID_AUTO, asid_write, CTLFLAG_RW, &gAsidWrite, 0, "A/B: 1 = CTX_ASID is the VM's ASID (as before); 0 = 0 (xe writes it only where has_asid, not on Xe_LPG)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, force_restore, CTLFLAG_RW, &gForceRestore, 0, "A/B: 1 = the context descriptor gets FORCE_RESTORE (bit 2), as i915 sets it on every submission");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pt_root_level, CTLFLAG_RW, &gPtRootLevel, 0, "A/B: the PPGTT root level: 4 as before, 3 = the platform's vmMaxLevel (xe's root level on Xe_LPG)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, batch_ggtt, CTLFLAG_RW, &gBatchGgtt, 0, "every batch is emitted with MI_BATCH_BUFFER_START in GGTT mode (bit 8 clear): the identity-GGTT design's instruction, for live trials");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, pt_flush, CTLFLAG_RW, &gPtFlush, 0, "1 = page-table writes are flushed to the GPU (default); 0 = an sfence only (A/B)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, golden_wait_ms, CTLFLAG_RW, &gGoldenWaitMs, 0, "how long the golden recording waits for one job, in ms");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_retry, CTLFLAG_RW, &gVfRetry, 0, "how many times a failed golden engine class is retried on the VF");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, video, CTLFLAG_RW, &gVideoWanted, 0, "list the media GT's video decode engines (gt 1)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, media_slpc, CTLFLAG_RW, &gMediaSlpc, 0, "start SLPC on the media GuC (next media load)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vcs_single, CTLFLAG_RW, &gVcsSingle, 0, "rb7o: 1 = new video queues run on their first placement only (before rb7o); 0 = every placement in the GuC's logical mask, as xe (boot-arg -intelxe_vcssingle: 1)");

@@ -371,7 +371,7 @@ static volatile uint64_t *vram64(uint64_t dpa) {
 // otherwise the walk reads a stale line (an older table, or the BO that had the page before), which the engine
 // reports as a CAT error.
 static void ptFlush(const volatile void *p, size_t len) {
-	if (xePlatformBar2IsVram(gXePlat)) {
+	if (!gPtFlush || xePlatformBar2IsVram(gXePlat)) {
 		asm volatile("sfence" : : : "memory");
 		return;
 	}
@@ -3475,6 +3475,13 @@ int gPdpRaw = 0, gCtxMode = 3;
 // descriptor's FORCE_RESTORE bit (i915 sets it on every submission). pt_root_level: the PPGTT root level (4 as
 // before; 3 = the platform's vmMaxLevel, xe's xe_vm.c root level on Xe_LPG).
 int gCtxRestore = 0, gAsidWrite = 1, gForceRestore = 0, gPtRootLevel = 4;
+// debug.intelxe.batch_ggtt / pt_flush / golden_wait_ms / vf_retry: live levers for the remaining questions.
+// batch_ggtt: every batch is emitted with MI_BATCH_BUFFER_START in GGTT mode (bit 8 clear), the identity-GGTT
+// design's core instruction, so a user batch at a GGTT-window VA can be tried without a rebuild. pt_flush: the
+// page-table cache flush (1, the default; 0 = an sfence only, the A/B for whether it costs anything). golden_wait_ms:
+// how long the golden recording waits for a job (the first context on an engine can be slow). vf_retry: how many
+// times a failed golden class is retried on the VF.
+int gBatchGgtt = 0, gPtFlush = 1, gGoldenWaitMs = 1000, gVfRetry = 1;
 
 static int vmMap(XeVm *vm, XeBo *bo, uint64_t off, uint64_t range, uint64_t addr, uint16_t pat, uint32_t flags,
 	BindCtx *ctx, bool kernelHuge = false) {
@@ -4097,7 +4104,8 @@ static uint32_t jobPre(const XeQueue *q, uint64_t batch, uint32_t seq, bool flus
 	dw[n++] = 0;
 	dw[n++] = seq;
 	if (batch) {   // batch 0: a ring-only job (golden context recording, an exec without batch that has in-fences)
-		dw[n++] = MI_INSTR(0x31) | (gVfGgttBatch ? 0 : 1u << 8) | 1;   // MI_BATCH_BUFFER_START: PPGTT, or GGTT (vf_ggtt_batch)
+		const bool ggttBatch = gBatchGgtt || gVfGgttBatch == 1;
+		dw[n++] = MI_INSTR(0x31) | (ggttBatch ? 0 : 1u << 8) | 1;   // MI_BATCH_BUFFER_START: PPGTT, or GGTT (batch_ggtt)
 		dw[n++] = (uint32_t)batch;
 		dw[n++] = (uint32_t)(batch >> 32);
 	}
@@ -7679,7 +7687,7 @@ static int goldenClass(XeVm *vm, const XeEngine &e, const uint32_t *svg, uint32_
 	}
 	if (!err) {
 		stage = "wait a";
-		err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(fa); });
+		err = waitUntil(nullptr, (int64_t)(nowNs() + (uint64_t)gGoldenWaitMs * 1000000ull), kWaitKernel, [&] { return fenceSignaled(fa); });
 	}
 	if (!err) {
 		stage = "create b";
@@ -7691,7 +7699,7 @@ static int goldenClass(XeVm *vm, const XeEngine &e, const uint32_t *svg, uint32_
 	}
 	if (!err) {
 		stage = "wait b";
-		err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(fb); });
+		err = waitUntil(nullptr, (int64_t)(nowNs() + (uint64_t)gGoldenWaitMs * 1000000ull), kWaitKernel, [&] { return fenceSignaled(fb); });
 	}
 	if (!err) {
 		uint8_t *src = a->lrcCpu + ringSize;
@@ -7791,9 +7799,9 @@ static int recordGolden() {
 			nSvg = xeSvgStateEmit(svg, xeSvgStateDwords(), gXePlat->graphicsVerx100);
 		err = goldenClass(vm, e, svg, nSvg);
 		// On a VF the first context on an engine after boot can miss its scheduling once and run afterwards (the
-		// failure is diagnosed above and in goldenDiag); one retry tells that apart from a real failure.
-		if (err && gIsVf) {
-			say("golden context class %u: retrying once on the VF\n", e.drmClass);
+		// failure is diagnosed above and in goldenDiag); the retries tell that apart from a real failure.
+		for (int t = 0; err && gIsVf && t < gVfRetry; t++) {
+			say("golden context class %u: retry %d of %d on the VF\n", e.drmClass, t + 1, gVfRetry);
 			err = goldenClass(vm, e, svg, nSvg);
 		}
 	}
