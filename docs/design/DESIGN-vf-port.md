@@ -122,6 +122,17 @@ relay action and waits on the relay's invalidate, instead of calling
 ggttPteWrite. The fixed offsets themselves remain valid: the VF GGTT model is
 base 0 over the full GUC_GGTT_TOP range.
 
+## The PTE relay message (i915 oracle: gt/iov/intel_iov_ggtt.c)
+
+intel_iov_ggtt_vf_update_pte sends VF2PF_MMIO_UPDATE_GGTT over the relay:
+- offset is the PTE index relative to the VF ggtt_base (offset >> PAGE_SHIFT - base >> PAGE_SHIFT)
+- a batch of PTEs with a mode: DUPLICATE (same PTE repeated), REPLICATE (consecutive
+  PTEs), or the _LAST variants; max PTEs is larger once the CT is enabled
+- the PF validates the range against the VF provisioning, writes the PTEs and
+  acknowledges; the VF then runs the invalidate.
+So IntelXe's ggttMap VF branch = batch the PTE writes, send UPDATE_GGTT, wait for the
+ack, then the normal invalidate. The ABI struct names are in i915_sriov_types.h.
+
 ## Safety rules
 
 - Never touch PF-only registers; reads first, one write at a time.
