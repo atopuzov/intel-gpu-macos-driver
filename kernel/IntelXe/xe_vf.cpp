@@ -19,7 +19,7 @@ extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte
 	sysctl__debug_intelxe_asid_write, sysctl__debug_intelxe_force_restore, sysctl__debug_intelxe_pt_root_level,
 	sysctl__debug_intelxe_batch_ggtt, sysctl__debug_intelxe_pt_flush, sysctl__debug_intelxe_golden_wait_ms,
 	sysctl__debug_intelxe_vf_retry, sysctl__debug_intelxe_vf_retry_ms, sysctl__debug_intelxe_vf_guc_wait_ms,
-	sysctl__debug_intelxe_vf_guc_busy_ms, sysctl__debug_intelxe_vf_reset_tries;
+	sysctl__debug_intelxe_vf_guc_busy_ms, sysctl__debug_intelxe_vf_reset_tries, sysctl__debug_intelxe_vf_guc_retries;
 static int gVfRelayLevel = 0;          // the level last asked for (read back by the sysctl)
 static IntelXe *gVfDev = nullptr;      // the VF instance the sysctl runs on (set by vfSurvey)
 static int vfRelayHandler SYSCTL_HANDLER_ARGS {
@@ -57,7 +57,7 @@ static constexpr uint32_t KLV_GGTT_START = 0x0001, KLV_GGTT_SIZE = 0x0002,
 // HXG message fields (abi/guc_messages_abi.h): ORIGIN bit 31 (host 0, GuC 1), TYPE 30:28. H2G: REQUEST 0,
 // FAST_REQUEST 2. G2H: RESPONSE_SUCCESS 7, RESPONSE_FAILURE 6, BUSY 3, RETRY 5.
 static constexpr uint32_t HXG_ORIGIN = 1u << 31;
-static constexpr uint32_t HXG_TYPE_SUCCESS = 7u, HXG_TYPE_FAILURE = 6u;
+static constexpr uint32_t HXG_TYPE_SUCCESS = 7u, HXG_TYPE_FAILURE = 6u, HXG_TYPE_RETRY = 5u;
 // Relay transport actions (xe abi/guc_actions_sriov_abi.h): VF2GUC_RELAY_TO_PF carries the inner VF/PF message,
 // the PF's answer comes back as the GUC2VF_RELAY_FROM_PF event with the same relay id.
 static constexpr uint32_t VF2GUC_RELAY_TO_PF = 0x5103, GUC2VF_RELAY_FROM_PF = 0x5102;
@@ -74,26 +74,36 @@ uint32_t gGgttBase;
 // re-post on BUSY/RETRY while Linux re-posts) is the model: one request, a bounded wait, never a storm of re-posts.
 // The budgets are sysctls (debug.intelxe.vf_guc_wait_ms / vf_guc_busy_ms / vf_reset_tries) because a slow-to-answer
 // GuC and a wedged one look alike from here.
-int gVfGucWaitMs = 50, gVfGucBusyMs = 2000, gVfResetTries = 10;
+int gVfGucWaitMs = 50, gVfGucBusyMs = 2000, gVfResetTries = 10, gVfGucRetries = 8;
 int IntelXe::vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4]) {
 	if (!bar0) return ENXIO;
 	if (len < 1 || len > 4) return EINVAL;
-	for (uint32_t i = 0; i < len; i++) wr(VF_SW_FLAG0 + 4 * i, req[i]);
-	(void)rd(VF_SW_FLAG0 + 12);   // post the request before notifying
-	wr(GUC_HOST_INTERRUPT, 0);
 	uint32_t h = 0;
-	if (!waitFor(VF_SW_FLAG0, HXG_ORIGIN, HXG_ORIGIN, (uint32_t)gVfGucWaitMs * 1000, &h)) {
-		LOG("VF: MMIO 0x%04x: no reply from the GuC (VF_SW_FLAG0 0x%08x, sent 0x%08x 0x%08x)", req[0] & 0xffff, h,
-			req[0], len > 1 ? req[1] : 0);
-		return ETIMEDOUT;
+	for (uint32_t tries = 0;; tries++) {
+		for (uint32_t i = 0; i < len; i++) wr(VF_SW_FLAG0 + 4 * i, req[i]);
+		(void)rd(VF_SW_FLAG0 + 12);   // post the request before notifying
+		wr(GUC_HOST_INTERRUPT, 0);
+		h = 0;
+		if (!waitFor(VF_SW_FLAG0, HXG_ORIGIN, HXG_ORIGIN, (uint32_t)gVfGucWaitMs * 1000, &h)) {
+			LOG("VF: MMIO 0x%04x: no reply from the GuC (VF_SW_FLAG0 0x%08x, sent 0x%08x 0x%08x)", req[0] & 0xffff, h,
+				req[0], len > 1 ? req[1] : 0);
+			return ETIMEDOUT;
+		}
+		if (((h >> 28) & 7) == 3) waitFor(VF_SW_FLAG0, 6u << 28, 6u << 28, (uint32_t)gVfGucBusyMs * 1000, &h);   // BUSY, then the result
+		// HXG RETRY asks for the request to be sent again (i915 re-posts it, the Windows driver gives up): re-post,
+		// bounded by debug.intelxe.vf_guc_retries.
+		if (((h >> 28) & 7) == HXG_TYPE_RETRY && tries < (uint32_t)gVfGucRetries) {
+			IOSleep(1);
+			continue;
+		}
+		break;
 	}
-	if (((h >> 28) & 7) == 3) waitFor(VF_SW_FLAG0, 6u << 28, 6u << 28, (uint32_t)gVfGucBusyMs * 1000, &h);   // BUSY, then the result
 	if (reply)
 		for (uint32_t i = 0; i < 4; i++) reply[i] = i ? rd(VF_SW_FLAG0 + 4 * i) : h;
 	const uint32_t type = (h >> 28) & 7;
 	if (type == HXG_TYPE_SUCCESS) return 0;
 	LOG("VF: MMIO 0x%04x: GuC %s 0x%08x (payload 0x%08x 0x%08x 0x%08x)", req[0] & 0xffff,
-		type == HXG_TYPE_FAILURE ? "failure" : type == 5 ? "retry" : "unexpected reply", h,
+		type == HXG_TYPE_FAILURE ? "failure" : type == HXG_TYPE_RETRY ? "retry" : "unexpected reply", h,
 		rd(VF_SW_FLAG0 + 4), rd(VF_SW_FLAG0 + 8), rd(VF_SW_FLAG0 + 12));
 	return EIO;
 }
@@ -544,6 +554,7 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_wait_ms);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_busy_ms);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_reset_tries);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_retries);
 		vfOidRegistered = true;
 	}
 	int relay = 0;
@@ -561,6 +572,7 @@ int IntelXe::vfRun(int level) {
 // stop(): the VF sysctl goes before its parent node (debug.intelxe), which start registered in the VF path too.
 void vfSysctlUnregister() {
 	if (!vfOidRegistered) return;
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_guc_retries);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_tries);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_guc_busy_ms);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_guc_wait_ms);
