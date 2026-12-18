@@ -7770,11 +7770,23 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	bo->sys = m;
 	OSAddAtomic64(0x1000, const_cast<SInt64 *>(&gSysUsed));
 	int err = bo->dma.map(m) ? 0 : ENOMEM;
+	// The batch stores a marker into the misc page THROUGH THE GGTT (a store that works in either address space),
+	// then ends. It is bound at exactly the marker's GGTT address, and that address holds a guard MI_BATCH_BUFFER_END
+	// before the run: if the engine fetched the batch through the PPGTT, our store runs and the guard location reads
+	// the marker; if it fetched through the GGTT, it executed the guard and the location still reads END. The
+	// completion alone cannot tell the two apart - the readback can.
+	const uint64_t va = (uint64_t)gGgttBase + miscG + targetOff + 0xa00;   // window VA = the marker's GGTT address
 	auto *w = static_cast<uint32_t *>(m->getBytesNoCopy());
-	w[0] = 0xa << 23;   // MI_BATCH_BUFFER_END
-	w[1] = 0;
-	flushRange(w, 8);
-	const uint64_t va = 0x100000;
+	auto *mk = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + targetOff + 0xa00);
+	*mk = 0xa << 23;   // the guard
+	flushRange(const_cast<uint32_t *>(mk), 4);
+	w[0] = MI_STORE_DATA_IMM | MI_SDI_GGTT | MI_SDI_NUM_DW(1);
+	w[1] = (uint32_t)va;
+	w[2] = 0;
+	w[3] = 0xfeedf00d;
+	w[4] = 0xa << 23;   // MI_BATCH_BUFFER_END
+	w[5] = 0;
+	flushRange(w, 24);
 	BindCtx ctx = {};
 	ctx.clear = {0, ~0u, 0, 0};
 	XeQueue *q = nullptr;
@@ -7790,8 +7802,10 @@ static int vfPpgttBatchTest(XeVm *vm) {
 		if (!err) err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(f); });
 		if (!err && q->banned) err = EIO;   // the ban completed the fence, not the job
 	}
-	say("VF PPGTT batch in the kernel VM: %s (%d), seqno slot done %u start %u\n", err ? "FAILED" : "completed", err,
-		q ? slotWord(q->slot, 0) : 0, q ? slotWord(q->slot, 1) : 0);
+	say("VF PPGTT batch in the kernel VM: %s (%d), seqno slot done %u start %u; marker 0x%08x -> %s\n",
+		err ? "FAILED" : "completed", err, q ? slotWord(q->slot, 0) : 0, q ? slotWord(q->slot, 1) : 0, *mk,
+		*mk == 0xfeedf00d ? "THE FETCH USED THE PPGTT" : *mk == 0xa << 23 ? "the fetch used the GGTT (the guard ran)" :
+		"neither: the job did not run to an end");
 	if (err && q) engineMmDiag(q, "ppgtt batch mm");
 	if (q) queueTeardown(q);
 	if (mapped) vmUnmap(vm, va, 0x1000, &ctx);

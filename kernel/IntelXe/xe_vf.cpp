@@ -19,7 +19,8 @@ extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte
 	sysctl__debug_intelxe_asid_write, sysctl__debug_intelxe_force_restore, sysctl__debug_intelxe_pt_root_level,
 	sysctl__debug_intelxe_batch_ggtt, sysctl__debug_intelxe_pt_flush, sysctl__debug_intelxe_golden_wait_ms,
 	sysctl__debug_intelxe_vf_retry, sysctl__debug_intelxe_vf_retry_ms, sysctl__debug_intelxe_vf_guc_wait_ms,
-	sysctl__debug_intelxe_vf_guc_busy_ms, sysctl__debug_intelxe_vf_reset_tries, sysctl__debug_intelxe_vf_guc_retries;
+	sysctl__debug_intelxe_vf_guc_busy_ms, sysctl__debug_intelxe_vf_reset_tries, sysctl__debug_intelxe_vf_guc_retries,
+	sysctl__debug_intelxe_vf_skip_reset;
 static int gVfRelayLevel = 0;          // the level last asked for (read back by the sysctl)
 static IntelXe *gVfDev = nullptr;      // the VF instance the sysctl runs on (set by vfSurvey)
 static int vfRelayHandler SYSCTL_HANDLER_ARGS {
@@ -74,7 +75,11 @@ uint32_t gGgttBase;
 // re-post on BUSY/RETRY while Linux re-posts) is the model: one request, a bounded wait, never a storm of re-posts.
 // The budgets are sysctls (debug.intelxe.vf_guc_wait_ms / vf_guc_busy_ms / vf_reset_tries) because a slow-to-answer
 // GuC and a wedged one look alike from here.
-int gVfGucWaitMs = 50, gVfGucBusyMs = 2000, gVfResetTries = 10, gVfGucRetries = 8;
+int gVfGucWaitMs = 50, gVfGucBusyMs = 2000, gVfResetTries = 10, gVfGucRetries = 0;
+// debug.intelxe.vf_skip_reset: the VF reset is a one-shot request to the PF's GuC, and after a guest reboot (the VF
+// state on the host survives it) it may answer RETRY forever while the rest of the relay is still usable. 1 skips
+// VF2GUC_VF_RESET and goes straight to the version match - try it before asking for a host reboot.
+int gVfSkipReset = 0;
 int IntelXe::vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4]) {
 	if (!bar0) return ENXIO;
 	if (len < 1 || len > 4) return EINVAL;
@@ -111,6 +116,10 @@ int IntelXe::vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4]) {
 // xe vf_reset_guc_state: VF2GUC_VF_RESET, retried only on timeout (10 tries). Resets the GuC's per-VF state before any
 // other VF message; the reply is a bare success.
 int IntelXe::vfGucReset() {
+	if (gVfSkipReset) {
+		LOG("VF: GuC VF reset skipped (debug.intelxe.vf_skip_reset)");
+		return 0;
+	}
 	const uint32_t req[1] = {VF2GUC_VF_RESET};
 	for (uint32_t i = 0; i < (uint32_t)gVfResetTries; i++) {
 		uint32_t r[4] = {};
@@ -555,6 +564,7 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_busy_ms);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_reset_tries);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_retries);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_skip_reset);
 		vfOidRegistered = true;
 	}
 	int relay = 0;
@@ -572,6 +582,7 @@ int IntelXe::vfRun(int level) {
 // stop(): the VF sysctl goes before its parent node (debug.intelxe), which start registered in the VF path too.
 void vfSysctlUnregister() {
 	if (!vfOidRegistered) return;
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_skip_reset);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_guc_retries);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_tries);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_guc_busy_ms);
