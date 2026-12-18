@@ -29,9 +29,24 @@ sleep 1
 sysctl -n debug.intelxe.state | tail -8
 if ! sysctl -n debug.intelxe.state | grep -q 'device up'; then echo "   device not up: the matrix stops (power cycle needed)"; exit 0; fi
 
-# 1. FORCE_RESTORE: i915 hands the GuC lrc_descriptor(ce) | CTX_DESC_FORCE_RESTORE on EVERY submission (lrc_update_regs),
+# 1. the golden-initialised context: i915's user contexts start from the golden LRC (restore enabled), the closest
+#    reproduction of the working driver's context. The render golden must exist (the baseline recorded it).
+say "test 1: default_lrc=1 (a render context from the golden image)"
+set_k debug.intelxe.default_lrc=1
+out=$($OUT/vfppgtt 0x100000 2>&1 | tail -1); echo "$out"
+if echo "$out" | grep -q 'PPGTT IS HONORED'; then echo "   FIX: the golden-initialised context"; exit 0; fi
+set_k debug.intelxe.default_lrc=0
+
+# 1b. PDP registers as ENTRIES with the addressing mode i915 uses for that model.
+say "test 1b: pdp_mode=1 ctx_mode=1"
+set_k debug.intelxe.pdp_mode=1 debug.intelxe.ctx_mode=1
+out=$($OUT/vfppgtt 0x100000 2>&1 | tail -1); echo "$out"
+if echo "$out" | grep -q 'PPGTT IS HONORED'; then echo "   FIX: PDP entries"; exit 0; fi
+set_k debug.intelxe.pdp_mode=0 debug.intelxe.ctx_mode=3
+
+# 2. FORCE_RESTORE: i915 hands the GuC lrc_descriptor(ce) | CTX_DESC_FORCE_RESTORE on EVERY submission (lrc_update_regs),
 #    which makes the engine restore the context (the PDP included) whatever CONTEXT_CONTROL says. We never set it.
-say "test 1: force_restore=1"
+say "test 2: force_restore=1"
 set_k debug.intelxe.force_restore=1
 out=$($OUT/vfppgtt 2>&1 | tail -1); echo "$out"
 if echo "$out" | grep -q 'PPGTT IS HONORED'; then echo "   FIX: FORCE_RESTORE"; exit 0; fi
