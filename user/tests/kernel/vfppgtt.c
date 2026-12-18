@@ -12,6 +12,7 @@
 // Build as kxtest (user/tests/kernel/kxtest.c header).
 #include <IOKit/IOKitLib.h>
 #include <errno.h>
+#include <sys/sysctl.h>
 #include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,6 +107,11 @@ int main(int argc, char **argv) {
 		werr ? "FAILED" : "ok", w[0x100 / 4],
 		w[0x100 / 4] == 0xfeedf00d ? "PPGTT IS HONORED (the store was translated by the page tables)" :
 		"PPGTT BYPASSED (the engine used the GGTT address)");
+	{   // GpuProbe.kext: the LIVE engine MMU registers right after the run (PDP: what the restore loaded)
+		char probe[1024];
+		size_t plen = sizeof probe;
+		if (sysctlbyname("debug.gpuprobe", probe, &plen, NULL, 0) == 0 && plen) printf("gpuprobe: %s\n", probe);
+	}
 	struct drm_xe_exec_queue_destroy qd = {.exec_queue_id = qc.exec_queue_id};
 	xioctl(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &qd);
 	struct drm_xe_vm_destroy vd = {.vm_id = vc.vm_id};
