@@ -110,6 +110,18 @@ handshake is the first exchange that can return real configuration.
   go through the VF2PF relay (Wa_22018453856). This is the model IntelXe's VF
   GGTT should start from: base 0, full range, relay for PTE writes/flush.
 
+## PTE writes on a VF (IntelXe ggttMap, read 2026-12-18)
+
+IntelXe writes PTEs directly into the GSM window at BAR0 + 0x800000
+(ggttPteWrite) using a fixed set of GGTT offsets (IntelXe.h: fwG 0x800000,
+adsG 0x900000, ctG 0x1400000, ... all below 16 MB). On a VF the direct PTE
+write is the thing the oracle replaces with the VF2PF relay (Wa_22018453856,
+ggtt_insert_page_vf_relay_wa + gen12vf_ggtt_invalidate): the PF validates
+and applies the update. So the VF branch of ggttMap sends the PTE update as a
+relay action and waits on the relay's invalidate, instead of calling
+ggttPteWrite. The fixed offsets themselves remain valid: the VF GGTT model is
+base 0 over the full GUC_GGTT_TOP range.
+
 ## Safety rules
 
 - Never touch PF-only registers; reads first, one write at a time.
