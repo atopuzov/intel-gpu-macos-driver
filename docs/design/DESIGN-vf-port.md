@@ -47,13 +47,19 @@ LMEM of its own beyond what the PF provisions, and no PF-only registers.
 | MOCS/PAT, LRC images | `IntelXe.cpp` workarounds | gate per VF; the oracle lists them as the ARL gaps too |
 | GSC proxy for HuC | - | not needed for VF bring-up (HuC optional) |
 
-## Milestone B order (proposed)
+## Milestone B order (REVISED 2026-12-18 after reading the oracle)
 
-B1. VF self-config read-back: map BAR0, read the VF config values (GGTT
-    range, LMEM size, CTXs, DBs) and log them - no MMIO writes.
-B2. Integrated memory path for the VF: GSM-only memory setup, skipping
-    VRAM/BAR2 (the platform's "integrated memory path" gap).
-B3. GuC VF relay: bootstrap the ABI against the preloaded GuC.
+The correction: almost nothing about a VF's configuration is raw MMIO. Even
+the GGTT start/size comes from GuC CT actions (guc_action_query_single_klv64)
+over the VF->PF relay, so the GuC relay is the foundation, not a later step.
+The LMEM query is DGFX-only (an integrated ARL VF skips it, as xe does).
+
+B1. GuC VF bring-up: use the preloaded GuC (no firmware upload - the oracle
+    i915 `__vf_guc_init` does CT+submission only), open the VF relay channel,
+    run the VF2PF handshake (major/minor ABI), and read the GuC version.
+B2. Self-config queries over the relay: GGTT start/size, contexts,
+    doorbells, sched groups, paging engines - log every value.
+B3. Integrated memory path for the VF: GSM-only setup, skipping VRAM/BAR2.
 B4. Interrupts (MSI-X) and the first GGTT write through the mailbox.
 B5. Hand the initialized VF to NMXAccel/NMXAGDC (IntelVirtualFB panel).
 
