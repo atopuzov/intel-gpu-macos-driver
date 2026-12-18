@@ -610,6 +610,7 @@ struct XeQueue {
 	// gSchedLock: ring tail (bytes), last seqno handed out to a fence, last seqno written to the ring, ring tail after
 	// each job (seqno % 256) for ring space, the job FIFO and the scheduler list link.
 	uint32_t tail, seqno, submitted;
+	uint64_t lastBatch;         // the batch address of the last job emitted (the CAT dump walks it when the engine is already reset)
 	uint32_t flushedGen;        // vm->ptGen this queue's last TLB-invalidating job saw (xe_exec_queue tlb_flush_seqno)
 	uint32_t ringPos[256];
 	XeJob *jobHead, *jobTail;
@@ -4607,6 +4608,7 @@ static bool queueEmitEx(XeQueue *q, uint64_t batch, const uint32_t *inl, uint32_
 	}
 	const uint32_t gen = q->vm->ptGen;
 	const bool flush = tlbFlushDue(q, gen);
+	q->lastBatch = batch;   // for the CAT dump: by the time it runs the engine may be reset and its registers cleared
 	const uint32_t n = jobDwords(q, batch, inl, nInl, seq, flush, dw, uf, tlbWait);
 	if (!ringRoom(q, n)) return false;
 	if (!gDirect || !dsEnter(q, dw, n, seq, nInl)) ringWrite(q, dw, n, seq);
@@ -5434,6 +5436,10 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 			acthdVa = (uint64_t)gDev->mmioRead(b + 0x5c) << 32 | gDev->mmioRead(b + 0x74);
 		}
 	}
+	if (!walked && fq && !isBindQ(fq) && fq->lastBatch) {   // engine registers already reset: the driver's record
+		walked = true;
+		bbVa = fq->lastBatch;
+	}
 	gDev->fwOn(false);
 	uint32_t n = 0;
 	for (uint32_t k = 0; k < kMaxGucIds && n < 6; k++) {
@@ -5515,6 +5521,10 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 		if (haveDma)
 			g2hLog("  bb: bo device address 0x%llx at offset 0x%llx (run 0x%llx): %s\n", dma, boOff, run,
 				dma == leaf ? "the page table holds it" : "the page table does NOT hold it");
+		if (hit && hit->bo && hit->bo->sys && boOff + 6 * 4 <= hit->bo->size) {
+			auto *w = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(hit->bo->sys->getBytesNoCopy()) + boOff);
+			g2hLog("  bb: contents %08x %08x %08x %08x %08x %08x\n", w[0], w[1], w[2], w[3], w[4], w[5]);
+		}
 	}
 	ptVerifyDump(fq->vm);
 }
