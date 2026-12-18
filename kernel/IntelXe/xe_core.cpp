@@ -2116,15 +2116,17 @@ int IntelXe::bringUp() {
 // registers, so the device is not reported up; what runs here is logged and tested through debug.intelxe.vf_relay.
 int IntelXe::vfDeviceInit() {
 	say("VF device init\n");
-	if (!vfGgttSize) {
-		const int qerr = vfBringup(4);
-		if (qerr || !vfGgttSize) {
-			say("VF device init: no GGTT window from the PF (%d)\n", qerr);
-			return ENODEV;
-		}
+	const int qerr = vfBringup(4);   // the protocol layer, always fresh: queries, CT, relay handshake
+	if (qerr || !vfGgttSize) {
+		say("VF device init: no GGTT window from the PF (%d)\n", qerr);
+		return ENODEV;
 	}
-	if (!miscMem) miscMem = alloc(miscSize, false);
-	if (!miscMem || ggttMap(miscMem, miscG)) return ENOMEM;
+	// The engine registers (VF-owned), the GT-level workarounds/PAT/MOCS and the GuC load skipped in its VF branch.
+	const int eerr = firstBatchSetupOnly();
+	if (eerr) {
+		say("VF device init: engine setup failed (%d)\n", eerr);
+		return eerr;
+	}
 	if (!gSeqnoMem) gSeqnoMem = alloc(kSlots * kSlotBytes, false);
 	if (!gSeqnoMem || ggttMap(gSeqnoMem, seqnoG)) return ENOMEM;
 	if (scratchInit()) return ENOMEM;   // page tables in system memory: the integrated path's first real user
@@ -2133,7 +2135,7 @@ int IntelXe::vfDeviceInit() {
 	if (irqOn) irqGtEnable();
 	say("VF device init done: GGTT window 0x%llx+0x%llx, page tables in system memory, %s; submission not implemented\n",
 		(unsigned long long)vfGgttStart, (unsigned long long)vfGgttSize, irqOn ? "MSI-X on" : "no MSI");
-	return ENODEV;   // not up: the next layer is the engine/submission setup
+	return ENODEV;   // not up: the next layer is the context/submission setup
 }
 
 // ─── G2H (xe_guc_ct.c g2h_read / parse_g2h_msg / process_g2h_msg) ─────────────────────────────────────────────────

@@ -1751,6 +1751,9 @@ bool IntelXe::waitFor(uint32_t off, uint32_t mask, uint32_t val, uint32_t us, ui
 // (ENGINE_CYCLES), NMXAccel's L2 flush and the bring-up may hold it at once, and the last put alone releases. A get
 // that gets no ack takes no reference.
 bool IntelXe::forcewake(bool on, uint32_t gt) {
+	// A VF has no forcewake: the PF owns the power domains (i915's uncore VF fixes - the VF writes are dropped, the
+	// acks read zero). Reporting success keeps the shared bring-up code on its normal path.
+	if (gIsVf) return true;
 	const uint32_t g = gt ? 1 : 0;
 	uint32_t ack = 0;
 	bool ok = true;
@@ -1795,6 +1798,7 @@ bool IntelXe::forcewake(bool on, uint32_t gt) {
 // xe_device_l2_flush takes XE_FW_GT (xe_device.c:1224). Counted in fwGtOnly beside forcewake's fwCount[0], under the
 // same lock: the GT domain stays awake while either holds it, render only for fwCount[0] (xe_l2flush.h).
 bool IntelXe::forcewakeGt(bool on) {
+	if (gIsVf) return true;   // no forcewake on a VF (see forcewake)
 	uint32_t ack = 0;
 	bool ok = true;
 	IOLockLock(gFwLock);
@@ -3407,6 +3411,16 @@ int IntelXe::firstBatchSetupOnly() {
 		wr(e.base + 0x80, miscG + e.hwsp);                            // RING_HWS_PGA
 	}
 	if (ccs) wr(0x14800, 1u << 16 | 1u);                              // RCU_MODE: CCS enable
+
+	if (gIsVf) {
+		// A VF owns only its engine registers. The GT-level workarounds/tunings, PAT/MOCS and the GuC firmware
+		// (with WOPCM, ADS and its load) belong to the PF: xe_wa's rules exclude a VF, xe_pat.c and xe_mocs.c
+		// return early for one, and xe_guc_init returns right after CT init (the GuC is preloaded; the CT is up
+		// from the VF bring-up).
+		say("VF: engine registers set; GT workarounds, PAT/MOCS and the GuC load skipped (the PF's)\n");
+		forcewake(false);   // a no-op on a VF
+		return 0;
+	}
 
 	// xe_wa.c gt_was / engine_was and xe_tuning.c gt_tunings / engine_tunings that match graphics 20.01, applied
 	// over MMIO before the GuC load as xe_gt_init does (render/compute ones once: first render or compute engine).
