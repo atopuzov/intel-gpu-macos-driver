@@ -1132,7 +1132,8 @@ bool IntelXe::start(IOService *provider) {
 		setProperty("IntelXeVfDetected", kOSBooleanTrue);
 		vfSurvey();
 	}
-	if (!fwIs(plat->gucFw, kGucFwName) || !fwIs(plat->hucFw, kHucFwName)) {
+	// A VF uses the PF's preloaded GuC (and has no HuC of its own): the built-in firmware images are not needed.
+	if (!gIsVf && (!fwIs(plat->gucFw, kGucFwName) || !fwIs(plat->hucFw, kHucFwName))) {
 		LOG("8086:%04x (%s): built-in firmware %s, %s; the platform needs %s, %s", id, plat->name, kGucFwName, kHucFwName,
 			plat->gucFw ? plat->gucFw : "none", plat->hucFw ? plat->hucFw : "none");
 		return false;
