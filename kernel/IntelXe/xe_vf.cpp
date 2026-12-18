@@ -26,7 +26,7 @@ static int vfRelayHandler SYSCTL_HANDLER_ARGS {
 	return 0;
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, vf_relay, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfRelayHandler, "I",
-	"run the VF bring-up at this level (1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime regs, 4 + CT relay)");
+	"run the VF bring-up at this level (1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime regs, 4 + CT relay, 5 + MSI-X, 6 + device init)");
 static bool vfOidRegistered = false;
 
 // ─── ABI (Linux xe / i915 headers, named per exchange below) ─────────────────────────────────────────────────────
@@ -363,9 +363,10 @@ void IntelXe::vfSubmissionPlan() {
 
 // ─── The bring-up sequence ────────────────────────────────────────────────────────────────────────────────────// Milestone B, every step logged and the first blocking failure returned: GuC MMIO VF reset and interface version,
 // the VF/PF MMIO relay handshake, the self-config KLVs the PF provisions (level 2), the runtime registers (level 3),
-// and the CT relay path (level 4, needs the VF's GGTT window to cover our CT slot). Levels: intelxe_vf_relay boot-arg.
+// the CT relay path (level 4, needs the VF's GGTT window to cover our CT slot), and MSI-X interrupts (level 5).
+// Levels: intelxe_vf_relay boot-arg or debug.intelxe.vf_relay.
 int IntelXe::vfBringup(int level) {
-	LOG("VF bring-up: level %d (1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime regs, 4 + CT relay)", level);
+	LOG("VF bring-up: level %d (1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime regs, 4 + CT relay, 5 + MSI-X)", level);
 	int err = vfGucReset();
 	if (err) {
 		LOG("VF bring-up: stopped at the GuC VF reset (%d)", err);
@@ -427,6 +428,7 @@ int IntelXe::vfBringup(int level) {
 		vfSubmissionPlan();
 	}
 	if (level >= 3) vfQueryRuntimeMmio();
+	bool ctUp = false;
 	if (level >= 4) {
 		// The CT slot is one of our fixed GGTT offsets; relay-map it only when the VF's window covers it. The
 		// offsets are VF-relative (the relay's OFFSET field is relative to the VF's GGTT region), so only the
@@ -444,8 +446,25 @@ int IntelXe::vfBringup(int level) {
 			} else {
 				err = vfCtRelayHandshake();
 				if (err) LOG("VF bring-up: CT relay handshake failed (%d)", err);
+				else ctUp = true;
 			}
 		}
+	}
+	if (level >= 5) {
+		// MSI-X, the source the PF bring-up installs (irqInit), then the GT interrupt enables. A VF has its own
+		// MSI-X capability; writes to registers the PF did not assign to it are dropped by the VF MMIO gate.
+		if (!ctUp) {
+			LOG("VF bring-up: CT not up, the MSI-X step is left for a later run");
+		} else if (!irqInit()) {
+			LOG("VF bring-up: no MSI interrupt found (irqInit failed)");
+		} else {
+			irqGtEnable();
+			LOG("VF bring-up: MSI-X source enabled, GT interrupt enables written");
+		}
+	}
+	if (level >= 6) {
+		const int derr = vfDeviceInit();
+		LOG("VF bring-up: device init -> %d", derr);
 	}
 	// The overlay in action: these come from the PF's runtime list, not MMIO (which reads zero here).
 	LOG("VF register view: GMD_ID 0x%08x FUSE4 0x%08x EU 0x%08x geometry DSS 0x%08x compute DSS 0x%08x", rd(GMD_ID),

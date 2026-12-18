@@ -177,13 +177,22 @@ Implemented, every exchange logged (`intelxe_vf_relay=1..4`):
 Not yet implemented (the next layer, in dependency order):
 
 1. The VF start path: let `start()` register the service on a VF, with
-   `bringUp()` branching to the VF sequence instead of the PF one.
+   `bringUp()` branching to the VF sequence instead of the PF one. (The service
+   is already registered on a VF, without a Metal claim; `bringUp()` branches to
+   `vfDeviceInit()`.)
 2. Integrated memory (B3): system-memory-only BOs, no BAR2/LMEM, no VRAM
    buddies - sized by DESIGN-lunar-lake.md at 2000-2500 lines; the VF shares it.
+   (First piece landed: page tables come from DMA-mapped system slabs when
+   BAR2 is not VRAM - `ptPageAlloc`/`vram64` in xe_core.cpp.)
 3. Preloaded GuC: skip `loadGuc` entirely (no WOPCM, no firmware upload, no
    ADS); CT + submission init only, SLPC and GUCRC off (oracle `__vf_guc_init`).
 4. Forcewake no-ops on a VF (the PF owns the power domains).
 5. Submission with the PF's context/doorbell ranges, VF-gated LRC images and
-   workarounds, MSI-X interrupts.
+   workarounds, MSI-X interrupts. (MSI-X is wired as bring-up level 5.)
 6. The XGDR-equivalent user client against IntelXe (the directive's clean
    relay for sandboxed processes), then IntelVirtualFB on IntelXe.
+
+Bring-up levels of `debug.intelxe.vf_relay` (xe_vf.cpp): 1 GuC MMIO + PF relay,
+2 + self-config KLVs, 3 + runtime registers, 4 + CT relay, 5 + MSI-X,
+6 + device init (`vfDeviceInit`: GGTT mappings through the relay, system-memory
+page tables, golden contexts, interrupts).

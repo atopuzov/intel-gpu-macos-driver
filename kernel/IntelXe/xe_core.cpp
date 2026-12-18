@@ -338,7 +338,30 @@ static void g2hLog(const char *fmt, ...) {
 	LOG("%s", line);
 }
 
+// ─── integrated page tables (a VF, or any platform without VRAM) ────────────────────────────────────────────────
+// On an integrated device page tables live in system memory (xe has_cached_pt, LNL). Same slab shape as the VRAM
+// slabs below: one 64 KB descriptor per 16 tables, DMA-mapped so every page has the device address its PTE carries.
+// vram64() finds these pages by address; ptPageAlloc/ptPageFree use them when BAR2 is not VRAM.
+struct SysPtSlab {
+	IOBufferMemoryDescriptor *mem;
+	DmaMap dma;
+	uint64_t pa[16];   // the device address of each page
+	uint16_t mask;
+	SysPtSlab *next;
+};
+static SysPtSlab *gSysPtSlabs;
+
 static volatile uint64_t *vram64(uint64_t dpa) {
+	// Integrated memory (a VF, or any platform without VRAM): page tables are system pages (below), found here by
+	// their device address; everything else is the BAR2 window.
+	for (SysPtSlab *sl = gSysPtSlabs; sl; sl = sl->next)
+		for (uint32_t i = 0; i < 16; i++)
+			if (sl->pa[i] == dpa)
+				return reinterpret_cast<volatile uint64_t *>(static_cast<uint8_t *>(sl->mem->getBytesNoCopy()) + i * 0x1000);
+	if (!gDevVram()) {
+		LOG("vram64(0x%llx): no BAR2 window and not a system page table - integrated path bug", (unsigned long long)dpa);
+		return nullptr;
+	}
 	return reinterpret_cast<volatile uint64_t *>(gDevVram()->getVirtualAddress() + dpa);
 }
 
@@ -2015,10 +2038,7 @@ int IntelXe::bringUp() {
 	if (up) return 0;
 	// A VF never runs the PF bring-up: its GuC is the PF's (preloaded), it has no VRAM of its own and no
 	// forcewake. The VF path is driven from debug.intelxe.vf_relay (xe_vf.cpp) until it owns a start path.
-	if (gIsVf) {
-		say("bring-up: SR-IOV VF - use debug.intelxe.vf_relay (xe_vf.cpp), the PF path is not run\n");
-		return ENODEV;
-	}
+	if (gIsVf) return vfDeviceInit();
 	// lnl: everything below places objects in VRAM through BAR2 (BOs, page tables, LRCs, the UM queues, the display's
 	// buffers). BAR2 is VRAM only on a discrete part; on an integrated one from 12.70 it is the LMEMBAR (GSM, then the
 	// stolen DSM), and the integrated memory path does not exist yet (docs/design/DESIGN-lunar-lake.md). start refuses
@@ -2088,6 +2108,32 @@ int IntelXe::bringUp() {
 	}
 	up = true;
 	return 0;
+}
+
+// The VF's share of bringUp() (gIsVf): no forcewake, no BAR2, no VRAM buddies - page tables come from the system
+// slabs (ptPageAlloc's integrated branch), everything else is an ordinary system buffer, and the GGTT is the PF's
+// window with relayed PTE writes. The submission side (engines, contexts, GuC scheduling) still assumes PF-only
+// registers, so the device is not reported up; what runs here is logged and tested through debug.intelxe.vf_relay.
+int IntelXe::vfDeviceInit() {
+	say("VF device init\n");
+	if (!vfGgttSize) {
+		const int qerr = vfBringup(4);
+		if (qerr || !vfGgttSize) {
+			say("VF device init: no GGTT window from the PF (%d)\n", qerr);
+			return ENODEV;
+		}
+	}
+	if (!miscMem) miscMem = alloc(miscSize, false);
+	if (!miscMem || ggttMap(miscMem, miscG)) return ENOMEM;
+	if (!gSeqnoMem) gSeqnoMem = alloc(kSlots * kSlotBytes, false);
+	if (!gSeqnoMem || ggttMap(gSeqnoMem, seqnoG)) return ENOMEM;
+	if (scratchInit()) return ENOMEM;   // page tables in system memory: the integrated path's first real user
+	recordGolden();
+	if (gIrqWanted && !irqOn && !irqInit()) say("VF device init: no MSI interrupt\n");
+	if (irqOn) irqGtEnable();
+	say("VF device init done: GGTT window 0x%llx+0x%llx, page tables in system memory, %s; submission not implemented\n",
+		(unsigned long long)vfGgttStart, (unsigned long long)vfGgttSize, irqOn ? "MSI-X on" : "no MSI");
+	return ENODEV;   // not up: the next layer is the engine/submission setup
 }
 
 // ─── G2H (xe_guc_ct.c g2h_read / parse_g2h_msg / process_g2h_msg) ─────────────────────────────────────────────────
@@ -2871,6 +2917,44 @@ static PtSlab *gPtSlabs;
 static uint32_t gPtPages;
 
 static bool ptPageAlloc(uint64_t *dpa) {
+	if (!xePlatformBar2IsVram(gXePlat)) {   // integrated: a system page, its device address is what the PTE carries
+		IOLockLock(gResLock);
+		SysPtSlab *sl = gSysPtSlabs;
+		while (sl && sl->mask == 0xffff) sl = sl->next;
+		if (!sl) {
+			IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+				kIODirectionInOut, kVChunk, xePlatformPhysMask(gXePlat));
+			sl = mem ? static_cast<SysPtSlab *>(IOMallocZero(sizeof(SysPtSlab))) : nullptr;
+			if (sl) sl->mem = mem;
+			bool ok = sl && sl->dma.map(mem);
+			for (uint32_t i = 0; ok && i < 16; i++) {
+				uint64_t run = 0;
+				ok = sl->dma.lookup(i * 0x1000ull, &sl->pa[i], &run) && run >= 0x1000;
+			}
+			if (ok) {
+				sl->next = gSysPtSlabs;
+				gSysPtSlabs = sl;
+			} else {
+				if (sl) {
+					sl->dma.unmap();
+					IOFree(sl, sizeof(SysPtSlab));
+				}
+				if (mem) mem->release();
+				sl = nullptr;
+			}
+			if (!sl) {
+				gStats.ptFails++;
+				IOLockUnlock(gResLock);
+				return false;
+			}
+		}
+		const uint32_t i = (uint32_t)__builtin_ctz(~(uint32_t)sl->mask);
+		sl->mask |= (uint16_t)(1u << i);
+		gPtPages++;
+		*dpa = sl->pa[i];
+		IOLockUnlock(gResLock);
+		return true;
+	}
 	IOLockLock(gResLock);
 	PtSlab *sl = gPtSlabs;
 	while (sl && sl->mask == 0xffff) sl = sl->next;
@@ -2900,6 +2984,25 @@ static bool ptPageAlloc(uint64_t *dpa) {
 
 static void ptPageFree(uint64_t dpa) {
 	IOLockLock(gResLock);
+	if (!xePlatformBar2IsVram(gXePlat)) {   // integrated: back to its system slab; an empty slab is unmapped and freed
+		for (SysPtSlab **pp = &gSysPtSlabs; *pp; pp = &(*pp)->next) {
+			SysPtSlab *sl = *pp;
+			uint32_t i = 0;
+			while (i < 16 && sl->pa[i] != dpa) i++;
+			if (i == 16) continue;
+			sl->mask &= (uint16_t)~(1u << i);
+			gPtPages--;
+			if (!sl->mask) {
+				*pp = sl->next;
+				sl->dma.unmap();
+				sl->mem->release();
+				IOFree(sl, sizeof(SysPtSlab));
+			}
+			break;
+		}
+		IOLockUnlock(gResLock);
+		return;
+	}
 	for (PtSlab **pp = &gPtSlabs; *pp; pp = &(*pp)->next) {
 		PtSlab *sl = *pp;
 		if ((dpa & ~(kVChunk - 1)) != sl->dpa) continue;
