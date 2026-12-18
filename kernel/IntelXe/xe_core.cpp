@@ -7830,8 +7830,9 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	uint32_t guard[16];
 	const uint32_t gn = emit(guard, (uint32_t)gGgttBase + miscG + targetOff + 0xa10,
 		(uint32_t)gGgttBase + miscG + targetOff + 0xa08, 0x600d600d);
-	for (uint32_t k = 0; k < gn; k++) const_cast<uint32_t *>(mk)[k - 8] = guard[k];   // +0xa00 = +0xa08 - 8
-	flushRange(const_cast<uint32_t *>(mk) - 2, gn * 4);
+	uint32_t *guardG = const_cast<uint32_t *>(mk) - 2;   // +0xa00 (mk is +0xa08); a signed base, not mk[k - 8]
+	for (uint32_t k = 0; k < gn; k++) guardG[k] = guard[k];
+	flushRange(guardG, gn * 4);
 	auto *w = static_cast<uint32_t *>(m->getBytesNoCopy());
 	const uint32_t wn = emit(w, (uint32_t)gGgttBase + miscG + targetOff + 0xa10,
 		(uint32_t)gGgttBase + miscG + targetOff + 0xa08, 0xfeedf00d);

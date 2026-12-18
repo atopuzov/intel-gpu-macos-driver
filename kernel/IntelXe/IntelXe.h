@@ -334,7 +334,9 @@ static constexpr uint32_t lrcSlotBytes = 0x20000, kSlots = 1024;
 // Misc pages: BCS0 HWSP at 0, test target at 0x1000, per-engine HWSPs from 0x2000 (RCS0, CCS0-3), zeroed golden
 // contexts per GuC class (xe_gt_lrc_size: copy 8 KB, render 16 KB, compute 12 KB on Xe2).
 // Golden contexts: copy 8 KB at 0x8000, render and compute 14 pages each above it (miscSize leaves room).
-static constexpr uint32_t goldenOff = 0x8000, goldenRcsOff = 0xa000, goldenCcsOff = 0x18000, miscSize = 0x24000;
+// The golden images: copy 8 KB at 0x8000, then render and compute, 14 pages each on Xe_LPG - so miscSize must
+// hold 0x18000 + 0xE000 = 0x26000 (it was 0x24000, an overflow of the compute recording that this VF never runs).
+static constexpr uint32_t goldenOff = 0x8000, goldenRcsOff = 0xa000, goldenCcsOff = 0x18000, miscSize = 0x28000;
 
 // The primary GT's engines (xe_hw_engine.c engine_infos) this driver drives.
 struct XeEngine {
