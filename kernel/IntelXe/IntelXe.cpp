@@ -1604,6 +1604,21 @@ bool IntelXe::mapBar0() {
 	return true;
 }
 
+// B1 on the VF: configure the CT and (level 2) send the VF2PF handshake. Every step is logged - a VF has no
+// visible config until the PF answers, so the log is the only evidence if something goes wrong.
+int IntelXe::vfRelayStart(int level) {
+	LOG("VF relay: level %d - configuring CT (ctSetup)", level);
+	const int err = ctSetup(0);
+	if (err) { LOG("VF relay: ctSetup -> %d (CT NOT configured)", err); return err; }
+	LOG("VF relay: CT configured; H2G at 0x%x", ctG);
+	if (level < 2) return 0;
+	LOG("VF relay: sending VF2PF handshake (action 0x0001, major 1 minor 0)");
+	const uint32_t req[2] = {0x0001u, (1u << 16) | 0u};
+	const int serr = ctSend(req, 2, 0, true);
+	LOG("VF relay: handshake send -> %d (the reply needs the G2H receive path, not wired yet)", serr);
+	return serr;
+}
+
 // Read-only VF survey, in the order of xe_gt_sriov_vf_query_config: what the PF provisioned, as far as it is safe
 // to read without the GuC relay. Every value is logged - on a VF most configuration lives behind the relay, not in
 // MMIO, so the log says what was read and what still needs the relay.
@@ -1628,7 +1643,13 @@ void IntelXe::vfSurvey() {
 	}
 	// xe next steps need the GuC relay (VF2PF handshake, then GGTT start/size, CTXs, DBs, sched groups, paging
 	// engines) and then the integrated-memory path and MSI-X: see docs/design/DESIGN-vf-port.md.
-	LOG("VF survey: relay handshake and self-config queries NOT implemented yet (DESIGN-vf-port.md)");
+	{
+		int relay = 0;
+		if (intelxeBootArg("IntelXe", "intelxe_vf_relay", &relay, sizeof relay) && relay)
+			vfRelayStart(relay);
+		else
+			LOG("VF survey: relay handshake and self-config queries NOT implemented yet (DESIGN-vf-port.md) - boot-arg intelxe_vf_relay=1 to try the CT setup");
+	}
 }
 
 int IntelXe::probe() {

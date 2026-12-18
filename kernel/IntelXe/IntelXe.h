@@ -123,7 +123,8 @@ private:
 	bool mapBar0();
 	void pcieExtTags(bool log);   // Extended Tag Field Enable on the GPU (start and wake)
 	int probe();
-	void vfSurvey();   // read-only SR-IOV VF survey (the shape of xe_gt_sriov_vf_query_config)
+	void vfSurvey();
+	int vfRelayStart(int level);   // B1: VF CT setup (1) and the VF2PF handshake (2), boot-arg gated   // read-only SR-IOV VF survey (the shape of xe_gt_sriov_vf_query_config)
 	int pcodeInitStatus();         // takes gPcodeLock
 	int pcodeInitStatusLocked();   // caller holds gPcodeLock
 	int pcodeReadLocked(uint32_t mbox, uint32_t *val0, uint32_t *val1);   // caller holds gPcodeLock
