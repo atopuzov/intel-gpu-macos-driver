@@ -19,8 +19,10 @@
 #define LOG(fmt, ...) IOLog("IntelXe: " fmt "\n", ##__VA_ARGS__)
 
 // The CT H2G ring (xe_guc_ct.c CTB_H2G_BUFFER_SIZE, SZ_4K): IntelXe::ctSetup, and (rb8e) the TLB fence timeout derived
-// from it (xe_tlbinval.h xeTlbTimeoutNs, as xe_guc_ct_queue_proc_time_jiffies)
+// from it (xe_tlbinval.h xeTlbTimeoutNs, as xe_guc_ct_queue_proc_time_jiffies). The G2H ring is 128 KB (the KLV in
+// ctSetup); both in dwords, the CT buffers' unit.
 static constexpr uint32_t kH2gBytes = 4096;
+static constexpr uint32_t kH2gDwords = kH2gBytes / 4, kG2hDwords = 0x8000;
 
 // BAR0 offsets (Linux v7.2 xe)
 static constexpr uint32_t GMD_ID = 0xd8c;                 // ARCH 31:22, RELEASE 21:14, REVID 5:0
@@ -117,14 +119,36 @@ public:
 private:
 	IOBufferMemoryDescriptor *mHucMem {nullptr}, *mSlpcMem {nullptr};
 	bool mHucOn {false}, mSlpcOn {false};
+	// SR-IOV VF (xe_vf.cpp): the values the PF provisions and the versions agreed with the GuC and the PF. All zero
+	// until vfBringup ran; vfPfVersion nonzero means the PF relay answered (ggttMap's VF PTE path needs it).
+	uint64_t vfGgttStart {0}, vfGgttSize {0};
+	uint32_t vfNumCtxs {0}, vfNumDbs {0}, vfBeginCtx {0}, vfBeginDb {0}, vfTileMask {0};
+	uint32_t vfGucVersion {0}, vfPfVersion {0}, vfGmdid {0}, vfPagingEngines {0};
+	int32_t vfSchedGroups {-1};
+	uint32_t vfRelayId {0};
+	struct VfRuntimeReg { uint32_t offset, value; };
+	VfRuntimeReg vfRuntimeRegs[16] {};
+	uint32_t vfRuntimeRegN {0};
 	uint32_t rd(uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(bar0->getVirtualAddress() + off); }
 	void wr(uint32_t off, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(bar0->getVirtualAddress() + off) = v; }
 	bool waitFor(uint32_t off, uint32_t mask, uint32_t val, uint32_t us, uint32_t *last = nullptr);
 	bool mapBar0();
 	void pcieExtTags(bool log);   // Extended Tag Field Enable on the GPU (start and wake)
 	int probe();
-	void vfSurvey();
-	int vfRelayStart(int level);   // B1: VF CT setup (1) and the VF2PF handshake (2), boot-arg gated   // read-only SR-IOV VF survey (the shape of xe_gt_sriov_vf_query_config)
+	void vfSurvey();   // the read-only VF register survey, then vfBringup when the boot-arg asks for it (xe_vf.cpp)
+	// xe_vf.cpp: the VF bring-up (docs/design/DESIGN-vf-port.md milestone B), every step logged.
+	int vfBringup(int level);
+	int vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4]);
+	int vfGucReset();
+	int vfGucMatchVersion(uint32_t *found);
+	int vfQueryKLV(uint32_t key, uint32_t *value, uint32_t len);
+	int vfMmioRelay(uint32_t opcode, uint32_t magic, const uint32_t data[3], uint32_t reply[4]);
+	int vfRelayHandshake();
+	int vfQueryRuntimeMmio();
+	int vfPrintRuntime();   // the runtime registers the PF returned (xe_gt_sriov_vf_read32's cache)
+	int vfRelayGgttUpdate(uint32_t offset, uint64_t pte);
+	int ctRecv(uint32_t *buf, uint32_t bufLen, uint32_t *got, uint32_t wantAction, uint32_t timeoutMs, uint32_t gt = 0);
+	int vfCtRelayHandshake();
 	int pcodeInitStatus();         // takes gPcodeLock
 	int pcodeInitStatusLocked();   // caller holds gPcodeLock
 	int pcodeReadLocked(uint32_t mbox, uint32_t *val0, uint32_t *val1);   // caller holds gPcodeLock
@@ -330,6 +354,9 @@ static constexpr uint32_t lrcPoolG = 0x2000000, seqnoG = 0x1f00000;
 static constexpr uint32_t mAdsG = 0xb000000, mCtG = 0xc000000, mMiscG = 0xc100000, mLrcG = 0xc200000;
 static constexpr uint32_t mTargetOff = 0x4000, mGoldenVcsOff = 0x6000, mGoldenVecsOff = 0x8000, mMiscSize = 0xa000;
 static constexpr uint32_t MED_GUC_HOST_INTERRUPT = 0x190304, MED_VF_SW_FLAG0 = 0x190310;   // absolute (>= 0x40000)
+// The VF's GuC MMIO channel (xe_guc_comm_init_early: VF_SW_FLAG(0..3) and GUC_HOST_INTERRUPT), used by mmioSend and
+// the VF bring-up (xe_vf.cpp).
+static constexpr uint32_t VF_SW_FLAG0 = 0x190240, GUC_HOST_INTERRUPT = 0x1901f0;
 // Media SLPC shared data (8 KB) and the HuC image (whole xe/bmg_huc.bin, GSC CPD layout, ~572 KB).
 static constexpr uint32_t mSlpcG = 0xc300000, mHucG = 0xc400000;
 // engact: the GuC engine activity buffers (12 KB each: metadata page, activity data), primary after its SLPC page

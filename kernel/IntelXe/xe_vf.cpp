@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: MIT
+// SR-IOV VF bring-up for IntelXe (docs/design/DESIGN-vf-port.md milestone B): the GuC MMIO channel a VF talks to
+// its PF-owned GuC through, the VF/PF MMIO relay service (the i915-sriov oracle's proven path), the xe-style
+// self-config KLV queries and the CT relay that supersedes the MMIO relay once the CT is up.
+//
+// On a VF almost nothing is visible in MMIO - the PF provisions the GGTT window, contexts, doorbells and the GuC's
+// VF state - so every exchange logs its request and reply: the log is the only evidence of what happened.
+#include "IntelXe.h"
+#include "uapi/intelxe_bootargs.h"
+
+// ─── ABI (Linux xe / i915 headers, named per exchange below) ─────────────────────────────────────────────────────
+// GuC MMIO VF actions (abi/guc_actions_sriov_abi.h): requests in VF_SW_FLAG(0..3), replies in the same registers.
+static constexpr uint32_t VF2GUC_MATCH_VERSION = 0x5500, VF2GUC_VF_RESET = 0x5507, VF2GUC_QUERY_SINGLE_KLV = 0x5509;
+// VF MMIO relay service (gt/uc/abi/guc_actions_vf_abi.h GUC_ACTION_VF2GUC_MMIO_RELAY_SERVICE): MAGIC in 27:24,
+// OPCODE in 23:16, DATA1..3 in the next dwords (gt/iov/abi/iov_actions_mmio_abi.h).
+static constexpr uint32_t VF2GUC_MMIO_RELAY_SERVICE = 0x5005;
+static constexpr uint32_t kRelayMagic = 0xf;
+static constexpr uint32_t IOV_OP_HANDSHAKE = 0x01, IOV_OP_UPDATE_GGTT = 0x02, IOV_OP_GET_RUNTIME = 0x10;
+// The VF/PF ABI version asked for (gt/iov/abi/iov_version_abi.h: latest is 1.0).
+static constexpr uint32_t kIovAbiMajor = 1, kIovAbiMinor = 0;
+// The GuC VF interface version asked for first (xe vf_minimum_guc_version: 1.2 has the GMD_ID KLV).
+static constexpr uint32_t kGucVerWanted = 1u << 16 | 2u << 8;
+// Self-config KLV keys the PF provisions for a VF (abi/guc_klvs_abi.h; the LMEM size 0x0003 is DGFX-only, skipped here
+// as an integrated VF has no local memory).
+static constexpr uint32_t KLV_GGTT_START = 0x0001, KLV_GGTT_SIZE = 0x0002,
+	KLV_NUM_CONTEXTS = 0x0004, KLV_TILE_MASK = 0x0005, KLV_NUM_DOORBELLS = 0x0006,
+	KLV_BEGIN_DOORBELL_ID = 0x8a0a, KLV_BEGIN_CONTEXT_ID = 0x8a0b,
+	KLV_GLOBAL_GMD_ID = 0x3000, KLV_GLOBAL_SCHED_GROUPS = 0x3001, KLV_GLOBAL_NUM_PAGING = 0x3003;
+// HXG message fields (abi/guc_messages_abi.h): ORIGIN bit 31 (host 0, GuC 1), TYPE 30:28. H2G: REQUEST 0,
+// FAST_REQUEST 2. G2H: RESPONSE_SUCCESS 7, RESPONSE_FAILURE 6, BUSY 3, RETRY 5.
+static constexpr uint32_t HXG_ORIGIN = 1u << 31;
+static constexpr uint32_t HXG_TYPE_SUCCESS = 7u, HXG_TYPE_FAILURE = 6u;
+// Relay transport actions (xe abi/guc_actions_sriov_abi.h): VF2GUC_RELAY_TO_PF carries the inner VF/PF message,
+// the PF's answer comes back as the GUC2VF_RELAY_FROM_PF event with the same relay id.
+static constexpr uint32_t VF2GUC_RELAY_TO_PF = 0x5103, GUC2VF_RELAY_FROM_PF = 0x5102;
+static constexpr uint32_t kRelayTimeoutMs = 2000;   // xe RELAY_TIMEOUT_MSEC
+
+// ─── The GuC MMIO channel ───────────────────────────────────────────────────────────────────────────────────────
+// One MMIO HXG exchange on the VF's GuC channel (xe_guc_mmio_send_recv): the request dwords go into VF_SW_FLAG(0..3),
+// GUC_HOST_INTERRUPT notifies, the reply header and payload come back from the same registers. Unlike mmioSend this
+// keeps all four reply dwords - the KLV values and relay data live in flags 1..3 - and logs every outcome.
+int IntelXe::vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4]) {
+	if (!bar0) return ENXIO;
+	if (len < 1 || len > 4) return EINVAL;
+	for (uint32_t i = 0; i < len; i++) wr(VF_SW_FLAG0 + 4 * i, req[i]);
+	(void)rd(VF_SW_FLAG0 + 12);   // post the request before notifying
+	wr(GUC_HOST_INTERRUPT, 0);
+	uint32_t h = 0;
+	if (!waitFor(VF_SW_FLAG0, HXG_ORIGIN, HXG_ORIGIN, 50000, &h)) {
+		LOG("VF: MMIO 0x%04x: no reply from the GuC (VF_SW_FLAG0 0x%08x, sent 0x%08x 0x%08x)", req[0] & 0xffff, h,
+			req[0], len > 1 ? req[1] : 0);
+		return ETIMEDOUT;
+	}
+	if (((h >> 28) & 7) == 3) waitFor(VF_SW_FLAG0, 6u << 28, 6u << 28, 2000000, &h);   // BUSY, then the result
+	if (reply)
+		for (uint32_t i = 0; i < 4; i++) reply[i] = i ? rd(VF_SW_FLAG0 + 4 * i) : h;
+	const uint32_t type = (h >> 28) & 7;
+	if (type == HXG_TYPE_SUCCESS) return 0;
+	LOG("VF: MMIO 0x%04x: GuC %s 0x%08x (payload 0x%08x 0x%08x 0x%08x)", req[0] & 0xffff,
+		type == HXG_TYPE_FAILURE ? "failure" : type == 5 ? "retry" : "unexpected reply", h,
+		rd(VF_SW_FLAG0 + 4), rd(VF_SW_FLAG0 + 8), rd(VF_SW_FLAG0 + 12));
+	return EIO;
+}
+
+// xe vf_reset_guc_state: VF2GUC_VF_RESET, retried only on timeout (10 tries). Resets the GuC's per-VF state before any
+// other VF message; the reply is a bare success.
+int IntelXe::vfGucReset() {
+	const uint32_t req[1] = {VF2GUC_VF_RESET};
+	for (uint32_t i = 0; i < 10; i++) {
+		uint32_t r[4] = {};
+		const int err = vfGucMmio(req, 1, r);
+		if (!err) {
+			LOG("VF: GuC VF reset done (reply 0x%08x)", r[0]);
+			return 0;
+		}
+		if (err != ETIMEDOUT) return err;
+		LOG("VF: GuC VF reset timed out, retry %u/10", i + 1);
+	}
+	return ETIMEDOUT;
+}
+
+// xe vf_handshake_with_guc: VF2GUC_MATCH_VERSION proposes the VF interface version (BRANCH/MAJOR/MINOR, ANY = 0) and
+// the GuC answers (response[1]) with branch 31:24, major 23:16, minor 15:8, patch 7:0.
+int IntelXe::vfGucMatchVersion(uint32_t *found) {
+	uint32_t req[2] = {VF2GUC_MATCH_VERSION, kGucVerWanted};
+	uint32_t r[4] = {};
+	const int err = vfGucMmio(req, 2, r);
+	if (err) {
+		LOG("VF: GuC version match 1.2 failed (%d); asking which VF interface version exists", err);
+		req[1] = 0;   // BRANCH_ANY | MAJOR_ANY | MINOR_ANY
+		uint32_t any[4] = {};
+		if (!vfGucMmio(req, 2, any))
+			LOG("VF: the GuC reports VF interface version %u.%u.%u.%u", any[1] >> 24, (any[1] >> 16) & 0xff,
+				(any[1] >> 8) & 0xff, any[1] & 0xff);
+		return err;
+	}
+	if (r[0] & 0x0fff0000) LOG("VF: version match reply has MBZ bits set: 0x%08x", r[0]);
+	*found = r[1];
+	LOG("VF: GuC VF interface version %u.%u.%u.%u (asked 1.2)", r[1] >> 24, (r[1] >> 16) & 0xff, (r[1] >> 8) & 0xff,
+		r[1] & 0xff);
+	return 0;
+}
+
+// xe guc_action_query_single_klv: VF2GUC_QUERY_SINGLE_KLV by key; the reply header's LENGTH (15:0) is the value size
+// in dwords, the value itself follows in flags 1..3 (at most 3 dwords).
+int IntelXe::vfQueryKLV(uint32_t key, uint32_t *value, uint32_t len) {
+	const uint32_t req[2] = {VF2GUC_QUERY_SINGLE_KLV, key};
+	uint32_t r[4] = {};
+	const int err = vfGucMmio(req, 2, r);
+	if (err) return err;
+	if (r[0] & 0x0fff0000) {
+		LOG("VF: KLV 0x%04x: MBZ bits set in the reply: 0x%08x", key, r[0]);
+		return EPROTO;
+	}
+	const uint32_t got = r[0] & 0xffff;
+	if (got > len) {
+		LOG("VF: KLV 0x%04x: %u dwords, room for %u", key, got, len);
+		return EOVERFLOW;
+	}
+	if (got < len) {
+		LOG("VF: KLV 0x%04x: only %u of %u dwords: 0x%08x", key, got, len, r[1]);
+		return ENODATA;
+	}
+	for (uint32_t i = 0; i < len && i < 3; i++) value[i] = r[1 + i];
+	return 0;
+}
+
+// ─── The VF/PF relay ───────────────────────────────────────────────────────────────────────────────────────────
+// VF2GUC_MMIO_RELAY_SERVICE: MAGIC (27:24) is echoed by the PF's reply for mismatch detection, OPCODE (23:16)
+// selects the VF/PF action and DATA1..3 carry its payload. This is the early relay, usable before the VF's CT is
+// up (i915-sriov's intel_iov_query.c guc_send_mmio_relay is the same exchange).
+int IntelXe::vfMmioRelay(uint32_t opcode, uint32_t magic, const uint32_t data[3], uint32_t reply[4]) {
+	const uint32_t req[4] = {VF2GUC_MMIO_RELAY_SERVICE | magic << 24 | opcode << 16, data[0], data[1], data[2]};
+	const int err = vfGucMmio(req, 4, reply);
+	if (err) {
+		LOG("VF relay: opcode 0x%02x failed (%d)", opcode, err);
+		return err;
+	}
+	const uint32_t back = (reply[0] >> 24) & 0xf;
+	if (back != magic) {
+		LOG("VF relay: opcode 0x%02x: magic %u echoed as %u (reply 0x%08x)", opcode, magic, back, reply[0]);
+		return EPROTO;
+	}
+	LOG("VF relay: opcode 0x%02x ok: 0x%08x 0x%08x 0x%08x 0x%08x", opcode, reply[0], reply[1], reply[2], reply[3]);
+	return 0;
+}
+
+// i915 vf_handshake_with_pf_mmio: the VF/PF ABI handshake over the MMIO relay (opcode 0x01, magic 0xf), asking for
+// the latest version (1.0); the reply's DATA1 is the agreed MAJOR:MINOR.
+int IntelXe::vfRelayHandshake() {
+	const uint32_t data[3] = {kIovAbiMajor << 16 | kIovAbiMinor, 0, 0};
+	uint32_t r[4] = {};
+	const int err = vfMmioRelay(IOV_OP_HANDSHAKE, kRelayMagic, data, r);
+	if (err) return err;
+	const uint32_t major = r[1] >> 16, minor = r[1] & 0xffff;
+	vfPfVersion = r[1];
+	LOG("VF relay: VF/PF ABI %u.%u agreed (asked %u.%u)", major, minor, kIovAbiMajor, kIovAbiMinor);
+	return major ? 0 : ENODATA;
+}
+
+// i915 vf_get_runtime_info_mmio: the PF owns the allow-list of registers a VF may not read, so ask it for the ones
+// the survey showed as zero. Up to 3 offsets per exchange (OFFSET1 can't be zero), the reply's DATA1..3 are values.
+int IntelXe::vfQueryRuntimeMmio() {
+	static const uint32_t ask[] = {GMD_ID, GSMBASE, DSMBASE, GUC_STATUS, GUC_WOPCM_SIZE, PCODE_SCRATCH0};
+	const uint32_t n = sizeof(ask) / sizeof(ask[0]);
+	int err = 0;
+	vfRuntimeRegN = 0;
+	for (uint32_t i = 0; i < n; i += 3) {
+		const uint32_t data[3] = {ask[i], i + 1 < n ? ask[i + 1] : 0, i + 2 < n ? ask[i + 2] : 0};
+		uint32_t r[4] = {};
+		const int e = vfMmioRelay(IOV_OP_GET_RUNTIME, 0x5a, data, r);
+		if (e) {
+			err = e;
+			continue;
+		}
+		for (uint32_t k = 0; k < 3 && data[k]; k++)
+			if (vfRuntimeRegN < 16) vfRuntimeRegs[vfRuntimeRegN++] = {data[k], r[1 + k]};
+	}
+	vfPrintRuntime();
+	return err;
+}
+
+// The PF's runtime register values (xe_gt_sriov_vf_read32's cache): logged, and kept for the VF's later read32.
+int IntelXe::vfPrintRuntime() {
+	for (uint32_t i = 0; i < vfRuntimeRegN; i++)
+		LOG("VF runtime: 0x%05x = 0x%08x", vfRuntimeRegs[i].offset, vfRuntimeRegs[i].value);
+	return (int)vfRuntimeRegN;
+}
+
+// i915 intel_iov_ggtt_vf_update_pte over the MMIO relay (opcode 0x02): OFFSET (31:12) is relative to the VF's GGTT
+// region, MODE (11:10) and NUM_COPIES (9:0) describe extra PTEs (0 here: one PTE per call), PTE_LO/HI follow. The PF
+// validates the range against the VF provisioning, writes the PTEs and acknowledges (reply NUM_PTES).
+int IntelXe::vfRelayGgttUpdate(uint32_t offset, uint64_t pte) {
+	const uint32_t data[3] = {offset & 0xfffff000u, (uint32_t)pte, (uint32_t)(pte >> 32)};
+	uint32_t r[4] = {};
+	const int err = vfMmioRelay(IOV_OP_UPDATE_GGTT, kRelayMagic, data, r);
+	if (err) return err;
+	const uint32_t n = r[0] & 0xffffff;
+	if (n != 1) LOG("VF relay: GGTT update at 0x%x: the PF applied %u PTEs (wanted 1)", offset, n);
+	return n == 1 ? 0 : EPROTO;
+}
+
+// ─── The CT relay (once the CT is up) ─────────────────────────────────────────────────────────────────────────
+// Read messages from a GuC's G2H ring until one with the wanted action arrives or the timeout passes, logging every
+// message. The ring descriptor is at +0x800 (head 0, tail 1, status 2), the messages at +0x2000 in the CT
+// allocation; advancing head frees space for the GuC (xe_guc_ct.c g2h_read).
+int IntelXe::ctRecv(uint32_t *buf, uint32_t bufLen, uint32_t *got, uint32_t wantAction, uint32_t timeoutMs,
+	uint32_t gt) {
+	const uint32_t gi = gt ? 1 : 0;
+	IOBufferMemoryDescriptor *mem = gt ? mCtMem : ctMem;
+	if (!mem) return ENXIO;
+	if (got) *got = 0;
+	IOLockLock(gG2hLock[gi]);
+	auto *base = static_cast<uint8_t *>(mem->getBytesNoCopy());
+	auto *desc = reinterpret_cast<volatile uint32_t *>(base + 0x800);
+	auto *cmds = reinterpret_cast<volatile uint32_t *>(base + 0x2000);
+	uint32_t &head = gt ? mG2hHead : g2hHead;
+	int ret = ETIMEDOUT;
+	for (uint32_t waited = 0; waited <= timeoutMs && ret == ETIMEDOUT; waited++) {
+		flushRange(base + 0x800, 64);
+		const uint32_t tail = desc[1];
+		if (head >= kG2hDwords || tail >= kG2hDwords) {   // a corrupt descriptor: no more reads until the next setup
+			LOG("VF: G2H%s descriptor corrupt: head %u tail %u status 0x%x", gt ? " media" : "", head, tail, desc[2]);
+			ctBroken[gi] = true;
+			ret = EPROTO;
+			break;
+		}
+		while (head != tail) {
+			flushRing(cmds, head, kG2hDwords);
+			const uint32_t hdr = cmds[head], n = hdr & 0xff;
+			uint32_t msg[64] = {};
+			if (n > 63) {
+				LOG("VF: G2H%s message of %u dwords dropped (max 64 logged)", gt ? " media" : "", n);
+			} else {
+				for (uint32_t i = 0; i < n; i++) msg[i] = cmds[(head + 1 + i) % kG2hDwords];
+				LOG("VF: G2H%s fence %u len %u: %08x %08x %08x %08x", gt ? " media" : "", hdr >> 16, n, msg[0],
+					n > 1 ? msg[1] : 0, n > 2 ? msg[2] : 0, n > 3 ? msg[3] : 0);
+				if (n && (msg[0] & 0xffff) == wantAction) {
+					for (uint32_t i = 0; i < n && i < bufLen; i++) buf[i] = msg[i];
+					if (got) *got = n < bufLen ? n : bufLen;
+					ret = 0;
+				}
+			}
+			head = (head + n + 1) % kG2hDwords;
+			desc[0] = head;
+			flushRange(base + 0x800, 64);
+		}
+		if (ret == ETIMEDOUT) IOSleep(1);
+	}
+	IOLockUnlock(gG2hLock[gi]);
+	if (ret == ETIMEDOUT) LOG("VF: G2H%s: no message with action 0x%04x within %u ms", gt ? " media" : "", wantAction, timeoutMs);
+	return ret;
+}
+
+// xe relay_action_handshake over the CT: an HXG REQUEST VF2GUC_RELAY_TO_PF carrying the relay id and the inner VF/PF
+// message (HXG request 0x0001, MAJOR:MINOR). The PF's reply arrives as the GUC2VF_RELAY_FROM_PF event with the same
+// id: event[1] relay id, event[2] inner response header, event[3] agreed MAJOR:MINOR. Requires a working CT.
+int IntelXe::vfCtRelayHandshake() {
+	const uint32_t rid = ++vfRelayId;
+	const uint32_t outer[4] = {VF2GUC_RELAY_TO_PF, rid, 0x0001, kIovAbiMajor << 16 | kIovAbiMinor};
+	LOG("VF CT relay: sending handshake relay id %u (ABI %u.%u)", rid, kIovAbiMajor, kIovAbiMinor);
+	const int serr = ctSend(outer, 4, 0, true);
+	if (serr) {
+		LOG("VF CT relay: send failed (%d)", serr);
+		return serr;
+	}
+	uint32_t msg[64] = {}, n = 0;
+	const int err = ctRecv(msg, 64, &n, GUC2VF_RELAY_FROM_PF, kRelayTimeoutMs, 0);
+	if (err) return err;
+	if (n < 3) {
+		LOG("VF CT relay: reply too short (%u dwords)", n);
+		return EPROTO;
+	}
+	if (msg[1] != rid) {
+		LOG("VF CT relay: reply for relay id %u, not %u", msg[1], rid);
+		return EPROTO;
+	}
+	const uint32_t type = (msg[2] >> 28) & 7;
+	LOG("VF CT relay: handshake reply type %u: 0x%08x 0x%08x", type, msg[2], n > 3 ? msg[3] : 0);
+	if (type != HXG_TYPE_SUCCESS) return EIO;
+	const uint32_t major = msg[3] >> 16, minor = msg[3] & 0xffff;
+	vfPfVersion = msg[3];
+	LOG("VF CT relay: VF/PF ABI %u.%u agreed", major, minor);
+	return major ? 0 : ENODATA;
+}
+
+// ─── The bring-up sequence ────────────────────────────────────────────────────────────────────────────────────
+// Milestone B, every step logged and the first blocking failure returned: GuC MMIO VF reset and interface version,
+// the VF/PF MMIO relay handshake, the self-config KLVs the PF provisions (level 2), the runtime registers (level 3),
+// and the CT relay path (level 4, needs the VF's GGTT window to cover our CT slot). Levels: intelxe_vf_relay boot-arg.
+int IntelXe::vfBringup(int level) {
+	LOG("VF bring-up: level %d (1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime regs, 4 + CT relay)", level);
+	int err = vfGucReset();
+	if (err) {
+		LOG("VF bring-up: stopped at the GuC VF reset (%d)", err);
+		return err;
+	}
+	err = vfGucMatchVersion(&vfGucVersion);
+	if (err) {
+		LOG("VF bring-up: stopped at the GuC version match (%d)", err);
+		return err;
+	}
+	err = vfRelayHandshake();
+	if (err) {
+		LOG("VF bring-up: stopped at the PF relay handshake (%d)", err);
+		return err;
+	}
+	if (level >= 2) {
+		// Every key on its own: one the PF does not provision must not hide the others.
+		struct { uint32_t key; const char *name; uint32_t *v; } k32[] = {
+			{KLV_NUM_CONTEXTS, "contexts", &vfNumCtxs}, {KLV_NUM_DOORBELLS, "doorbells", &vfNumDbs},
+			{KLV_TILE_MASK, "tile mask", &vfTileMask}, {KLV_BEGIN_DOORBELL_ID, "first doorbell", &vfBeginDb},
+			{KLV_BEGIN_CONTEXT_ID, "first context", &vfBeginCtx}, {KLV_GLOBAL_GMD_ID, "GMD_ID", &vfGmdid},
+			{KLV_GLOBAL_NUM_PAGING, "paging engines", &vfPagingEngines},
+		};
+		for (auto &k : k32) {
+			uint32_t v = 0;
+			const int e = vfQueryKLV(k.key, &v, 1);
+			if (!e) {
+				*k.v = v;
+				LOG("VF self-config: %s (KLV 0x%04x) = %u", k.name, k.key, v);
+			} else {
+				LOG("VF self-config: %s (KLV 0x%04x) -> %d", k.name, k.key, e);
+			}
+		}
+		uint32_t v[2] = {};
+		int e = vfQueryKLV(KLV_GGTT_START, v, 2);
+		if (!e) {
+			vfGgttStart = (uint64_t)v[1] << 32 | v[0];
+			LOG("VF self-config: GGTT start 0x%llx", (unsigned long long)vfGgttStart);
+		} else {
+			LOG("VF self-config: GGTT start -> %d", e);
+		}
+		e = vfQueryKLV(KLV_GGTT_SIZE, v, 2);
+		if (!e) {
+			vfGgttSize = (uint64_t)v[1] << 32 | v[0];
+			LOG("VF self-config: GGTT size 0x%llx", (unsigned long long)vfGgttSize);
+		} else {
+			LOG("VF self-config: GGTT size -> %d", e);
+		}
+		uint32_t sg = 0;
+		const int se = vfQueryKLV(KLV_GLOBAL_SCHED_GROUPS, &sg, 1);
+		if (!se) {
+			vfSchedGroups = (int32_t)sg;
+			LOG("VF self-config: sched groups %s", sg ? "enabled" : "disabled");
+		} else {
+			LOG("VF self-config: sched groups -> %d", se);
+		}
+	}
+	if (level >= 3) vfQueryRuntimeMmio();
+	if (level >= 4) {
+		// The CT slot is one of our fixed GGTT offsets; relay-map it only when the VF's window covers it.
+		const uint64_t ctEnd = (uint64_t)ctG + 0x2000 + (uint64_t)kG2hDwords * 4;
+		if (!vfGgttSize) {
+			LOG("VF bring-up: no GGTT window from the PF, CT relay skipped");
+		} else if ((uint64_t)ctG < vfGgttStart || ctEnd > vfGgttStart + vfGgttSize) {
+			LOG("VF bring-up: CT slot 0x%x..0x%llx outside the VF GGTT window 0x%llx..0x%llx, CT relay skipped", ctG,
+				(unsigned long long)ctEnd, (unsigned long long)vfGgttStart, (unsigned long long)(vfGgttStart + vfGgttSize));
+		} else {
+			err = ctSetup(0);
+			if (err) {
+				LOG("VF bring-up: CT setup failed (%d)", err);
+			} else {
+				err = vfCtRelayHandshake();
+				if (err) LOG("VF bring-up: CT relay handshake failed (%d)", err);
+			}
+		}
+	}
+	char line[256] = {};
+	snprintf(line, sizeof(line), "GuC %u.%u.%u.%u, PF ABI %u.%u, GGTT 0x%llx+0x%llx, contexts %u, doorbells %u, tile 0x%x, GMD_ID 0x%08x, sched groups %d, paging %u",
+		vfGucVersion >> 24, (vfGucVersion >> 16) & 0xff, (vfGucVersion >> 8) & 0xff, vfGucVersion & 0xff,
+		vfPfVersion >> 16, vfPfVersion & 0xffff, (unsigned long long)vfGgttStart, (unsigned long long)vfGgttSize,
+		vfNumCtxs, vfNumDbs, vfTileMask, vfGmdid, vfSchedGroups, vfPagingEngines);
+	LOG("VF bring-up summary: %s", line);
+	setProperty("IntelXeVfBringup", line);
+	return 0;
+}
+
+// Read-only VF survey, in the order of xe_gt_sriov_vf_query_config: what the PF provisioned, as far as it is safe to
+// read without the GuC relay. Every value is logged - on a VF most configuration lives behind the relay, not in
+// MMIO, so the log says what was read and what still needs the relay.
+void IntelXe::vfSurvey() {
+	const uint32_t g = rd(GMD_ID), m = rd(MEDIA_GT_GSI_OFFSET + GMD_ID);
+	LOG("VF survey: GMD_ID 0x%08x (graphics %u.%02u rev %u), media 0x%08x", g, g >> 22, (g >> 14) & 0xff, g & 0x3f, m);
+	LOG("VF survey: GSMBASE 0x%08x%08x DSMBASE 0x%08x%08x", rd(GSMBASE + 4), rd(GSMBASE), rd(DSMBASE + 4), rd(DSMBASE));
+	const uint32_t st = rd(GUC_STATUS), ws = rd(GUC_WOPCM_SIZE), wo = rd(DMA_GUC_WOPCM_OFFSET);
+	LOG("VF survey: GUC_STATUS 0x%08x WOPCM size 0x%08x offset 0x%08x", st, ws, wo);
+	const uint32_t s0 = rd(PCODE_SCRATCH0);
+	LOG("VF survey: PCODE_SCRATCH0 0x%08x (boot status %u), GU_CNTL 0x%08x", s0, (s0 >> 1) & 7, rd(GU_CNTL));
+	// Does the VF expose the GSM/GGTT window the PTE writes go through (ggttMap uses BAR0 + 0x800000)?
+	// A read is safe; this decides whether the direct PTE path could ever work here or the relay is mandatory.
+	{
+		const IOPhysicalLength len = bar0->getLength();
+		LOG("VF survey: BAR0 length 0x%llx - GSM window at +0x800000 %s", (unsigned long long)len,
+			len >= 0x800010 ? "present" : "NOT mapped");
+		if (len >= 0x800010) {
+			volatile uint64_t *gsm = reinterpret_cast<volatile uint64_t *>(reinterpret_cast<uint8_t *>(bar0->getVirtualAddress()) + 0x800000);
+			LOG("VF survey: GGTT PTE[0] 0x%016llx PTE[1] 0x%016llx", gsm[0], gsm[1]);
+		}
+	}
+	// Everything the PF provisions comes back through the relay (docs/design/DESIGN-vf-port.md): run as much of
+	// the bring-up as the boot-arg asks for.
+	int relay = 0;
+	if (intelxeBootArg("IntelXe", "intelxe_vf_relay", &relay, sizeof relay) && relay)
+		vfBringup(relay);
+	else
+		LOG("VF survey: the relay bring-up is off - boot-arg intelxe_vf_relay=1 (or 2..4) runs it");
+}

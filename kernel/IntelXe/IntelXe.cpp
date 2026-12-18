@@ -1604,54 +1604,6 @@ bool IntelXe::mapBar0() {
 	return true;
 }
 
-// B1 on the VF: configure the CT and (level 2) send the VF2PF handshake. Every step is logged - a VF has no
-// visible config until the PF answers, so the log is the only evidence if something goes wrong.
-int IntelXe::vfRelayStart(int level) {
-	LOG("VF relay: level %d - configuring CT (ctSetup)", level);
-	const int err = ctSetup(0);
-	if (err) { LOG("VF relay: ctSetup -> %d (CT NOT configured)", err); return err; }
-	LOG("VF relay: CT configured; H2G at 0x%x", ctG);
-	if (level < 2) return 0;
-	LOG("VF relay: sending VF2PF handshake (action 0x0001, major 1 minor 0)");
-	const uint32_t req[2] = {0x0001u, (1u << 16) | 0u};
-	const int serr = ctSend(req, 2, 0, true);
-	LOG("VF relay: handshake send -> %d (the reply needs the G2H receive path, not wired yet)", serr);
-	return serr;
-}
-
-// Read-only VF survey, in the order of xe_gt_sriov_vf_query_config: what the PF provisioned, as far as it is safe
-// to read without the GuC relay. Every value is logged - on a VF most configuration lives behind the relay, not in
-// MMIO, so the log says what was read and what still needs the relay.
-void IntelXe::vfSurvey() {
-	const uint32_t g = rd(GMD_ID), m = rd(MEDIA_GT_GSI_OFFSET + GMD_ID);
-	LOG("VF survey: GMD_ID 0x%08x (graphics %u.%02u rev %u), media 0x%08x", g, g >> 22, (g >> 14) & 0xff, g & 0x3f, m);
-	LOG("VF survey: GSMBASE 0x%08x%08x DSMBASE 0x%08x%08x", rd(GSMBASE + 4), rd(GSMBASE), rd(DSMBASE + 4), rd(DSMBASE));
-	const uint32_t st = rd(GUC_STATUS), ws = rd(GUC_WOPCM_SIZE), wo = rd(DMA_GUC_WOPCM_OFFSET);
-	LOG("VF survey: GUC_STATUS 0x%08x WOPCM size 0x%08x offset 0x%08x", st, ws, wo);
-	const uint32_t s0 = rd(PCODE_SCRATCH0);
-	LOG("VF survey: PCODE_SCRATCH0 0x%08x (boot status %u), GU_CNTL 0x%08x", s0, (s0 >> 1) & 7, rd(GU_CNTL));
-	// Does the VF expose the GSM/GGTT window the PTE writes go through (ggttMap uses BAR0 + 0x800000)?
-	// A read is safe; this decides whether the direct PTE path could ever work here or the relay is mandatory.
-	{
-		const IOPhysicalLength len = bar0->getLength();
-		LOG("VF survey: BAR0 length 0x%llx - GSM window at +0x800000 %s", (unsigned long long)len,
-			len >= 0x800010 ? "present" : "NOT mapped");
-		if (len >= 0x800010) {
-			volatile uint64_t *gsm = reinterpret_cast<volatile uint64_t *>(reinterpret_cast<uint8_t *>(bar0->getVirtualAddress()) + 0x800000);
-			LOG("VF survey: GGTT PTE[0] 0x%016llx PTE[1] 0x%016llx", gsm[0], gsm[1]);
-		}
-	}
-	// xe next steps need the GuC relay (VF2PF handshake, then GGTT start/size, CTXs, DBs, sched groups, paging
-	// engines) and then the integrated-memory path and MSI-X: see docs/design/DESIGN-vf-port.md.
-	{
-		int relay = 0;
-		if (intelxeBootArg("IntelXe", "intelxe_vf_relay", &relay, sizeof relay) && relay)
-			vfRelayStart(relay);
-		else
-			LOG("VF survey: relay handshake and self-config queries NOT implemented yet (DESIGN-vf-port.md) - boot-arg intelxe_vf_relay=1 to try the CT setup");
-	}
-}
-
 int IntelXe::probe() {
 	uint8_t pm = 0;
 	pci->findPCICapability(kIOPCIPowerManagementCapability, &pm);
@@ -2072,7 +2024,18 @@ int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, 
 			err = EFAULT;
 			break;
 		}
-		ggttPteWrite(regs, (uint32_t)(ggtt + off), pa | 1 | (1ull << 53));
+		if (gIsVf) {
+			// A VF cannot write the GGTT itself (Wa_22018453856): the PF validates the range against our
+			// provisioning, writes the PTE and acknowledges (i915-sriov intel_iov_ggtt_vf_update_pte).
+			if (!vfPfVersion) {   // no PF relay agreement yet: never guess a PTE address
+				LOG("VF: GGTT PTE write at 0x%x before any PF relay handshake, refused", ggtt + off);
+				err = ENODEV;
+				break;
+			}
+			if ((err = vfRelayGgttUpdate((uint32_t)(ggtt + off), pa | 1 | (1ull << 53)))) break;
+		} else {
+			ggttPteWrite(regs, (uint32_t)(ggtt + off), pa | 1 | (1ull << 53));
+		}
 	}
 	if (err) {
 		rec.dma.unmap();
@@ -2081,6 +2044,12 @@ int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, 
 	IOLockUnlock(gGgttLock);
 	if (err) return err;
 	(void)gsm[(ggtt >> 12)];
+	// A VF has no MMIO TLB invalidation register to write (i915's gen12vf_ggtt_invalidate only ever uses the GuC);
+	// the PF's GuC applied the PTE on its side, and once our CT is up xeGgttInvalidate takes the GuC path.
+	if (gIsVf) {
+		if (inval) *inval = 0;
+		return 0;
+	}
 	// rb8d: xe_ggtt.c xe_ggtt_insert_bo of an XE_BO_FLAG_GGTT_INVALIDATE BO (an LRC, the CT) invalidates and waits
 	const uint32_t seq = xeGgttInvalidate(gt);
 	if (inval) *inval = seq;
@@ -2980,8 +2949,8 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 
 // xe_guc_mmio_send_recv: request in VF_SW_FLAG(0..3), notify through GUC_HOST_INTERRUPT, reply in VF_SW_FLAG(0)
 // (ORIGIN = GuC; type 7 success with DATA0 27:0, 6 failure, 3 busy, 5 retry). The media GuC has its own
-// MED_VF_SW_FLAG(n) and MED_GUC_HOST_INTERRUPT (xe_guc_mmio_send_recv, xe_guc_comm_init_early).
-static constexpr uint32_t VF_SW_FLAG0 = 0x190240, GUC_HOST_INTERRUPT = 0x1901f0;
+// MED_VF_SW_FLAG(n) and MED_GUC_HOST_INTERRUPT (xe_guc_mmio_send_recv, xe_guc_comm_init_early); the primary's
+// VF_SW_FLAG0/GUC_HOST_INTERRUPT are in IntelXe.h.
 
 int IntelXe::mmioSend(const uint32_t *req, uint32_t len, uint32_t *reply, uint32_t gt) {
 	const uint32_t flag0 = gt ? MED_VF_SW_FLAG0 : VF_SW_FLAG0;
@@ -3005,12 +2974,14 @@ int IntelXe::mmioSend(const uint32_t *req, uint32_t len, uint32_t *reply, uint32
 
 // CT buffers (xe_guc_ct.c): one allocation, H2G descriptor at 0, G2H descriptor at 2 KB, H2G ring 4 KB at 4 KB,
 // G2H ring 128 KB at 8 KB. Registered with HOST2GUC_SELF_CFG KLVs over MMIO, then HOST2GUC_CONTROL_CTB enable.
-static constexpr uint32_t h2gDwords = kH2gBytes / 4, g2hDwords = 0x8000;
 
 int IntelXe::ctSetup(uint32_t gt) {
 	IOBufferMemoryDescriptor *&mem = gt ? mCtMem : ctMem;
 	const uint32_t cG = gt ? mCtG : ctG;
-	if (!mem) mem = alloc(0x2000 + g2hDwords * 4, false);
+	// A VF's GGTT is a PF-provisioned window at vfGgttStart: the GuC sees absolute GGTT addresses in the CTB
+	// descriptor KLVs, while the relay PTE updates (ggttMap's VF branch) take VF-relative offsets.
+	const uint32_t gBase = gIsVf ? (uint32_t)vfGgttStart : 0;
+	if (!mem) mem = alloc(0x2000 + kG2hDwords * 4, false);
 	if (!mem) return ENOMEM;
 	const uint32_t gi = gt ? 1 : 0;
 	IOLockLock(gH2gLock[gi]);
@@ -3026,8 +2997,8 @@ int IntelXe::ctSetup(uint32_t gt) {
 	int err = ggttMap(mem, cG, gt);
 	if (err) return err;
 	const struct { uint16_t key, len; uint32_t val; } kl[] = {
-		{0x0903, 2, cG}, {0x0902, 2, cG + 0x1000}, {0x0904, 1, h2gDwords * 4},
-		{0x0906, 2, cG + 0x800}, {0x0905, 2, cG + 0x2000}, {0x0907, 1, g2hDwords * 4},
+		{0x0903, 2, cG + gBase}, {0x0902, 2, cG + gBase + 0x1000}, {0x0904, 1, kH2gDwords * 4},
+		{0x0906, 2, cG + gBase + 0x800}, {0x0905, 2, cG + gBase + 0x2000}, {0x0907, 1, kG2hDwords * 4},
 	};
 	for (auto &k : kl) {
 		uint32_t req[4] = {0x0508, (uint32_t)k.key << 16 | k.len, k.val, 0}, n = 0;
@@ -3039,7 +3010,7 @@ int IntelXe::ctSetup(uint32_t gt) {
 	}
 	uint32_t ctl[2] = {0x4509, 1};
 	if ((err = mmioSend(ctl, 2, nullptr, gt))) return err;
-	say("%sCT enabled: H2G 0x%x (+0x1000), G2H 0x%x (+0x2000)\n", gt ? "media " : "", cG, cG + 0x800);
+	say("%sCT enabled: H2G 0x%x (+0x1000), G2H 0x%x (+0x2000)\n", gt ? "media " : "", cG + gBase, cG + gBase + 0x800);
 	return 0;
 }
 
@@ -3064,7 +3035,7 @@ int IntelXe::ctSend(const uint32_t *action, uint32_t len, uint32_t gt, bool requ
 	const uint32_t full = len + 1;
 	auto space = [&]() {
 		flushRange(base, 64);
-		return (desc[0] + h2gDwords - tail - 1) % h2gDwords;   // CIRC_SPACE(tail, head, size)
+		return (desc[0] + kH2gDwords - tail - 1) % kH2gDwords;   // CIRC_SPACE(tail, head, size)
 	};
 	auto waitSpace = [&](uint32_t need) {
 		for (uint32_t i = 0; i < 1100 && space() < need; i++) {
@@ -3084,13 +3055,13 @@ int IntelXe::ctSend(const uint32_t *action, uint32_t len, uint32_t gt, bool requ
 		}
 		return false;
 	};
-	if (tail + full > h2gDwords) {
-		if (!waitSpace(h2gDwords - tail)) {
+	if (tail + full > kH2gDwords) {
+		if (!waitSpace(kH2gDwords - tail)) {
 			IOLockUnlock(gH2gLock[gi]);
 			return ETIMEDOUT;
 		}
-		bzero(cmds + tail, (h2gDwords - tail) * 4);
-		flushRange(cmds + tail, (h2gDwords - tail) * 4);
+		bzero(cmds + tail, (kH2gDwords - tail) * 4);
+		flushRange(cmds + tail, (kH2gDwords - tail) * 4);
 		tail = 0;
 		desc[1] = 0;
 		flushRange(base, 64);
@@ -3105,7 +3076,7 @@ int IntelXe::ctSend(const uint32_t *action, uint32_t len, uint32_t gt, bool requ
 	cmds[t + 1] = (request ? 0u : 2u) << 28 | action[0];   // HXG REQUEST (reply in G2H) or FAST_REQUEST
 	for (uint32_t i = 1; i < len; i++) cmds[t + 1 + i] = action[i];
 	flushRange(cmds + t, full * 4);
-	tail = (t + full) % h2gDwords;
+	tail = (t + full) % kH2gDwords;
 	desc[1] = tail;
 	flushRange(base, 64);
 	wr(gt ? MED_GUC_HOST_INTERRUPT : GUC_HOST_INTERRUPT, 0);
@@ -3128,13 +3099,13 @@ void IntelXe::ctDrain(uint32_t gt) {
 	flushRange(base, 0x1000);
 	say("H2G head %u tail %u status 0x%x; G2H head %u tail %u status 0x%x\n", h2g[0], h2g[1], h2g[2], g2h[0], g2h[1], g2h[2]);
 	uint32_t tail = g2h[1], shown = 0;
-	while (head != tail && tail < g2hDwords) {
-		flushRing(cmds, head, g2hDwords);
+	while (head != tail && tail < kG2hDwords) {
+		flushRing(cmds, head, kG2hDwords);
 		uint32_t hdr = cmds[head], n = hdr & 0xff;
 		if (shown++ < 12)
-			say("  G2H fence %u len %u: %08x %08x %08x %08x\n", hdr >> 16, n, cmds[(head + 1) % g2hDwords],
-				cmds[(head + 2) % g2hDwords], cmds[(head + 3) % g2hDwords], cmds[(head + 4) % g2hDwords]);
-		head = (head + n + 1) % g2hDwords;
+			say("  G2H fence %u len %u: %08x %08x %08x %08x\n", hdr >> 16, n, cmds[(head + 1) % kG2hDwords],
+				cmds[(head + 2) % kG2hDwords], cmds[(head + 3) % kG2hDwords], cmds[(head + 4) % kG2hDwords]);
+		head = (head + n + 1) % kG2hDwords;
 	}
 	g2h[0] = head;
 	flushRange(base + 0x800, 64);
