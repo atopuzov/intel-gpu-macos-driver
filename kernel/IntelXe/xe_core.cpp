@@ -3464,17 +3464,22 @@ int gPtPat = 3, gPteAe = 1;
 // ring-only job. A CAT then says batches fail on the VF whatever the address space; a completed job says the PPGTT
 // walk is the only broken part.
 int gVfGgttBatch = 0;
-// debug.intelxe.pdp_raw / ctx_mode: the two remaining context conventions the oracle and we differ on. PDP0 as i915
-// writes it (the raw PML4 address; xe and we add PRESENT|RW|PAT), and the descriptor's addressing mode (i915: 3,
-// "legacy 64-bit" for a 4-level VM; 0 is "advanced context").
-int gPdpRaw = 0, gCtxMode = 3;
+// debug.intelxe.pdp_raw / ctx_mode: the context conventions, defaulted to the i915 ones - the driver that ran real
+// PPGTT on this VF (user directive 2026-12-18: review what the old driver does and implement that). PDP0 is i915's
+// raw PML4 address (`ASSIGN_CTX_PML4` writes px_dma with no flags; xe adds PRESENT|RW|PAT) and the descriptor's
+// addressing mode is 3 ("legacy 64-bit" for a 4-level VM; 0 is "advanced context").
+int gPdpRaw = 1, gCtxMode = 3;
 // debug.intelxe.ctx_restore / asid_write / force_restore / pt_root_level: the remaining context conventions the
 // subagent's oracle diff ranked (logs/subagent-ppgtt-diff-2026-12-18.md section 10). ctx_restore 0: the empty image's
 // CONTEXT_CONTROL has CTX_CTRL_ENGINE_CTX_RESTORE_INHIBIT set (as before); 1: i915's normal value (restore enabled,
 // 0x00090008). asid_write 0: CTX_ASID left 0 (xe writes it only where has_asid - not Xe_LPG). force_restore: the
 // descriptor's FORCE_RESTORE bit (i915 sets it on every submission). pt_root_level: the PPGTT root level (4 as
 // before; 3 = the platform's vmMaxLevel, xe's xe_vm.c root level on Xe_LPG).
-int gCtxRestore = 0, gAsidWrite = 1, gForceRestore = 0, gPtRootLevel = 4;
+// i915's convention (the defaults): CONTEXT_CONTROL restore inhibited at init (i915 lrc_init_state does the same unless
+// a golden image is copied), FORCE_RESTORE in the descriptor at submission (lrc_update_regs returns
+// lrc_descriptor(ce) | CTX_DESC_FORCE_RESTORE - the engine restores the context, PDP included, whatever
+// CONTEXT_CONTROL says), CTX_ASID never written, and a PML4 root (our level 3: level 4 is the PML5 index).
+int gCtxRestore = 0, gAsidWrite = 0, gForceRestore = 1, gPtRootLevel = 3;
 // debug.intelxe.batch_ggtt / pt_flush / golden_wait_ms / vf_retry: live levers for the remaining questions.
 // batch_ggtt: every batch is emitted with MI_BATCH_BUFFER_START in GGTT mode (bit 8 clear), the identity-GGTT
 // design's core instruction, so a user batch at a GGTT-window VA can be tried without a rebuild. pt_flush: the
