@@ -7721,8 +7721,8 @@ static void goldenDiag(const XeQueue *q, const XeFence &f) {
 // microseconds) and the fault register does not give (a MEMORY_CAT_ERROR latches no valid GFX fault). A register read is
 // not free, so a wait loop samples every 64th turn. The caller holds forcewake (the VF bring-up does).
 struct PdpSample { uint64_t firstNz, lastNz; uint32_t nz, polls; };
-static void pdpPoll(const XeEngine &e, PdpSample &s) {
-	if (!gDev || (++s.polls & 63) != 1) return;
+static void pdpRead(const XeEngine &e, PdpSample &s) {
+	s.polls++;
 	for (uint32_t i = 0; i < 16; i += 8) {
 		const uint64_t v = (uint64_t)gDev->mmio(e.base + 0x274 + i) << 32 | gDev->mmio(e.base + 0x270 + i);
 		if (!v) continue;
@@ -7730,6 +7730,14 @@ static void pdpPoll(const XeEngine &e, PdpSample &s) {
 		s.lastNz = v;
 		if (!s.firstNz) s.firstNz = v;
 	}
+}
+static void pdpPoll(const XeEngine &e, PdpSample &s) {   // in a wait predicate: the loop sleeps >= 1 ms between turns
+	if (gDev) pdpRead(e, s);
+}
+// Right after a submit the context is starting: sample densely (~10 us apart) for ms while it has not completed, so a
+// short-running context is seen too (the wait loop alone misses it: 2 ms sleeps, and a batch can finish in 4 ms).
+static void pdpSpin(const XeEngine &e, const XeFence &f, PdpSample &s, uint32_t ms) {
+	for (uint32_t i = 0; i < ms * 100 && !fenceSignaled(f); i++) { pdpRead(e, s); IODelay(10); }
 }
 static void pdpSay(const char *what, const PdpSample &s) {
 	say("%s: PDP sampled %u times: %u nonzero, first 0x%llx last 0x%llx%s\n", what, s.polls, s.nz,
@@ -7834,9 +7842,12 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	// GGTT copy and the marker says so; if it walks the PPGTT, it runs our BO's copy. PTBP is stored either way.
 	// Page-aligned (the bind checks require it; an unaligned VA made ptRange split a level-0 leaf): the third page
 	// of the misc test area is the guard/marker page.
-	const uint64_t va = (uint64_t)gGgttBase + miscG + 0x2000;   // window VA
-	auto *mk = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + 0x2008);
-	auto *ptbp = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + 0x2010);
+	// The batch code is 16 dwords at 0x2000; the marker and PTBP readback must live OUTSIDE it. WAS at 0x2008/0x2010:
+	// inside the code, so *mk read the guard's own ptG operand and ptbp its instruction dwords - self-referential.
+	constexpr uint32_t kCodeOff = 0x2000, kMkOff = 0x2100, kPtbpOff = 0x2108, kHoldOff = 0x2110;
+	const uint64_t va = (uint64_t)gGgttBase + miscG + kCodeOff;   // window VA
+	auto *mk = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + kMkOff);
+	auto *ptbp = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + kPtbpOff);
 	auto emit = [](uint32_t *w, uint32_t ptG, uint32_t mkG, uint32_t marker) {
 		uint32_t k = 0;
 		w[k++] = MI_INSTR(0x24) | 1u << 22 | 1u << 19 | 2;   // MI_STORE_REGISTER_MEM | USE_GGTT | ADD_CS_OFFSET
@@ -7860,14 +7871,25 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	flushRange(const_cast<uint32_t *>(mk), 4);
 	flushRange(const_cast<uint32_t *>(ptbp), 8);
 	uint32_t guard[16];
-	const uint32_t gn = emit(guard, (uint32_t)gGgttBase + miscG + 0x2010,
-		(uint32_t)gGgttBase + miscG + 0x2008, 0x600d600d);
-	uint32_t *guardG = const_cast<uint32_t *>(mk) - 2;   // +0xa00 (mk is +0xa08); a signed base, not mk[k - 8]
+	const uint32_t gn = emit(guard, (uint32_t)gGgttBase + miscG + kPtbpOff,
+		(uint32_t)gGgttBase + miscG + kMkOff, 0x600d600d);
+	uint32_t *guardG = reinterpret_cast<uint32_t *>(gDev->miscBytes() + kCodeOff);
 	for (uint32_t k = 0; k < gn; k++) guardG[k] = guard[k];
 	flushRange(guardG, gn * 4);
+	// The batch first waits on a misc dword the CPU releases after the sampling window (MI_SEMAPHORE_WAIT, the
+	// memory poll form: len 2, POLL, SAD_EQ_SDD). A short batch runs in microseconds, too fast to sample; held, the
+	// context stays loaded on the engine for the whole window, so RING_PDP0-3 say what the hardware really has.
+	auto *hold = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + kHoldOff);
+	*hold = 0;
+	flushRange(const_cast<uint32_t *>(hold), 4);
 	auto *w = static_cast<uint32_t *>(m->getBytesNoCopy());
-	const uint32_t wn = emit(w, (uint32_t)gGgttBase + miscG + 0x2010,
-		(uint32_t)gGgttBase + miscG + 0x2008, 0xfeedf00d);
+	uint32_t k = 0;
+	w[k++] = (0x1cu << 23) | 2u | (1u << 15) | (4u << 12);
+	w[k++] = (uint32_t)gGgttBase + miscG + kHoldOff;
+	w[k++] = 0;
+	w[k++] = 0x12345678;
+	const uint32_t wn = k + emit(w + k, (uint32_t)gGgttBase + miscG + kPtbpOff,
+		(uint32_t)gGgttBase + miscG + kMkOff, 0xfeedf00d);
 	flushRange(w, wn * 4);
 	BindCtx ctx = {};
 	ctx.clear = {0, ~0u, 0, 0};
@@ -7882,6 +7904,12 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	if (!err) {
 		err = queueSubmitKernel(q, va, &f);
 		PdpSample ps = {};
+		if (!err && q->eng) {
+			// The batch polls the hold dword: sample the engine while it is loaded, then release it.
+			for (uint32_t i = 0; i < 20000 && !fenceSignaled(f); i++) { pdpRead(*q->eng, ps); IODelay(10); }
+			*hold = 0x12345678;
+			flushRange(const_cast<uint32_t *>(hold), 4);
+		}
 		if (!err) err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] {
 			if (q->eng) pdpPoll(*q->eng, ps);
 			return fenceSignaled(f);
