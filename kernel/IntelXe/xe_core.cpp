@@ -7817,6 +7817,12 @@ static int goldenClass(XeVm *vm, const XeEngine &e, const uint32_t *svg, uint32_
 			gGoldenCtxCtl = r[CTX_CONTEXT_CONTROL];
 			gGoldenCc1Reg = r[kXeCtxCsChicken1 - 1];
 			gGoldenCc1 = r[kXeCtxCsChicken1];
+			// The save writes the LIVE registers into the image: a nonzero PDP here means the engine really
+			// had a page-table root for this context (and the sampler's zeros elsewhere are context-specific);
+			// zero means no root was loaded even for a context that ran.
+			const uint32_t pdpLo = r[CTX_PDP0_LDW], pdpHi = r[CTX_PDP0_UDW];
+			say("golden render context: saved PDP0 0x%08x%08x%s\n", pdpHi, pdpLo,
+				pdpLo || pdpHi ? " (the engine had a root and saved it)" : " (zero: no root at save time)");
 		}
 	}
 	say("golden context class %u: %s%s\n", e.drmClass, err ? "FAILED" : "recorded",
