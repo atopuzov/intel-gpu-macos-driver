@@ -12433,7 +12433,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			// lrmode: xe_vm_bind_ioctl parses the syncs with SYNC_PARSE_FLAG_LR_MODE on an LR VM: no syncobj signal
 			// (EOPNOTSUPP), as for an exec. The VM looked up first (xe_vm_lookup comes before the syncs: EINVAL).
 			const auto *bvm = static_cast<XeVm *>(c->vms.get(b->vm_id));
-			if (!bvm) return EINVAL;
+			if (!bvm) { say("vm bind: no VM for id %u -> EINVAL\n", b->vm_id); return EINVAL; }
 			SyncList sl;   // xe_vm_bind_ioctl: SYNC_PARSE_FLAG_DISALLOW_USER_FENCE without binds
 			if ((err = sl.load(b->syncs, b->num_syncs, (b->num_binds ? 0 : kXeSyncParseDisallowUfence) |
 				(bvm->lr ? kXeSyncParseLrMode : 0)))) {
@@ -12446,6 +12446,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			DepList deps;
 			if ((err = collectDeps(c, sl, deps))) { say("vm bind deps refused -> %d\n", err); return err; }
 			err = bindSubmit(c, b->vm_id, b->exec_queue_id, ops, b->num_binds, sl, deps, false);
+			if (err) say("vm bind ioctl -> %d (vm %u binds %u)\n", err, b->vm_id, b->num_binds);
 			break;
 		}
 		case DRM_IOCTL_XE_EXEC_QUEUE_CREATE: {
