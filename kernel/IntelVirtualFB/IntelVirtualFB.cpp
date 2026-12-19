@@ -676,6 +676,9 @@ bool IntelVirtualFB::start(IOService *provider)
      * mode changes to this framebuffer until start() has fully run
      * (getAttributeExt faults on a half-started FB, panics 15:30/17:06). */
     setProperty("IntelVirtualFBStarted", kOSBooleanTrue);
+    // NMXAGDC arms the display machine only for a framebuffer that publishes IntelXeFBAccelAllowed (its
+    // boot-guard contract). The virtual panel is the VM's display engine: it is allowed once it is up.
+    setProperty("IntelXeFBAccelAllowed", kOSBooleanTrue);
     IFBLOG("virtual panel published (1920x1080 at phys 0x%llx)", (unsigned long long)fApertureBase);
     return true;
 #endif
