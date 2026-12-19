@@ -7968,8 +7968,10 @@ static int vfPpgttBatchTest(XeVm *vm) {
 				auto *regs = lrcRegs(q);
 				lrcReadPrep(q, regs, 0x200);
 				const uint32_t lo = regs[CTX_PDP0_LDW], hi = regs[CTX_PDP0_UDW];
-				say("the PPGTT queue's SAVED PDP0 0x%08x%08x%s\n", hi, lo,
-					lo || hi ? " (the root was loaded)" : " (zero: no root at save time)");
+				say("the PPGTT queue's SAVED PDP0 0x%08x%08x%s; this VM's root is 0x%llx%s\n", hi, lo,
+					lo || hi ? " (the root was loaded)" : " (zero: no root at save time)", (unsigned long long)vm->root,
+					((uint64_t)hi << 32 | lo) == vm->root ? " (match: the engine restored OUR root)" :
+					" (MISMATCH: the engine held a different root)");
 				queueTeardown(b);
 			}
 		}
