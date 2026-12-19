@@ -1248,6 +1248,17 @@ bool CLASS::start(IOService* provider)
      * Setting these causes Core Animation to attempt GPU rendering
      * (CARenderOGLNew) which crashes. We only provide surface management
      * for WindowServer's software compositing path. */
+    /* Opt-in exception for bringing the Metal path up: with nmintelfb_metal=1
+     * the plugin name is published so Metal enumerates this accelerator and
+     * loads /Library/GPUBundles/NVMTLDriver.bundle. Default off: the
+     * software-compositing path above is what works today. */
+    {
+        int metal = 0;
+        if (PE_parse_boot_argn("nmintelfb_metal", &metal, sizeof metal) && metal) {
+            setProperty("MetalPluginName", "NVMTLDriver");
+            IFBLOG("accel-shim: MetalPluginName published by boot-arg nmintelfb_metal=1 (GPU rendering - the documented Core Animation crash risk)");
+        }
+    }
 
     NMIFBLOG2(1, "accel-shim: start provider=%s path=%s",
             provider ? provider->getMetaClass()->getClassName() : "<null>",
