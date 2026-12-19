@@ -116,6 +116,7 @@ static int gNvAccelArmed = 0;
 class NVAccel;
 static int gNmxAuto = 0;        // this boot arms on its own
 static int gNmxAutoState = 0;   // 1 waiting for IntelXeFB, 2 arming, 3 armed, -1 held by IntelXeFB, -2 no device control, -3 arm failed, -4 no framebuffer
+static bool gNmxPanelSeen;       // the start poll found the Intel panel at least once (a state-2 decision before it is not final)
 static void nmxAutoArm(NVAccel *a);
 // IntelXeFB's boot guard, read here too: when it holds acceleration this boot, NMXAccel must not register at all. A
 // registered accelerator that is never armed made WindowServer open its display pipe and mark the display offline: the
@@ -517,7 +518,9 @@ public:
                 me && me->fPCI && me->fPCI->getName() ? me->fPCI->getName() : "<null>");
             pollLogs++;
         }
-        if (!me || gNmxAutoState != 1) return;   // arming (it registers when done) or already decided
+        // Keep polling when the state machine already moved on WITHOUT the panel (state 2 from the boot display):
+        // on this VM the Intel panel only becomes visible after the VF bring-up. Once it was seen, the decision stands.
+        if (!me || (gNmxAutoState != 1 && (gNmxAutoState != 2 || gNmxPanelSeen))) return;
 #ifdef NMX_XEGFX
         // gIOFirstPublishNotification only delivers services that publish after it is installed, and the VM's
         // panel (NMIntelFB, head 4) is usually up before the accelerator starts: poll the registry (it is our
@@ -538,7 +541,8 @@ public:
             kids->release();
         }
         if (panel) {
-            me->autoNote("NMIntelFB found by the start poll: publishing it");
+            gNmxPanelSeen = true;
+            me->autoNote("Intel panel found by the start poll: publishing it");
             NVAccel::fbPublished(me, nullptr, panel, nullptr);   // fills fFBs/fFB and runs the auto-arm
             panel->release();
             return;
