@@ -226,3 +226,33 @@ How to look:
   `IntelXeVfDetected`.
 - A changed kext needs `kmutil load -z` + one reboot; `kextunload` works live
   but a changed binary is refused by kernelmanagerd.
+
+## Update 2026-12-19 - the page-table root never reaches the engine
+
+The PPGTT question is no longer "is the walk wrong": with a batch held on the
+engine (`MI_SEMAPHORE_WAIT` on a misc dword, released by the CPU after 200 ms)
+the driver sampled `RING_PDP0-3` 20,913 times over the hold and saw zero every
+time, on a boot where the context demonstrably ran (seqno start moved). The
+engine executes our context with no page-table root loaded, i.e. in GGTT mode -
+which explains every earlier observation (markers read only GGTT content, the
+first PPGTT batch CATs, no stores).
+
+Supporting facts:
+
+- The page tables are correct: a full software walk L4..L0 resolves the batch
+  VA to the BO's device address with the submitted contents.
+- Every documented context convention has been A/B'd with no effect: PDP0 raw
+  vs flags, ASID, CONTEXT_CONTROL inhibit/enable, FORCE_RESTORE, addressing
+  mode, root level, PAT, AE, golden-initialised LRC, 14-page render LRC.
+- The earlier marker instruments were unreliable: the marker and PTBP
+  readbacks sat inside the batch's own code, and `MI_STORE_REGISTER_MEM` /
+  `MI_STORE_DATA_IMM` to GGTT addresses are dropped by the engine.
+- The BCS golden context is flaky (never scheduled on some boots); rapid guest
+  reboots wedge the VF's GuC on the host (HOST-AGENT-OPENCORE.md), after which
+  no context is scheduled at all and nothing in the guest clears it.
+
+Next experiment on a clean host: `ctx_restore=1` + the held sampler. Nonzero
+PDP -> the restore-inhibit bit was the cause; still zero -> the PDP is dropped
+by the GuC restore path or VF-side gating, and the comparison should move to
+the GuC's restored context state and the context-registration KLVs.
+`logs/report-2026-12-19-ppgtt-state.md` has the full list.
