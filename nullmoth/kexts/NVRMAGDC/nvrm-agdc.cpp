@@ -625,6 +625,18 @@ bool NVDAGDCLoader::start(IOService *provider)
           fFbNote = addMatchingNotification(gIOFirstPublishNotification, m, &NVDAGDCLoader::fbPublished, this, nullptr, 0);
           m->release();
           FBLOG("loaded; comes up on its own when %s publishes (%s)", AGDC_FB_CLASS, fFbNote ? "watching" : "NO notifier: idle");
+          // A first-publish notification only sees services published AFTER it is installed, and the VM's
+          // framebuffer is up from boot: feed an already-published one through the same path (the accel then
+          // stops waiting for nmx-agdc-state).
+          if (fFbNote)
+              if (OSDictionary *m2 = IOService::serviceMatching(AGDC_FB_CLASS)) {
+                  if (IOService *fb = IOService::waitForMatchingService(m2, 1000000000ull)) {
+                      FBLOG("a %s is already published (%s): feeding it now", AGDC_FB_CLASS, fb->getName() ? fb->getName() : "?");
+                      fbPublished(this, nullptr, fb, nullptr);
+                      fb->release();
+                  }
+                  m2->release();
+              }
       } }
     return true;
 #else
