@@ -583,6 +583,7 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_wait_ms);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_busy_ms);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_reset_tries);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_reset_delay_ms);   // unregistered in vfSysctlUnregister: must be registered too
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_retries);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_skip_reset);
 		vfOidRegistered = true;
