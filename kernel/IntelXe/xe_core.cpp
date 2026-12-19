@@ -2176,6 +2176,10 @@ int IntelXe::vfDeviceInit() {
 	// The VF is functionally up: its GuC runs our contexts (the golden records above), its page tables are system
 	// memory and its GGTT is the PF's window with relayed PTEs. The first client ioctl is the next thing to test.
 	up = true;
+	// The non-VF start marks the device for NMXAccel (its personality requires nmxgpu-claimed); a VF claims nothing
+	// until its bring-up starts the driver, so set it here and re-run matching, as start does. See
+	// docs/design/DESIGN-nmxaccel-vf.md.
+	if (pci) { pci->setProperty("nmxgpu-claimed", kOSBooleanTrue); pci->registerService(); }
 	say("VF device init done: GGTT window 0x%llx+0x%llx, page tables in system memory, %s; device up\n",
 		(unsigned long long)vfGgttStart, (unsigned long long)vfGgttSize, irqOn ? "MSI-X on" : "no MSI");
 	return 0;
