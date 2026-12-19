@@ -2206,6 +2206,18 @@ static const char *h2gActionOf(uint32_t g, uint32_t fence) {
 	return "unknown";
 }
 
+// The rejected H2G actions as a persistent string (the registry property IntelXeH2GRejected): dmesg wraps, so the
+// per-action reason of a FAST_REQUEST failure is otherwise lost. Bounded; the repeats are the counts.
+static char gFastFailTxt[161];
+static void fastFailNote(const char *act) {
+	if (!act) return;
+	const size_t l = strlen(gFastFailTxt), a = strlen(act);
+	if (l + a + 2 >= sizeof gFastFailTxt) return;
+	snprintf(gFastFailTxt + l, sizeof gFastFailTxt - l, "%s%s", l ? " " : "", act);
+	if (gDev)
+		if (OSString *s = OSString::withCString(gFastFailTxt)) { gDev->setProperty("IntelXeH2GRejected", s); s->release(); }
+}
+
 static void costTlbDone(uint32_t seq);   // rb8cost
 void IntelXe::gucPollGt(uint32_t gt) {
 	const uint32_t g = gtIdx(gt);
@@ -2351,6 +2363,9 @@ void IntelXe::gucPollGt(uint32_t gt) {
 		} else if (type == 6 || type == 5 || type == 3) {   // RESPONSE_FAILURE, NO_RESPONSE_RETRY/BUSY
 			// to a FAST_REQUEST (parse_g2h_response): the GuC rejected an H2G nobody waits for
 			gStats.h2gFailed++;
+			// dmesg wraps and the per-action reasons are lost; this sequence survives in the registry (ioreg -l
+			// IntelXeH2GRejected), so the next boot names the rejected actions (e.g. 0x4502 REGISTER_CONTEXT).
+			fastFailNote(h2gActionOf(g, hdr >> 16));
 			g2hLog("G2H%s H2G fence 0x%x (action %s) %s: error 0x%x hint %u\n", gt ? " media" : "", hdr >> 16,
 				h2gActionOf(g, hdr >> 16), type == 6 ? "FAILED" : type == 5 ? "retry" : "busy", hxg & 0xffff, hxg >> 16 & 0xfff);
 		} else if (type != 7) {   // RESPONSE_SUCCESS: replies to REQUESTs (HuC authentication), not waited for here
