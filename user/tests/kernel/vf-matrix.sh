@@ -28,13 +28,17 @@ run_t() {
 clang -arch x86_64 -O1 -I "$REPO/kernel/IntelXe/uapi" -o "$OUT/vfppgtt" "$REPO/user/tests/kernel/vfppgtt.c" -framework IOKit -framework CoreFoundation || exit 1
 clang -arch x86_64 -O1 -I "$REPO/kernel/IntelXe/uapi" -o "$OUT/kxtest-bin" "$REPO/user/tests/kernel/kxtest.c" -framework IOKit -framework CoreFoundation || exit 1
 
-# 0. bring the VF up with the GGTT-batch guard: it writes MI_BATCH_BUFFER_END at misc+0x900, so a bypassed PPGTT
-#    fetch runs into a clean end instead of unmapped commands, and it is the baseline that the GuC schedules at all.
-say "baseline: VF bring-up with a GGTT batch"
-set_k debug.intelxe.vf_ggtt_batch=1
+# 0. bring the VF up with the held PPGTT batch (vf_ggtt_batch=2): its context is held on the engine by a
+#    semaphore poll while the driver samples RING_PDP0-3 for 200 ms - the decisive datum (nonzero during the
+#    hold = the page-table root IS loaded and the walk/tables are wrong; all zero = the engine runs the
+#    context without a root). It runs BEFORE the golden loop, so the BCS scheduling flake does not hide it.
+say "baseline: VF bring-up with the held PPGTT batch"
+set_k debug.intelxe.vf_ggtt_batch=2
 set_k debug.intelxe.vf_relay=0
 set_k debug.intelxe.vf_relay=6
 sleep 1
+say "held PPGTT sample (decisive)"
+sysctl -n debug.intelxe.state | grep -aE 'PDP sampled|PPGTT batch in the kernel VM|PTBP' | head -4
 sysctl -n debug.intelxe.state | tail -8
 if ! sysctl -n debug.intelxe.state | grep -q 'device up'; then echo "   device not up: the matrix stops (power cycle needed)"; exit 0; fi
 
