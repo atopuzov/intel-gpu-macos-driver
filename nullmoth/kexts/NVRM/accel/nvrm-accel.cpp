@@ -171,7 +171,15 @@ static unsigned gNvHeadsPiped = 0;
 // time (then debug.nvaccelfb=3 and a WindowServer restart) can be undone by a reboot, so a hang never needs hands
 // (the first virtual-panel test froze the machine at boot and needed a power cycle).
 #ifdef NMX_XEGFX
-static int gNvIgpu = 1;   // the Intel panel (NMIntelFB, head 4) is the only display this GPU has
+static int gNvIgpu = 1;   // the Intel panel (head 4) is the only display this GPU has
+
+// The VM's Intel panel: the old stack's NMIntelFB or the new stack's IntelVirtualFB. Both publish under the PCI
+// device and are head 4 here; the class of the new one is XeGfxAppleIntelFramebuffer, so the registry NAME is the
+// stable thing to match (the discovery below was written when only NMIntelFB existed).
+static bool isIntelPanel(IORegistryEntry *s) {
+    const char *n = s ? s->getName() : nullptr;
+    return n && (!strcmp(n, "NMIntelFB") || !strcmp(n, "IntelVirtualFB"));
+}
 #else
 static int gNvIgpu = 0;
 #endif
@@ -513,7 +521,7 @@ public:
             while (IOService *c = OSDynamicCast(IOService, kids->getNextObject())) {
                 if (OSIterator *gk = c->getChildIterator(gIOServicePlane)) {
                     while (IOService *g = OSDynamicCast(IOService, gk->getNextObject()))
-                        if (g->getName() && !strcmp(g->getName(), "NMIntelFB")) { panel = g; panel->retain(); break; }
+                        if (isIntelPanel(g)) { panel = g; panel->retain(); break; }
                     gk->release();
                 }
                 if (panel) break;
@@ -633,7 +641,7 @@ public:
            getProvider() returns a BORROWED reference (retained by the attachment, must NOT be released by the
            caller): walking with releases corrupted the registry (panic 2026-12-13 10:15:56, taggedRelease on
            the nub). IntelXeFramebuffer keeps their own index. */
-        if (!strcmp(newService->getName(), "NMIntelFB") || !strcmp(newService->getName(), "IONDRVFramebuffer")) {
+        if (isIntelPanel(newService) || !strcmp(newService->getName(), "IONDRVFramebuffer")) {
             if (me->fPCI) {
                 bool ours = false;
                 for (IOService *p = newService; p; p = p->getProvider()) if (p == me->fPCI) { ours = true; break; }
@@ -660,7 +668,7 @@ public:
                    releasing here risks use-after-free in readers of fFB). */
                 IOService *occupant = me->fFBs[idx];
                 if (idx == 4 && occupant && occupant != newService &&
-                    strcmp(newService->getName(), "NMIntelFB") == 0 && strcmp(occupant->getName(), "IONDRVFramebuffer") == 0) {
+                    isIntelPanel(newService) && strcmp(occupant->getName(), "IONDRVFramebuffer") == 0) {
                     IOService *old4;
                     do { old4 = me->fFBs[idx]; } while (old4 == occupant && !OSCompareAndSwapPtr(old4, newService, (void *volatile *)&me->fFBs[idx]));
                     if (old4 == occupant) {
