@@ -12,6 +12,9 @@
 
 // debug.intelxe.vf_relay: run the VF bring-up at a level on demand (sudo sysctl debug.intelxe.vf_relay=4). The VF path
 // never starts the service, so this sysctl - registered by vfSurvey - is how each level is tried without a reboot.
+// It exists ONLY when the intelxe_vf_relay boot-arg is present (intelxe_vf_relay=0: live work, nothing at boot;
+// 1..6: run that level at boot). Absent, the VF is surveyed read-only and nothing can start the bring-up: the kill
+// switch is a boot-arg, so "remove it and reboot" always stops this code.
 SYSCTL_DECL(_debug_intelxe);
 extern struct sysctl_oid sysctl__debug_intelxe;   // the node itself (SYSCTL_DECL only declares its children list)
 extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte_ae, sysctl__debug_intelxe_vf_ggtt_batch,
@@ -24,13 +27,18 @@ extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte
 	sysctl__debug_intelxe_vf_reset_delay_ms, sysctl__debug_intelxe_vf_skip_reset;
 static int gVfRelayLevel = 0;          // the level last asked for (read back by the sysctl)
 static IntelXe *gVfDev = nullptr;      // the VF instance the sysctl runs on (set by vfSurvey)
+static bool gVfLive = false;           // intelxe_vf_relay boot-arg present: the bring-up sysctls are registered
+static volatile UInt32 gVfRunning = 0; // one bring-up at a time: several processes can write the sysctl
 static int vfRelayHandler SYSCTL_HANDLER_ARGS {
 	int level = gVfRelayLevel;
 	const int err = sysctl_handle_int(oidp, &level, 0, req);
 	if (err || !req->newptr || !gVfDev) return err;
+	if (!gVfLive) return EPERM;   // not registered without the boot-arg, and never run without it
+	if (!OSCompareAndSwap(0, 1, &gVfRunning)) return EBUSY;   // a bring-up is already running
 	gVfRelayLevel = level;
 	LOG("VF relay: debug.intelxe.vf_relay=%d, running", level);
 	if (level) gVfDev->vfRun(level);
+	gVfRunning = 0;
 	return 0;
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, vf_relay, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfRelayHandler, "I",
@@ -401,7 +409,7 @@ void IntelXe::vfSubmissionPlan() {
 // ─── The bring-up sequence ────────────────────────────────────────────────────────────────────────────────────// Milestone B, every step logged and the first blocking failure returned: GuC MMIO VF reset and interface version,
 // the VF/PF MMIO relay handshake, the self-config KLVs the PF provisions (level 2), the runtime registers (level 3),
 // the CT relay path (level 4, needs the VF's GGTT window to cover our CT slot), and MSI-X interrupts (level 5).
-// Levels: intelxe_vf_relay boot-arg or debug.intelxe.vf_relay.
+// Levels: intelxe_vf_relay boot-arg or debug.intelxe.vf_relay (the sysctl exists only with the boot-arg).
 int IntelXe::vfBringup(int level) {
 	LOG("VF bring-up: level %d (1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime regs, 4 + CT relay, 5 + MSI-X)", level);
 	int err = vfGucReset();
@@ -542,11 +550,18 @@ void IntelXe::vfSurvey() {
 	// Everything the PF provisions comes back through the relay (docs/design/DESIGN-vf-port.md): run as much of
 	// the bring-up as asked for. The sysctl lets each level be tried after boot without rebooting (this path never
 	// starts the service, so debug.intelxe is the only trigger).
+	int relay = 0;
+	const bool relayArg = intelxeBootArg("IntelXe", "intelxe_vf_relay", &relay, sizeof relay);
 	gVfDev = this;
+	gVfLive = relayArg;   // the boot-arg present: the bring-up sysctls exist (the kill switch is its absence)
 	if (!vfOidRegistered) {
 		// The parent node too: the VF path returns before start() registers it, and a child under an
 		// unregistered parent is invisible to sysctl.
 		sysctl_register_oid(&sysctl__debug_intelxe);
+		if (!gVfLive) {
+			LOG("VF survey: intelxe_vf_relay is not set - read-only survey, the VF bring-up is disabled (boot intelxe_vf_relay=0 to enable it live)");
+			return;
+		}
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_relay);
 		// The page-table A/B levers and the GGTT-batch test: without them a set fails silently (unknown oid) and the
 		// matrix measures the baseline four times.
@@ -572,11 +587,13 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_skip_reset);
 		vfOidRegistered = true;
 	}
-	int relay = 0;
-	if (intelxeBootArg("IntelXe", "intelxe_vf_relay", &relay, sizeof relay) && relay)
+	if (relay) {
+		gVfRunning = 1;   // the boot run and a sysctl write must never overlap
 		vfBringup(relay);
-	else
-		LOG("VF survey: the relay bring-up is off - sudo sysctl debug.intelxe.vf_relay=1 (or 2..4) runs it");
+		gVfRunning = 0;
+	} else {
+		LOG("VF survey: intelxe_vf_relay=0 - the bring-up sysctls are registered, nothing runs at boot (sudo sysctl debug.intelxe.vf_relay=1 runs it)");
+	}
 }
 
 // The public entry the debug.intelxe.vf_relay handler uses (vfRelayHandler above).
@@ -586,6 +603,7 @@ int IntelXe::vfRun(int level) {
 
 // stop(): the VF sysctl goes before its parent node (debug.intelxe), which start registered in the VF path too.
 void vfSysctlUnregister() {
+	gVfDev = nullptr;   // even when no VF OID was registered (the instance is going away)
 	if (!vfOidRegistered) return;
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_skip_reset);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_delay_ms);
