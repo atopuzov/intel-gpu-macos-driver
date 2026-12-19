@@ -12393,7 +12393,11 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 		case DRM_IOCTL_XE_VM_BIND: {
 			auto *b = reinterpret_cast<drm_xe_vm_bind *>(buf);
 			// rb7j: vm_bind_ioctl_check_args, before anything is done: unknown bits and fields that must be zero
-			if (b->pad || b->pad2 || b->reserved[0] || b->reserved[1] || b->extensions) return EINVAL;
+			if (b->pad || b->pad2 || b->reserved[0] || b->reserved[1] || b->extensions) {
+				say("vm bind header refused: pad %u %u reserved %u %u extensions 0x%llx\n", b->pad, b->pad2,
+					b->reserved[0], b->reserved[1], (unsigned long long)b->extensions);
+				return EINVAL;
+			}
 			// xe vm_bind_ioctl_check_args: the ops are copied from the caller once, and the checks and the binds use that
 			// copy. WAS read from user memory again for each pass, so ops changed after the checks were bound unchecked.
 			struct OpsCopy {
@@ -12431,13 +12435,14 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			SyncList sl;   // xe_vm_bind_ioctl: SYNC_PARSE_FLAG_DISALLOW_USER_FENCE without binds
 			if ((err = sl.load(b->syncs, b->num_syncs, (b->num_binds ? 0 : kXeSyncParseDisallowUfence) |
 				(bvm->lr ? kXeSyncParseLrMode : 0)))) {
+				say("vm bind syncs refused: num %u lr %d -> %d\n", b->num_syncs, bvm->lr ? 1 : 0, err);
 				if (err == EOPNOTSUPP && bvm->lr) gLrSt.refused++;
 				return err;
 			}
 			// rb8f: the in-fences not signaled yet (the wait here is only for points not submitted yet); applied now, queued
 			// (debug.intelxe.bind_async) or waited for, then applied: bindSubmit
 			DepList deps;
-			if ((err = collectDeps(c, sl, deps))) return err;
+			if ((err = collectDeps(c, sl, deps))) { say("vm bind deps refused -> %d\n", err); return err; }
 			err = bindSubmit(c, b->vm_id, b->exec_queue_id, ops, b->num_binds, sl, deps, false);
 			break;
 		}
