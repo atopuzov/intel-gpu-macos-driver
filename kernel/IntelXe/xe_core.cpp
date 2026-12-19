@@ -9422,15 +9422,17 @@ static int bindSubmit(XeClientState *c, uint32_t vmId, uint32_t qId, const drm_x
 		for (uint32_t i = 0; i < deps.n; i++)
 			if (!fenceSignaled(deps.f[i])) deps.f[keep++] = deps.f[i];
 		deps.n = keep;
-		if ((err = bindUfBusy(c, vm, ops, n))) return err;   // rb8f item 1: nothing done
+		if ((err = bindUfBusy(c, vm, ops, n))) { say("vm bind: ufence busy -> %d\n", err); return err; }   // rb8f item 1: nothing done
 		XeBindPathKind path = xeBindPath(gBindAsync, deps.n != 0, tl->pend, true);
 		if (path == kXeBindQueue) {
 			XeUfState *uf = n && sl.ufence >= 0 ? ufStateNew() : nullptr;
 			XeFence f;
 			err = bindJobQueue(c, vm, bq, tl, ops, n, deps, uf, exec ? 2 : n ? 0 : 1, &f);
+			if (err && err != ENOSPC) say("vm bind: bindJobQueue -> %d\n", err);
 			if (!err) {
 				// its out-syncs get the call's own fence now, its user fence is written once that has signaled
 				err = signalSyncsOut(c, sl, &f, 1);
+				if (err) say("vm bind: signalSyncsOut -> %d\n", err);
 				if (sl.ufence >= 0) bindUfenceSignal(c, sl.s[sl.ufence], XeBindFence{f, done}, uf);
 				ufStatePut(uf);
 				return err;
