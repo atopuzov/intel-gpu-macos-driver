@@ -8942,6 +8942,10 @@ static int vmBindOp(XeClientState *c, XeVm *vm, const drm_xe_vm_bind_op &op, Bin
 				}
 			}
 			int err = vmBindRange(vm, bo, op.obj_offset, op.addr, op.range, op.pat_index, op.flags, ctx, bo ? op.obj : 0);
+			if (err)
+				say("vm bind MAP failed: obj %u off 0x%llx va 0x%llx range 0x%llx pat %u flags 0x%x -> %d\n", op.obj,
+					(unsigned long long)op.obj_offset, (unsigned long long)op.addr, (unsigned long long)op.range,
+					op.pat_index, op.flags, err);
 			// all clears are on the one migrate queue: the highest seqno covers the others
 			if (!err && bo && bo->vram && !fenceSignaled(bo->clear) &&
 				(ctx->clear.slot == ~0u || (int32_t)(bo->clear.seqno - ctx->clear.seqno) > 0))
@@ -12406,7 +12410,13 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 				ops = copy.p;
 			}
 			for (uint32_t i = 0; i < b->num_binds; i++)
-				if ((err = bindOpCheck(ops[i]))) return err;
+				if ((err = bindOpCheck(ops[i]))) {
+					const drm_xe_vm_bind_op &o = ops[i];
+					say("vm bind refused: op %u obj %u off 0x%llx va 0x%llx range 0x%llx pat %u flags 0x%x -> %d\n",
+						o.op, o.obj, (unsigned long long)o.obj_offset, (unsigned long long)o.addr,
+						(unsigned long long)o.range, o.pat_index, o.flags, err);
+					return err;
+				}
 			// rb8e: xe_vm_bind_ioctl: a named exec queue must exist (xe_exec_queue_lookup: ENOENT) and be a bind queue
 			// (EXEC_QUEUE_FLAG_VM: EINVAL). WAS ignored: every call went to the VM's one timeline.
 			if (b->exec_queue_id) {
