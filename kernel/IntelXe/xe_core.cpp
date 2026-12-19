@@ -7842,9 +7842,11 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	// GGTT copy and the marker says so; if it walks the PPGTT, it runs our BO's copy. PTBP is stored either way.
 	// Page-aligned (the bind checks require it; an unaligned VA made ptRange split a level-0 leaf): the third page
 	// of the misc test area is the guard/marker page.
-	// The batch code is 16 dwords at 0x2000; the marker and PTBP readback must live OUTSIDE it. WAS at 0x2008/0x2010:
-	// inside the code, so *mk read the guard's own ptG operand and ptbp its instruction dwords - self-referential.
-	constexpr uint32_t kCodeOff = 0x2000, kMkOff = 0x2100, kPtbpOff = 0x2108, kHoldOff = 0x2110;
+	// The batch code is 16 dwords at 0x3000; the marker and PTBP readback must live OUTSIDE it. Two earlier bugs:
+	// 0x2008/0x2010 were inside the code (the readbacks were the guard's own operands), and 0x2000 is RING_HWS_PGA's
+	// page for RCS (e.hwsp = 0x2000, IntelXe.cpp engine setup): the hardware writes context status there, so the test
+	// must not put code in it. 0x3000 is private to the test.
+	constexpr uint32_t kCodeOff = 0x3000, kMkOff = 0x3100, kPtbpOff = 0x3108, kHoldOff = 0x3110;
 	const uint64_t va = (uint64_t)gGgttBase + miscG + kCodeOff;   // window VA
 	auto *mk = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + kMkOff);
 	auto *ptbp = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + kPtbpOff);
