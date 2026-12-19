@@ -1255,8 +1255,11 @@ bool CLASS::start(IOService* provider)
     {
         int metal = 0;
         if (PE_parse_boot_argn("nmintelfb_metal", &metal, sizeof metal) && metal) {
+            // Both are what the Metal framework reads from an accelerator: the bundle to load and the class in it
+            // (the old XeGfxAccel plist had MetalPluginClassName = NVMTLDevice next to MetalPluginName).
             setProperty("MetalPluginName", "NVMTLDriver");
-            IFBLOG("accel-shim: MetalPluginName published by boot-arg nmintelfb_metal=1 (GPU rendering - the documented Core Animation crash risk)");
+            setProperty("MetalPluginClassName", "NVMTLDevice");
+            IFBLOG("accel-shim: MetalPluginName/ClassName published by boot-arg nmintelfb_metal=1 (GPU rendering - the documented Core Animation crash risk)");
         }
     }
 
