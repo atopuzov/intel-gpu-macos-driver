@@ -351,6 +351,7 @@ static void nvdaAgdcWork(thread_call_param_t, thread_call_param_t)
 }
 static void nvdaAgdcWorkBody(void)
 {
+    if (gAgdcFbHint) gAgdcFbHint->setProperty("nmx-agdc-worker-ran", kOSBooleanTrue);   // persistent: the body was entered
     if (gAgdcWant == 1 && !gAgdc) {
         // boot1c hung arming while IntelXeFB was still being published: let its registration and matching finish first
         if (IOService *h = gAgdcFbHint) {
@@ -608,6 +609,8 @@ public:
         gAgdcWant = 1;
         if (!gAgdcCall) gAgdcCall = thread_call_allocate(nvdaAgdcWork, nullptr);
         if (gAgdcCall) thread_call_enter(gAgdcCall);
+        { char m[96]; snprintf(m, sizeof m, "entered: want %d call %s", gAgdcWant, gAgdcCall ? "yes" : "NO");
+          fb->setProperty("nmx-agdc-worker", m); }
         FBLOG("auto: %s published: device control coming up (K5 on, pipe gamma %s)", AGDC_FB_CLASS, gAgdcGamma ? "on" : "off (nmxgamma=0)");
         return true;
     }
