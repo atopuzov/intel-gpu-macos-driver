@@ -511,6 +511,12 @@ public:
     static void autoFire(thread_call_param_t p0, thread_call_param_t) { nmxAutoArm((NVAccel *)p0); }
     static void regDeadlineFire(thread_call_param_t p0, thread_call_param_t) {
         NVAccel *me = (NVAccel *)p0;
+        static int pollLogs;   // the first polls are logged: state, fPCI and what the walk sees (or that it never ran)
+        if (pollLogs < 8) {
+            ALOG("start poll: state %d fPCI %s", gNmxAutoState,
+                me && me->fPCI && me->fPCI->getName() ? me->fPCI->getName() : "<null>");
+            pollLogs++;
+        }
         if (!me || gNmxAutoState != 1) return;   // arming (it registers when done) or already decided
 #ifdef NMX_XEGFX
         // gIOFirstPublishNotification only delivers services that publish after it is installed, and the VM's
@@ -519,9 +525,12 @@ public:
         IOService *panel = nullptr;
         if (OSIterator *kids = me->fPCI ? me->fPCI->getChildIterator(gIOServicePlane) : nullptr) {
             while (IOService *c = OSDynamicCast(IOService, kids->getNextObject())) {
+                if (pollLogs < 8) { ALOG("start poll: child %s", c->getName() ? c->getName() : "?"); pollLogs++; }
                 if (OSIterator *gk = c->getChildIterator(gIOServicePlane)) {
-                    while (IOService *g = OSDynamicCast(IOService, gk->getNextObject()))
+                    while (IOService *g = OSDynamicCast(IOService, gk->getNextObject())) {
+                        if (pollLogs < 8) { ALOG("start poll: grandchild %s", g->getName() ? g->getName() : "?"); pollLogs++; }
                         if (isIntelPanel(g)) { panel = g; panel->retain(); break; }
+                    }
                     gk->release();
                 }
                 if (panel) break;
