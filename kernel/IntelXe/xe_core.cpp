@@ -3805,6 +3805,12 @@ static void queueRegister(XeQueue *q, bool enable) {
 		(gForceRestore ? 1u << 2 : 0);   // absolute GGTT
 	uint32_t reg[12] = {0x4502, 1, q->gucId, eng->gucClass, q->logicalMask, 0, 0, 0, 0, 0, desc, 0};
 	gDev->guc(reg, 12, eng->gt);
+	if (!q->kernel) {   // what the GuC rejects REGISTER_CONTEXT for (IntelXeH2GRejected): the payload survives in the registry
+		char m[140];
+		snprintf(m, sizeof m, "guc %u class %u mask 0x%x desc 0x%08x lrc 0x%x", q->gucId, eng->gucClass,
+			q->logicalMask, desc, q->lrcGgtt);
+		if (OSString *s = OSString::withCString(m)) { gDev->setProperty("IntelXeRegCtx", s); s->release(); }
+	}
 	if (gCtxPolicies) {
 		// init_policies: XE_GUC_ACTION_HOST2GUC_UPDATE_CONTEXT_POLICIES with the xe_hw_engine defaults, priority
 		// KMD_NORMAL (KMD_HIGH for kernel queues), execution quantum (timeslice) 1 ms, preemption timeout 640 ms
