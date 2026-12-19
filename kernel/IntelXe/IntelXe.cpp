@@ -1052,6 +1052,12 @@ static bool fwIs(const char *path, const char *builtIn) {
 
 IOService *IntelXe::probe(IOService *provider, SInt32 *score) {
 	LOG("probe(%s) personality match", provider ? provider->getName() : "?");
+	// The inert switch: decline before any device access or service creation (-intelxe_off, or the shared
+	// -intelgpuoff that every kext of this stack honors).
+	if (intelxeBootArg("IntelXe", "-intelxe_off", nullptr, 0) || PE_parse_boot_argn("-intelgpuoff", nullptr, 0)) {
+		LOG("off by boot-arg (-intelxe_off/-intelgpuoff): declining");
+		return nullptr;
+	}
 	IOService *r = IOService::probe(provider, score);
 	LOG("probe -> %s score %d", r ? "accepted" : "declined", score ? (int)*score : 0);
 	return r;
@@ -1060,6 +1066,7 @@ IOService *IntelXe::probe(IOService *provider, SInt32 *score) {
 bool IntelXe::start(IOService *provider) {
 	char dummy[8];
 	if (intelxeBootArg("IntelXe", "-intelxe_off", dummy, sizeof(dummy))) return false;
+	if (PE_parse_boot_argn("-intelgpuoff", nullptr, 0)) { LOG("off by boot-arg (-intelgpuoff) in start"); return false; }
 	if (intelxeBootArg("IntelXe", "-intelxe_nohugepages", dummy, sizeof(dummy))) gHugePages = 0;
 	if (intelxeBootArg("IntelXe", "-intelxe_novideo", dummy, sizeof(dummy))) gVideoWanted = 0;
 	if (intelxeBootArg("IntelXe", "-intelxe_nodirect", dummy, sizeof(dummy))) gDirectWanted = 0;

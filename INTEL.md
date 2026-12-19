@@ -8,11 +8,16 @@ the VM misbehaves. Written 2026-12-19.
 
 | I want... | Boot-arg |
 |---|---|
+| **Everything of ours inert** (IntelXe, IntelVirtualFB, GpuProbe) | `-intelgpuoff` |
 | IntelXe completely inert (the display stays up) | `-intelxe_off` |
+| IntelVirtualFB completely inert | `-nmintelfboff` |
 | The VF bring-up impossible (the default) | no `intelxe_vf_relay` |
 | The VF bring-up available for live work, nothing at boot | `intelxe_vf_relay=0` |
 | Run a bring-up level at boot | `intelxe_vf_relay=1..6` |
-| No virtual display either | add `-nmintelfboff` |
+
+`-intelgpuoff` is checked in `probe()` (or the kmod entry) of every kext we build,
+before any device, buffer or NVRAM access - it is the one argument to add when a
+boot has to be guaranteed not to run our code.
 
 Levels: 1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime registers,
 4 + CT relay, 5 + MSI-X, 6 + device init.
@@ -55,10 +60,16 @@ image (`qemu-nbd`) - see `HOST-AGENT-OPENCORE.md` in the project.
 
 ## What each switch does
 
-- **`-intelxe_off`** - `IntelXe::start()` returns before doing anything: no VF
-  probe/survey, no bring-up, no `debug.intelxe` sysctls. This is the full kill
-  switch. The display keeps working because `IntelVirtualFB` matches the Intel
-  PCI device itself and publishes its own nub; it does not depend on IntelXe.
+- **`-intelgpuoff`** - the shared inert switch: IntelXe declines in `probe()`,
+  IntelVirtualFB's loader/probe/attach/start all decline, GpuProbe neither maps
+  BAR0 nor registers its sysctl.
+- **`-intelxe_off`** - IntelXe declines in `probe()` (and `start()` returns
+  false): no VF survey, no bring-up, no `debug.intelxe` sysctls. The display
+  keeps working because `IntelVirtualFB` matches the Intel PCI device itself and
+  publishes its own nub; it does not depend on IntelXe.
+- **`-nmintelfboff`** - IntelVirtualFB's loader does not attach the panel nub and
+  the framebuffer never starts (honored on every path since 0.2; before that it
+  was only checked on the real-PCI path, so the virtual build attached anyway).
 - **`intelxe_vf_relay`** - presence gates the VF bring-up sysctls (since 0.1.46).
   - absent (default): the VF is surveyed read-only; `debug.intelxe.vf_relay`
     and the A/B levers do not exist, so nothing can start the bring-up.
@@ -67,7 +78,6 @@ image (`qemu-nbd`) - see `HOST-AGENT-OPENCORE.md` in the project.
 - **`debug.intelxe.vf_relay=N`** (runtime, only when enabled) - runs a level on
   demand. One bring-up at a time (`EBUSY` otherwise). There is no async cancel:
   the call runs to completion or panics; the way to stop it is to not start it.
-- **`-nmintelfboff`** - IntelVirtualFB does not attach (no display driver).
 
 ## Recovery if the VM will not boot
 

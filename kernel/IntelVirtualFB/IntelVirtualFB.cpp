@@ -51,16 +51,28 @@ static void nmifbGuardCount()
 // Step breadcrumb (I-090: a hang that left no log): each stage writes "nmintelfb-step" and syncs NVRAM at once, so the
 // next boot reads the last stage reached with `nvram nmintelfb-step`. Boot-arg nmintelfbstop=N declines at stage N.
 #include <IOKit/IONVRAM.h>
+// The inert switch: -nmintelfboff (documented) or the shared -intelgpuoff. Every entry (loader, probe, attach, start)
+// asks this BEFORE any service, buffer, NVRAM or device work, so a boot with it runs none of this driver.
+static bool nmifbOff()
+{
+    return PE_parse_boot_argn("-nmintelfboff", nullptr, 0) || PE_parse_boot_argn("-intelgpuoff", nullptr, 0);
+}
 static bool nmifbStep(unsigned n, const char *tag)
 {
     char b[64]; snprintf(b, sizeof b, "%u %s", n, tag);
     IFBLOG("step %s", b);
-    if (IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane)) {
-        static bool kept;   // the boot after a hang overwrites the marker, so the old one moves to -prev first
-        if (!kept) { kept = true; if (OSObject *old = o->copyProperty("nmintelfb-step")) { o->setProperty("nmintelfb-step-prev", old); old->release(); } }
-        if (OSData *d = OSData::withBytes(b, (unsigned)strlen(b))) { o->setProperty("nmintelfb-step", d); d->release(); }
-        if (IODTNVRAM *nv = OSDynamicCast(IODTNVRAM, o)) nv->sync();
-        o->release();
+    // The NVRAM marker is for the early bring-up steps, where a silent hang leaves no log. From step 10 on (power
+    // transitions, WindowServer) the log already holds the line, and the IODTNVRAM sync in the power-management
+    // callout panicked (2026-12-19, at power-on: CR2 0x40000f in a vtable call out of nmifbStep), so it is not
+    // written there.
+    if (n < 10) {
+        if (IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane)) {
+            static bool kept;   // the boot after a hang overwrites the marker, so the old one moves to -prev first
+            if (!kept) { kept = true; if (OSObject *old = o->copyProperty("nmintelfb-step")) { o->setProperty("nmintelfb-step-prev", old); old->release(); } }
+            if (OSData *d = OSData::withBytes(b, (unsigned)strlen(b))) { o->setProperty("nmintelfb-step", d); d->release(); }
+            if (IODTNVRAM *nv = OSDynamicCast(IODTNVRAM, o)) nv->sync();
+            o->release();
+        }
     }
     unsigned stop = 0;
     if (PE_parse_boot_argn("nmintelfbstop", &stop, sizeof stop) && stop == n) { IFBLOG("stopping at step %u by boot-arg", n); return true; }
@@ -462,6 +474,9 @@ SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_sample, CTLTYPE_STRING | CTLFLAG_RD | CT
 IOService *IntelVirtualFB::probe(IOService *provider, SInt32 *score)
 {
     { int off = 0; if (PE_parse_boot_argn("xegfxoff", &off, sizeof(off)) && off) { IFBLOG("xegfxoff: inert (safe mode)"); return nullptr; } }
+    // Before the virtual branch below: the off switch must decline here too (it used to be checked only on the
+    // real-PCI path, so a virtual build attached and ran anyway - the 2026-12-19 crash).
+    if (nmifbOff()) { IFBLOG("off by boot-arg (-nmintelfboff/-intelgpuoff)"); return nullptr; }
 #ifdef NMINTELFB_VIRTUAL
     if (!provider->getProperty("nm-intel-panel")) return nullptr;   // only the nub the loader published
     // test build: a virtual 1920x1080 "panel" in system memory, so the NVIDIA -> Intel frame path can be proven on a
@@ -600,6 +615,7 @@ static OSData *make_virtual_edid()
 
 bool IntelVirtualFB::start(IOService *provider)
 {
+    if (nmifbOff()) { IFBLOG("off by boot-arg (-nmintelfboff/-intelgpuoff): not starting"); return false; }
 #ifdef NMINTELFB_VIRTUAL
     fWidth = 1920; fHeight = 1080; fRowBytes = 7680; fSurf = 0; fPipe = 0;
     fHT = 2200; fVT = 1125; fHSS = 2008; fHSE = 2052; fVSS = 1084; fVSE = 1089; fPclk = 148500000ull;   // CEA 1080p60
@@ -847,6 +863,7 @@ static int attach_virtual_panel()
 {
     if (gAttach == 1) return 0;
     { int off = 0; if (PE_parse_boot_argn("xegfxoff", &off, sizeof(off)) && off) { IFBLOG("xegfxoff: inert (safe mode) -- panel not attached"); return -1; } }
+    if (nmifbOff()) { IFBLOG("off by boot-arg (-nmintelfboff/-intelgpuoff) -- panel not attached"); return -1; }
     // A spare NVRMDisplay nub under NVRM (NVRM's own class), marked as the Intel panel: IntelVirtualFB claims it ahead of
     // NVRMFB, so the panel sits where NVRMFB does (GPU -> NVRM -> NVRMDisplay -> framebuffer). Starting a framebuffer
     // directly on the NVIDIA PCI device hung the kernel.
@@ -891,6 +908,7 @@ SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_attach, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 bool IntelVirtualFBLoader::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
+    if (nmifbOff()) { IFBLOG("off by boot-arg (-nmintelfboff/-intelgpuoff): loader inert"); return false; }
     sysctl_register_oid(&sysctl__debug_nmintelfb_attach);
     // Boot-arg auto-attach: publish the virtual panel during kext load,
     // before WindowServer init enumerates GPUs (~8s after kext load at
