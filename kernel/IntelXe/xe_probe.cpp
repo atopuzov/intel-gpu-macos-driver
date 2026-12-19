@@ -1388,6 +1388,8 @@ SYSCTL_INT(_debug_xeprobe, OID_AUTO, panic_on_stall, CTLFLAG_RW, &gXpPanicOnStal
 IOService *XeProbe::probe(IOService *provider, SInt32 *score) {
 	uint32_t want = 0;
 	if (!PE_parse_boot_argn("xeprobe", &want, sizeof(want)) || !want) return nullptr;
+	// The shared inert switch wins over xeprobe: -intelgpuoff must stop every personality we build (AGENTS.md).
+	if (PE_parse_boot_argn("-intelgpuoff", nullptr, 0)) return nullptr;
 	IOPCIDevice *d = OSDynamicCast(IOPCIDevice, provider);
 	if (!d || d->configRead16(kIOPCIConfigDeviceID) != (uint16_t)want) return nullptr;
 	const uint32_t cls = d->configRead32(kIOPCIConfigRevisionID) >> 8;
@@ -1397,6 +1399,7 @@ IOService *XeProbe::probe(IOService *provider, SInt32 *score) {
 
 bool XeProbe::start(IOService *provider) {
 	if (gXp || !IOService::start(provider)) return false;
+	if (PE_parse_boot_argn("-intelgpuoff", nullptr, 0)) { IOService::stop(provider); return false; }
 	pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci) return false;
 	gXpLock = IOLockAlloc();
