@@ -592,7 +592,10 @@ public:
         OSObject *allowed = fb ? fb->getProperty("IntelXeFBAccelAllowed") : nullptr;
 #ifdef NMX_XEGFX
         // the VM's panel publishes no consent key (IntelXeFB's boot guard is not here): arming it is the design
-        if (!allowed && fb && fb->getName() && !strcmp(fb->getName(), "NMIntelFB")) allowed = kOSBooleanTrue;
+        // the VM's panel publishes no consent key (IntelXeFB's boot guard is not here): arming it is the design. The
+        // new stack's panel is IntelVirtualFB (class XeGfxAppleIntelFramebuffer), the old stack's NMIntelFB.
+        if (!allowed && fb && fb->getName() &&
+            (!strcmp(fb->getName(), "NMIntelFB") || !strcmp(fb->getName(), "IntelVirtualFB"))) allowed = kOSBooleanTrue;
 #endif
         if (!allowed) { FBLOG("auto: %s publishes no IntelXeFBAccelAllowed: idle until `sysctl debug.nvrmfb_agdc=1`", AGDC_FB_CLASS); return true; }
         if (allowed != kOSBooleanTrue) {
