@@ -7956,6 +7956,23 @@ static int vfPpgttBatchTest(XeVm *vm) {
 			return fenceSignaled(f);
 		});
 		pdpSay("VF PPGTT batch wait", ps);
+		// The golden's own timing-free technique: run a second context on the engine so the first is SAVED, then
+		// read the PDP slot of its saved image - the save writes the live registers, so this says whether the
+		// engine ever had a root for this queue, whatever the sampling caught.
+		if (q && q->eng) {
+			XeQueue *b = nullptr;
+			if (!queueCreate(vm, 0, 0, &b)) {
+				XeFence fb {};
+				if (!queueSubmitKernel(b, 0, &fb))
+					waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(fb); });
+				auto *regs = lrcRegs(q);
+				lrcReadPrep(q, regs, 0x200);
+				const uint32_t lo = regs[CTX_PDP0_LDW], hi = regs[CTX_PDP0_UDW];
+				say("the PPGTT queue's SAVED PDP0 0x%08x%08x%s\n", hi, lo,
+					lo || hi ? " (the root was loaded)" : " (zero: no root at save time)");
+				queueTeardown(b);
+			}
+		}
 		if (!err && q->banned) err = EIO;   // the ban completed the fence, not the job
 	}
 	say("VF PPGTT batch in the kernel VM: %s (%d), seqno slot done %u start %u; marker 0x%08x -> %s\n",
