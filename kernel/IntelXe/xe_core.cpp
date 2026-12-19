@@ -8819,14 +8819,19 @@ static int vmBindRange(XeVm *vm, XeBo *bo, uint64_t off, uint64_t addr, uint64_t
 // pointers: 1, cached-coherent), the same index for an unbind as for its bind.
 static constexpr uint32_t kPatComp = 0x0220de00u;                 // XE2_COMP_EN: 9-12, 14, 15, 21, 25
 static constexpr uint32_t kPatReserved = 0x000f0000u;             // 16-19: coh_mode 0
-static constexpr uint32_t kPatCoherent = 0x0cc000b6u;             // coh_mode 1-way or 2-way: 1, 2, 4, 5, 7, 22, 23, 26, 27
+static constexpr uint32_t kPatCoherent = 0x0cc000b6u;             // xe2_pat_table coh_mode 1-way or 2-way: 1, 2, 4, 5, 7, 22, 23, 26, 27
+static constexpr uint32_t kPatCoherentXelpg = 0x18u;              // xelpg_pat_table: entries 3 (1-way) and 4 (2-way) are coherent
+static bool patCoherent(uint32_t idx) {
+	const uint32_t bit = idx < 32 ? 1u << idx : 0;
+	return bit & (gXePlat->graphicsVerx100 >= 2000 ? kPatCoherent : kPatCoherentXelpg);
+}
 // n_entries: gXePlat->patEntries. The three masks are xe2_pat_table's (graphics 20).
 static int patCheck(const drm_xe_vm_bind_op &op) {
 	const uint32_t bit = op.pat_index < 32 ? 1u << op.pat_index : 0;
 	if (op.pat_index >= gXePlat->patEntries || (bit & kPatReserved)) return EINVAL;
 	const bool comp = bit & kPatComp;
 	if ((op.flags & DRM_XE_VM_BIND_FLAG_DECOMPRESS) && comp) return EINVAL;
-	if (op.op == DRM_XE_VM_BIND_OP_MAP_USERPTR && (!(bit & kPatCoherent) || comp)) return EINVAL;   // XE_COH_NONE, comp_en
+	if (op.op == DRM_XE_VM_BIND_OP_MAP_USERPTR && (!patCoherent(op.pat_index) || comp)) return EINVAL;   // XE_COH_NONE, comp_en
 	return 0;
 }
 
@@ -8926,7 +8931,10 @@ static int vmBindOp(XeClientState *c, XeVm *vm, const drm_xe_vm_bind_op &op, Bin
 				if (!bo || op.range > bo->size || op.obj_offset > bo->size - op.range) return EINVAL;
 				if (bo->noComp && comp) return EINVAL;   // xe_vm_bind_ioctl_validate_bo
 				// xe_vm_bind_ioctl_validate_bo: a BO the CPU caches (WB) needs a coherent PAT index (XE_COH_NONE refused)
-				if (bo->caching == DRM_XE_GEM_CPU_CACHING_WB && !((kPatCoherent >> op.pat_index) & 1)) return EINVAL;
+				if (bo->caching == DRM_XE_GEM_CPU_CACHING_WB && !patCoherent(op.pat_index)) {
+					say("vm bind MAP: WB BO with non-coherent PAT %u\n", op.pat_index);
+					return EINVAL;
+				}
 				// rb7r: xe_vma_create: a new mapping (WILLNEED) of a DONTNEED BO EBUSY, of a purged one EINVAL
 				if (bo->purgeTrack && bo->purgeState != kMadvWillneed) {
 					if (bo->purgeState == kMadvDontneed) gPurgeSt.bindBusy++;
