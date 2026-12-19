@@ -7898,18 +7898,31 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	ptbp[0] = ptbp[1] = 0xdeadbeef;
 	flushRange(const_cast<uint32_t *>(mk), 4);
 	flushRange(const_cast<uint32_t *>(ptbp), 8);
+	// vf_ggtt_batch 3 is the discriminator without stores or timing: the GGTT page at va loops forever, the BO at va
+	// ends. Completes => the BO's END ran (a PPGTT fetch); hangs => the GGTT page was fetched (no walk).
+	const bool swapped = gVfGgttBatch == 3;
+	uint32_t *guardG = reinterpret_cast<uint32_t *>(gDev->miscBytes() + kCodeOff);
+	auto *hold = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + kHoldOff);
+	*hold = 0;
+	flushRange(const_cast<uint32_t *>(hold), 4);
+	if (swapped) {
+		guardG[0] = MI_INSTR(0x31) | 1;   // MI_BATCH_BUFFER_START to itself: the GGTT page never ends
+		guardG[1] = (uint32_t)va;
+		guardG[2] = 0;
+		flushRange(guardG, 12);
+		auto *ws = static_cast<uint32_t *>(m->getBytesNoCopy());
+		ws[0] = 0xa << 23;                // the BO ends at once
+		ws[1] = 0;
+		flushRange(ws, 8);
+	} else {
 	uint32_t guard[16];
 	const uint32_t gn = emit(guard, (uint32_t)gGgttBase + miscG + kPtbpOff,
 		(uint32_t)gGgttBase + miscG + kMkOff, 0x600d600d);
-	uint32_t *guardG = reinterpret_cast<uint32_t *>(gDev->miscBytes() + kCodeOff);
 	for (uint32_t k = 0; k < gn; k++) guardG[k] = guard[k];
 	flushRange(guardG, gn * 4);
 	// The batch first waits on a misc dword the CPU releases after the sampling window (MI_SEMAPHORE_WAIT, the
 	// memory poll form: len 2, POLL, SAD_EQ_SDD). A short batch runs in microseconds, too fast to sample; held, the
 	// context stays loaded on the engine for the whole window, so RING_PDP0-3 say what the hardware really has.
-	auto *hold = reinterpret_cast<volatile uint32_t *>(gDev->miscBytes() + kHoldOff);
-	*hold = 0;
-	flushRange(const_cast<uint32_t *>(hold), 4);
 	auto *w = static_cast<uint32_t *>(m->getBytesNoCopy());
 	uint32_t k = 0;
 	w[k++] = (0x1cu << 23) | 2u | (1u << 15) | (4u << 12);
@@ -7930,6 +7943,7 @@ static int vfPpgttBatchTest(XeVm *vm) {
 		flushRange(end, 12);
 	}
 	flushRange(w, wn * 4);
+	}
 	BindCtx ctx = {};
 	ctx.clear = {0, ~0u, 0, 0};
 	XeQueue *q = nullptr;
@@ -7956,6 +7970,10 @@ static int vfPpgttBatchTest(XeVm *vm) {
 			return fenceSignaled(f);
 		});
 		pdpSay("VF PPGTT batch wait", ps);
+		if (swapped)
+			say("swapped discriminator: %s -> %s\n", err ? "timed out" : "completed",
+				err ? "the GGTT page was fetched (the engine did not walk the PPGTT)" :
+					"the fetch used the PPGTT (the BO's END ran)");
 		// The golden's own timing-free technique: run a second context on the engine so the first is SAVED, then
 		// read the PDP slot of its saved image - the save writes the live registers, so this says whether the
 		// engine ever had a root for this queue, whatever the sampling caught.
@@ -7997,7 +8015,7 @@ static int vfPpgttBatchTest(XeVm *vm) {
 static int recordGolden() {
 	XeVm *vm = vmCreate(0xffff0);
 	if (!vm) return ENOMEM;
-	if (gVfGgttBatch == 2) vfPpgttBatchTest(vm);   // the VF's PPGTT walk in the kernel VM (diagnostic, its own result logged)
+	if (gVfGgttBatch >= 2) vfPpgttBatchTest(vm);   // the VF's PPGTT walk in the kernel VM (diagnostic, its own result logged; 3 = the swapped discriminator)
 	int err = 0;
 	bool done[5] = {};
 	for (uint32_t i = 0; i < gNumEngines && !err; i++) {
