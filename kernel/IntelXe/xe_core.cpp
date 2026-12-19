@@ -7701,9 +7701,14 @@ static void engineMmDiag(XeQueue *q, const char *why) {
 	auto *regs = lrcRegs(q);
 	lrcReadPrep(q, regs, 0x200);
 	const uint32_t f = gDev->mmio(0xcec4), t0 = gDev->mmio(0xceb8), t1 = gDev->mmio(0xcebc);
-	say("%s: engine base 0x%x: live PDP0 0x%llx (context image 0x%llx); ring h 0x%x t 0x%x acthd 0x%x; "
+	// The VM's own root and tree level next to the live and image values: the kernel VM is proven (the swapped
+	// discriminator), so a user-VM failure shows here whether its context carries the right root or a shifted level.
+	const uint64_t root = q->vm ? q->vm->root : 0;
+	const int lvl = q->vm && q->vm->top ? (int)q->vm->top->level : -1;
+	say("%s: engine base 0x%x: live PDP0 0x%llx (context image 0x%llx; vm root 0x%llx level %d); ring h 0x%x t 0x%x acthd 0x%x; "
 		"fault 0x%x (%s) tlbdata 0x%x 0x%x; ctx ctl 0x%x asid 0x%x\n", why, b, pdp0,
-		(uint64_t)regs[CTX_PDP0_UDW] << 32 | regs[CTX_PDP0_LDW], gDev->mmio(b + 0x30), gDev->mmio(b + 0x34),
+		(uint64_t)regs[CTX_PDP0_UDW] << 32 | regs[CTX_PDP0_LDW], (unsigned long long)root, lvl,
+		gDev->mmio(b + 0x30), gDev->mmio(b + 0x34),
 		gDev->mmio(b + 0x74), f, f & 1 ? "valid" : "not valid", t0, t1, regs[CTX_CONTEXT_CONTROL], regs[CTX_ASID]);
 }
 
