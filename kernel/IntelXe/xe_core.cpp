@@ -7918,6 +7918,17 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	w[k++] = 0x12345678;
 	const uint32_t wn = k + emit(w + k, (uint32_t)gGgttBase + miscG + kPtbpOff,
 		(uint32_t)gGgttBase + miscG + kMkOff, 0xfeedf00d);
+	// Instead of END, loop back to the batch start (MI_BATCH_BUFFER_START_GEN8, 64-bit address = the same VA for the
+	// PPGTT copy and the GGTT guard): the context keeps executing, so the ring head in the sample advances and the
+	// PDP read next to it is meaningful. The guard copy keeps its END: if the engine resolves through the GGTT it
+	// finishes at once and the absence of a head advance says so.
+	{
+		uint32_t *end = w + wn - 2;   // the MI_BATCH_BUFFER_END emit() appended (the BO past it is zero)
+		end[0] = MI_INSTR(0x31) | 1;   // length 1: opcode + 64-bit address
+		end[1] = (uint32_t)va;
+		end[2] = 0;
+		flushRange(end, 12);
+	}
 	flushRange(w, wn * 4);
 	BindCtx ctx = {};
 	ctx.clear = {0, ~0u, 0, 0};
