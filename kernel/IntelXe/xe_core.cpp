@@ -7716,6 +7716,27 @@ static void goldenDiag(const XeQueue *q, const XeFence &f) {
 
 // One class's golden recording: a job on context a, a second context b so a is switched out and saved, and a's image
 // kept. Every stage is named on failure.
+// A sampler for the walk question: while a batch runs, its context is loaded on the engine, so RING_PDP0-3 say whether
+// the page-table root ever reached the hardware - the datum a user-space probe cannot catch (contexts run for
+// microseconds) and the fault register does not give (a MEMORY_CAT_ERROR latches no valid GFX fault). A register read is
+// not free, so a wait loop samples every 64th turn. The caller holds forcewake (the VF bring-up does).
+struct PdpSample { uint64_t firstNz, lastNz; uint32_t nz, polls; };
+static void pdpPoll(const XeEngine &e, PdpSample &s) {
+	if (!gDev || (++s.polls & 63) != 1) return;
+	for (uint32_t i = 0; i < 16; i += 8) {
+		const uint64_t v = (uint64_t)gDev->mmio(e.base + 0x274 + i) << 32 | gDev->mmio(e.base + 0x270 + i);
+		if (!v) continue;
+		s.nz++;
+		s.lastNz = v;
+		if (!s.firstNz) s.firstNz = v;
+	}
+}
+static void pdpSay(const char *what, const PdpSample &s) {
+	say("%s: PDP sampled %u times: %u nonzero, first 0x%llx last 0x%llx%s\n", what, s.polls, s.nz,
+		(unsigned long long)s.firstNz, (unsigned long long)s.lastNz,
+		s.nz ? "" : " -> the engine never held a page-table root in this wait");
+}
+
 static int goldenClass(XeVm *vm, const XeEngine &e, const uint32_t *svg, uint32_t nSvg) {
 	XeQueue *a = nullptr, *b = nullptr;
 	XeFence fa {}, fb {};
@@ -7740,7 +7761,12 @@ static int goldenClass(XeVm *vm, const XeEngine &e, const uint32_t *svg, uint32_
 	}
 	if (!err) {
 		stage = "wait a";
-		err = waitUntil(nullptr, (int64_t)(nowNs() + (uint64_t)gGoldenWaitMs * 1000000ull), kWaitKernel, [&] { return fenceSignaled(fa); });
+		PdpSample ps = {};   // the control: a GGTT batch that works - its PDP should be seen
+		err = waitUntil(nullptr, (int64_t)(nowNs() + (uint64_t)gGoldenWaitMs * 1000000ull), kWaitKernel, [&] {
+			pdpPoll(e, ps);
+			return fenceSignaled(fa);
+		});
+		pdpSay("golden wait a", ps);
 	}
 	if (!err) {
 		stage = "create b";
@@ -7855,7 +7881,12 @@ static int vfPpgttBatchTest(XeVm *vm) {
 	}
 	if (!err) {
 		err = queueSubmitKernel(q, va, &f);
-		if (!err) err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] { return fenceSignaled(f); });
+		PdpSample ps = {};
+		if (!err) err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] {
+			if (q->eng) pdpPoll(*q->eng, ps);
+			return fenceSignaled(f);
+		});
+		pdpSay("VF PPGTT batch wait", ps);
 		if (!err && q->banned) err = EIO;   // the ban completed the fence, not the job
 	}
 	say("VF PPGTT batch in the kernel VM: %s (%d), seqno slot done %u start %u; marker 0x%08x -> %s\n",
