@@ -469,6 +469,15 @@ static int nmintelfb_sample_sysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_sample, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
             nmintelfb_sample_sysctl, "A", "64 pixels of the virtual panel: non-black and varied counts");
+// debug.nmintelfb_flips: the shim's own present counter (fFlips, bumped by noteFlip on every surface flush). It is what
+// says whether WindowServer's surface traffic reaches this path at all - the sample can read black for other reasons.
+static int nmintelfb_flips_sysctl SYSCTL_HANDLER_ARGS
+{
+    uint64_t v = gVirt ? gVirt->getFlipCount() : 0;
+    return sysctl_handle_quad(oidp, &v, 0, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_flips, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            nmintelfb_flips_sysctl, "Q", "frames the accel shim presented (its internal flip counter)");
 #endif
 
 IOService *IntelVirtualFB::probe(IOService *provider, SInt32 *score)
@@ -657,7 +666,7 @@ bool IntelVirtualFB::start(IOService *provider)
     }
     armVbl();
     /* vf184: registerPowerDriver moved to enableController() */
-    gVirt = this; sysctl_register_oid(&sysctl__debug_nmintelfb_sample);
+    gVirt = this; sysctl_register_oid(&sysctl__debug_nmintelfb_sample); sysctl_register_oid(&sysctl__debug_nmintelfb_flips);
     /* vf192 (review #2): do NOT set AAPL,boot-display on the provider - all
      * three postOpen panics had it set; it may gate the boot-image copy. */
 #ifndef NMINTELFB_NOSHIM
@@ -720,7 +729,7 @@ void IntelVirtualFB::stop(IOService *provider)
     fStopping = true;
 #ifdef NMINTELFB_VIRTUAL
     nmintelfbDetachAccelShim(this); /* vf185 */
-    if (gVirt == this) { sysctl_unregister_oid(&sysctl__debug_nmintelfb_sample); gVirt = nullptr; }
+    if (gVirt == this) { sysctl_unregister_oid(&sysctl__debug_nmintelfb_flips); sysctl_unregister_oid(&sysctl__debug_nmintelfb_sample); gVirt = nullptr; }
     if (fTimer) {
         fTimer->cancelTimeout();
         if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fTimer);

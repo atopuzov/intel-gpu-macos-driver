@@ -20,7 +20,7 @@ cat > "${NAME}_kmod_info.c" <<EOF
 #include <mach/kmod.h>
 extern kern_return_t _start(kmod_info_t *, void *);
 extern kern_return_t _stop(kmod_info_t *, void *);
-__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(com.aco.${NAME}, "0.5", _start, _stop)
+__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(com.aco.${NAME}, "0.6", _start, _stop)
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;
 EOF
 xcrun clang $COMMON -std=c11 -c "${NAME}_kmod_info.c" -o "${NAME}_kmod_info.o"
