@@ -3805,6 +3805,15 @@ static void queueRegister(XeQueue *q, bool enable) {
 	}
 }
 
+// Re-send the schedule enable (queueRegister's 0x1001) for a queue the GuC registered but did not run. The enable
+// is fire-and-forget on the H2G ring; when several contexts register at bring-up the second golden class is
+// regularly never scheduled (slot start 0, LRC head 0, GuC state 0), and this retries it without a new context.
+static void queueKick(XeQueue *q) {
+	if (!q || q->banned || !q->eng) return;
+	const uint32_t en[3] = {0x1001, q->gucId, 1};
+	gDev->guc(en, 3, q->eng->gt);
+}
+
 // rb7j: what DRM_IOCTL_XE_EXEC_QUEUE_CREATE's flags and SET_PROPERTY extensions ask for (queueProps).
 struct QueueProps {
 	uint8_t prio = 1;              // XE_EXEC_QUEUE_PRIORITY_NORMAL
@@ -7775,6 +7784,13 @@ static int goldenClass(XeVm *vm, const XeEngine &e, const uint32_t *svg, uint32_
 			return fenceSignaled(fa);
 		});
 		pdpSay("golden wait a", ps);
+	}
+	if (err == ETIME) {
+		// Registered but never ran: re-send the schedule enable and wait once more before the caller's full retry.
+		say("golden context class %u: wait a timed out, re-sending the schedule enable\n", e.drmClass);
+		queueKick(a);
+		err = waitUntil(nullptr, (int64_t)(nowNs() + (uint64_t)gGoldenWaitMs * 1000000ull), kWaitKernel,
+			[&] { return fenceSignaled(fa); });
 	}
 	if (!err) {
 		stage = "create b";
