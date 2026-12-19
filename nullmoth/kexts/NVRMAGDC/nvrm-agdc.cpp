@@ -566,6 +566,9 @@ public:
     // A IntelXeFB without the property (older builds) leaves this idle until `sysctl debug.nvrmfb_agdc=1`, as before.
     static bool fbPublished(void *target, void *ref, IOService *fb, IONotifier *note) {
         (void)target; (void)ref; (void)note;
+        // Persistent breadcrumb: dmesg wraps, a property does not. Its absence after a boot means this path was
+        // never delivered a framebuffer (the notifier and the start-time feed both missed it).
+        if (fb) fb->setProperty("nmx-agdc-seen", kOSBooleanTrue);
         // a second head (IntelXeFB's second pipe, IntelXeFramebufferPipe, IOFBDependentIndex 1; with -intelxefb_pipeb it is
         // published at IntelXeFB's start, disconnected) brings nothing up: the device control comes up from head 0, and
         // the slot table lists every head at the next 0x980 (rescanned there)
