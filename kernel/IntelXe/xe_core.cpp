@@ -9502,7 +9502,7 @@ static int bindSubmit(XeClientState *c, uint32_t vmId, uint32_t qId, const drm_x
 		// Signal the out-fences even when an op failed: Mesa allocates a bind-timeline point per bind and every
 		// later exec waits on it; a failed userptr import (ENOMEM) left the point unmaterialized and WindowServer's
 		// next exec waited for it forever (watchdog kill, 2026-10-28).
-		if (int serr = signalSyncsOut(c, sl, parts, nParts); !err) err = serr;
+		if (int serr = signalSyncsOut(c, sl, parts, nParts); !err) { err = serr; if (err) say("vm bind: out-sync signal (apply path) -> %d\n", err); }
 		// the user fence only after a bind that succeeded, out-fences included: xe parses every sync before it binds,
 		// unwinds a failed bind and signals nothing
 		if (!err && sl.ufence >= 0) bindUfenceSignal(c, sl.s[sl.ufence], out, uf);
