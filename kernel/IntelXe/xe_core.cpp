@@ -2168,10 +2168,11 @@ int IntelXe::vfDeviceInit() {
 	if (irqOn) irqGtEnable();
 	// Up only once the golden contexts were recorded on every engine class: without them the contexts have no
 	// saved image and the first user submission fails in the GuC instead (a CAT error or a lost schedule).
-	if (gerr) {
+	if (gerr && !(gVfUpRenderOnly && gGoldenOk[0])) {
 		say("VF device init: golden contexts failed (%d): device NOT up\n", gerr);
 		return gerr;
 	}
+	if (gerr) say("VF device init: golden contexts failed (%d) but the render class recorded: up anyway (debug.intelxe.vf_up_render_only)\n", gerr);
 	// The VF is functionally up: its GuC runs our contexts (the golden records above), its page tables are system
 	// memory and its GGTT is the PF's window with relayed PTEs. The first client ioctl is the next thing to test.
 	up = true;

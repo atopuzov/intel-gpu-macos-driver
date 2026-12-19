@@ -393,6 +393,7 @@ extern int gCtxRestore, gAsidWrite, gForceRestore, gPtRootLevel;   // more of th
 extern int gBatchGgtt, gPtFlush, gGoldenWaitMs, gVfRetry, gVfRetryMs;   // live levers (xe_core.cpp)
 extern int gVfGucWaitMs, gVfGucBusyMs, gVfResetTries, gVfGucRetries, gVfResetDelayMs;   // the MMIO GuC channel's budgets (xe_vf.cpp)
 extern int gVfSkipReset;   // 1 = do not send the one-shot VF reset (xe_vf.cpp)
+extern int gVfUpRenderOnly;   // 1 = up with the render golden only, despite the BCS scheduling flake (xe_vf.cpp)
 // rb7o: debug.intelxe.vcs_single (boot-arg -intelxe_vcssingle): 1 = new video queues on their first placement only (before rb7o)
 extern int gVcsSingle;
 extern int gTlbEveryBatch;   // rb7k

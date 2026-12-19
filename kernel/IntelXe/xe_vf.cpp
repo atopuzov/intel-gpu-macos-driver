@@ -24,7 +24,7 @@ extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte
 	sysctl__debug_intelxe_batch_ggtt, sysctl__debug_intelxe_pt_flush, sysctl__debug_intelxe_golden_wait_ms,
 	sysctl__debug_intelxe_vf_retry, sysctl__debug_intelxe_vf_retry_ms, sysctl__debug_intelxe_vf_guc_wait_ms,
 	sysctl__debug_intelxe_vf_guc_busy_ms, sysctl__debug_intelxe_vf_reset_tries, sysctl__debug_intelxe_vf_guc_retries,
-	sysctl__debug_intelxe_vf_reset_delay_ms, sysctl__debug_intelxe_vf_skip_reset;
+	sysctl__debug_intelxe_vf_reset_delay_ms, sysctl__debug_intelxe_vf_skip_reset, sysctl__debug_intelxe_vf_up_render_only;
 static int gVfRelayLevel = 0;          // the level last asked for (read back by the sysctl)
 static IntelXe *gVfDev = nullptr;      // the VF instance the sysctl runs on (set by vfSurvey)
 static bool gVfLive = false;           // intelxe_vf_relay boot-arg present: the bring-up sysctls are registered
@@ -85,6 +85,9 @@ uint32_t gGgttBase;
 // The budgets are sysctls (debug.intelxe.vf_guc_wait_ms / vf_guc_busy_ms / vf_reset_tries) because a slow-to-answer
 // GuC and a wedged one look alike from here.
 int gVfGucWaitMs = 50, gVfGucBusyMs = 2000, gVfResetTries = 10, gVfGucRetries = 0, gVfResetDelayMs = 200;
+// debug.intelexe.vf_up_render_only: the copy engine's golden regularly never gets scheduled (the BCS flake); with 1
+// the VF is up once the render golden recorded, so the user-space tests can run despite it.
+int gVfUpRenderOnly = 0;
 // debug.intelxe.vf_skip_reset: the VF reset is a one-shot request to the PF's GuC, and after a guest reboot (the VF
 // state on the host survives it) it may answer RETRY forever while the rest of the relay is still usable. 1 skips
 // VF2GUC_VF_RESET and goes straight to the version match - try it before asking for a host reboot.
@@ -586,6 +589,7 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_reset_delay_ms);   // unregistered in vfSysctlUnregister: must be registered too
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_retries);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_skip_reset);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_up_render_only);
 		vfOidRegistered = true;
 	}
 	if (relay) {
@@ -607,6 +611,7 @@ void vfSysctlUnregister() {
 	gVfDev = nullptr;   // even when no VF OID was registered (the instance is going away)
 	if (!vfOidRegistered) return;
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_skip_reset);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_up_render_only);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_delay_ms);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_guc_retries);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_tries);
