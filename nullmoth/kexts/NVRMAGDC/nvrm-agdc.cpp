@@ -614,6 +614,8 @@ OSDefineMetaClassAndStructors(NVDAGDCLoader, IOService)
 bool NVDAGDCLoader::start(IOService *provider)
 {
     { if (nvrm_driver_off()) return false; }
+    // The shared inert switch of our stack (AGENTS.md): with -intelgpuoff nothing of ours starts.
+    { if (intelxeBootArg("NMXAGDC", "-intelgpuoff", nullptr, 0)) { FBLOG("off by boot-arg (-intelgpuoff)"); return false; } }
     if (!IOService::start(provider)) return false;
     nvdaAgdcInstallSysctl();
 #ifdef NMX_AGDC
