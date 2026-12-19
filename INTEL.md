@@ -1,0 +1,106 @@
+# INTEL.md - turning the Intel GPU driver stack off (aco-dev-3)
+
+Host: `novi-server` (Linux) runs the macOS VM `aco-dev-3`. This file is for the
+host's `aco` home directory, so the stack can be disabled from the outside when
+the VM misbehaves. Written 2026-12-19.
+
+## TL;DR
+
+| I want... | Boot-arg |
+|---|---|
+| IntelXe completely inert (the display stays up) | `-intelxe_off` |
+| The VF bring-up impossible (the default) | no `intelxe_vf_relay` |
+| The VF bring-up available for live work, nothing at boot | `intelxe_vf_relay=0` |
+| Run a bring-up level at boot | `intelxe_vf_relay=1..6` |
+| No virtual display either | add `-nmintelfboff` |
+
+Levels: 1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime registers,
+4 + CT relay, 5 + MSI-X, 6 + device init.
+
+The old XeGfx/WTL stack is gone from this system. The only Intel kexts left are
+`IntelXe` and `IntelVirtualFB` (plus `GpuProbe`).
+
+## Where boot-args live - edit BOTH
+
+1. **Guest NVRAM**: `sudo nvram boot-args="..."`
+2. **OpenCore ESP** (`/dev/disk0s1`), `EFI/OC/config.plist` -> `NVRAM` -> `Add` ->
+   `7C436110-AB2A-4BBB-A880-FE41995C9F82` -> `boot-args`. OpenCore rewrites
+   NVRAM from this every boot, so a change made only in (1) is lost at the next boot.
+
+In the guest:
+
+```bash
+sudo nvram boot-args="$(nvram boot-args | cut -f2-) -intelxe_off"   # append
+sudo nvram boot-args="..."                                          # or set exactly
+```
+
+ESP edit (guest, careful - back up first):
+
+```bash
+sudo mkdir -p /tmp/esp && sudo mount -t msdos /dev/disk0s1 /tmp/esp
+sudo cp /tmp/esp/EFI/OC/config.plist /tmp/esp/EFI/OC/config.plist.bak
+python3 - <<'EOF'
+import plistlib
+p='/tmp/esp/EFI/OC/config.plist'
+c=plistlib.load(open(p,'rb'))
+k='7C436110-AB2A-4BBB-A880-FE41995C9F82'
+c['NVRAM']['Add'][k]['boot-args'] += ' -intelxe_off'
+plistlib.dump(c, open(p,'wb'), fmt=plistlib.FMT_XML)
+EOF
+sync && sudo umount /tmp/esp
+```
+
+From the host while the VM is down, the ESP can be reached through the VM disk
+image (`qemu-nbd`) - see `HOST-AGENT-OPENCORE.md` in the project.
+
+## What each switch does
+
+- **`-intelxe_off`** - `IntelXe::start()` returns before doing anything: no VF
+  probe/survey, no bring-up, no `debug.intelxe` sysctls. This is the full kill
+  switch. The display keeps working because `IntelVirtualFB` matches the Intel
+  PCI device itself and publishes its own nub; it does not depend on IntelXe.
+- **`intelxe_vf_relay`** - presence gates the VF bring-up sysctls (since 0.1.46).
+  - absent (default): the VF is surveyed read-only; `debug.intelxe.vf_relay`
+    and the A/B levers do not exist, so nothing can start the bring-up.
+  - `=0`: the sysctls are registered for live work, nothing runs at boot.
+  - `=1..6`: the sysctls are registered and that level runs once at boot.
+- **`debug.intelxe.vf_relay=N`** (runtime, only when enabled) - runs a level on
+  demand. One bring-up at a time (`EBUSY` otherwise). There is no async cancel:
+  the call runs to completion or panics; the way to stop it is to not start it.
+- **`-nmintelfboff`** - IntelVirtualFB does not attach (no display driver).
+
+## Recovery if the VM will not boot
+
+- **Safe mode**: add `-x` to boot-args. Third-party kexts are not loaded.
+- **Remove the kexts**: mount the data volume, move `IntelXe.kext` /
+  `IntelVirtualFB.kext` out of `/Library/Extensions`, `touch /Users/aco/.agent-stop`,
+  then `kmutil rebuild` (a repair script for this is `e.sh` at the ESP root).
+- **Panic loop rule**: max 3 retries per distinct panic signature, then stop and
+  write a report. Panics are in `/Library/Logs/DiagnosticReports/Kernel-*.panic`;
+  the backtrace names the kext.
+
+## Host-side state (important)
+
+The VF's GuC/FLR state belongs to the PF and **survives guest reboots**. A guest
+reboot does not clear a wedged VF channel or a hung host engine; only a VM
+shutdown + power-on (or a host i915 reload) does. Never reboot the guest
+repeatedly within minutes - space reboots >= 5 minutes in real time (this VM's
+clock steps; use sleeps, not epoch math).
+
+## Logs
+
+- `/Library/Logs/DiagnosticReports/` - `Kernel-*.panic`, `WindowServer-*.ips`,
+  `shutdown_stall_*`
+- ESP root - `opencore-*.txt` (file name is UTC; `Target=67` + `ApplePanic` are
+  enabled in the OpenCore config), `panic-*.txt` if the bootloader captured one
+- `sudo dmesg` (kernel message buffer), `log show --last 10m --predicate ...`
+- Project state: `~/devel/virt/logs/agent-state.md`; analyses:
+  `~/devel/virt/logs/report-*.md`
+
+## Automation
+
+`touch ~/.agent-stop` (or `~/devel/virt/.agent-stop`) stops the OpenCode
+watchdog, autostart and resume agents. The 5/10-minute continuation automations
+are paused. Removing the stop file re-enables them - **first clear
+`~/devel/virt/.agent-resume-needed`**, which currently holds a stale boot token
+and would otherwise fire a "continue and reboot" prompt immediately.
