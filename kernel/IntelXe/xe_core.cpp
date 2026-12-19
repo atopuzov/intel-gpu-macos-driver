@@ -7729,15 +7729,19 @@ static void goldenDiag(const XeQueue *q, const XeFence &f) {
 // the page-table root ever reached the hardware - the datum a user-space probe cannot catch (contexts run for
 // microseconds) and the fault register does not give (a MEMORY_CAT_ERROR latches no valid GFX fault). A register read is
 // not free, so a wait loop samples every 64th turn. The caller holds forcewake (the VF bring-up does).
-struct PdpSample { uint64_t firstNz, lastNz; uint32_t nz, polls; };
+// polls/headNz/firstHead: the ring head is sampled next to the PDP, because a zero PDP only means something when
+// the context was really executing (head moved) during the samples - a semaphore-held context may yield or be
+// preempted, and then the samples never overlap its run.
+struct PdpSample { uint64_t firstNz, lastNz; uint32_t nz, polls, headNz, firstHead, atNz; };
 static void pdpRead(const XeEngine &e, PdpSample &s) {
 	s.polls++;
+	if (gDev->mmio(e.base + 0x30)) { s.headNz++; if (!s.firstHead) s.firstHead = s.polls; }
 	for (uint32_t i = 0; i < 16; i += 8) {
 		const uint64_t v = (uint64_t)gDev->mmio(e.base + 0x274 + i) << 32 | gDev->mmio(e.base + 0x270 + i);
 		if (!v) continue;
 		s.nz++;
 		s.lastNz = v;
-		if (!s.firstNz) s.firstNz = v;
+		if (!s.firstNz) { s.firstNz = v; s.atNz = s.polls; }
 	}
 }
 static void pdpPoll(const XeEngine &e, PdpSample &s) {   // in a wait predicate: the loop sleeps >= 1 ms between turns
@@ -7749,9 +7753,9 @@ static void pdpSpin(const XeEngine &e, const XeFence &f, PdpSample &s, uint32_t 
 	for (uint32_t i = 0; i < ms * 100 && !fenceSignaled(f); i++) { pdpRead(e, s); IODelay(10); }
 }
 static void pdpSay(const char *what, const PdpSample &s) {
-	say("%s: PDP sampled %u times: %u nonzero, first 0x%llx last 0x%llx%s\n", what, s.polls, s.nz,
-		(unsigned long long)s.firstNz, (unsigned long long)s.lastNz,
-		s.nz ? "" : " -> the engine never held a page-table root in this wait");
+	say("%s: sampled %u times: PDP %u nonzero (first 0x%llx at %u, last 0x%llx), ring head %u nonzero (first at %u)%s\n",
+		what, s.polls, s.nz, (unsigned long long)s.firstNz, s.atNz, (unsigned long long)s.lastNz, s.headNz, s.firstHead,
+		s.headNz ? "" : " -> the context did not execute during the samples, so a zero PDP means nothing here");
 }
 
 static int goldenClass(XeVm *vm, const XeEngine &e, const uint32_t *svg, uint32_t nSvg) {
@@ -7929,10 +7933,12 @@ static int vfPpgttBatchTest(XeVm *vm) {
 		err = queueSubmitKernel(q, va, &f);
 		PdpSample ps = {};
 		if (!err && q->eng) {
-			// The batch polls the hold dword: sample the engine while it is loaded, then release it.
+			// The batch polls the hold dword: sample while it is held, release it, then keep sampling so the window
+			// provably covers the run after the release too (the ring head in the report says whether it executed).
 			for (uint32_t i = 0; i < 20000 && !fenceSignaled(f); i++) { pdpRead(*q->eng, ps); IODelay(10); }
 			*hold = 0x12345678;
 			flushRange(const_cast<uint32_t *>(hold), 4);
+			for (uint32_t i = 0; i < 5000 && !fenceSignaled(f); i++) { pdpRead(*q->eng, ps); IODelay(10); }
 		}
 		if (!err) err = waitUntil(nullptr, (int64_t)(nowNs() + 1000000000ull), kWaitKernel, [&] {
 			if (q->eng) pdpPoll(*q->eng, ps);
