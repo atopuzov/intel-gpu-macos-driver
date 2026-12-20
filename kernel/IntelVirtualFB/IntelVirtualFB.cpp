@@ -670,7 +670,13 @@ bool IntelVirtualFB::start(IOService *provider)
     /* vf192 (review #2): do NOT set AAPL,boot-display on the provider - all
      * three postOpen panics had it set; it may gate the boot-image copy. */
 #ifndef NMINTELFB_NOSHIM
-    nmintelfbAttachAccelShim(this); /* vf185: IOAccelerator shim for WS adoption */
+    /* vf185: IOAccelerator shim for WS adoption. Live knob (debug.nmintelfb / boot-arg): with the shim
+     * published, WindowServer opens its user clients on it (13 confirmed 2026-12-20) and NMXAccel - the
+     * accelerator that actually owns the display pipe - gets none; the old working stack required
+     * "no-shim FB so wrangler accel = NMXAccel". nmintelfb_shim=0 leaves it out for that A/B. */
+    { int shim = 1; PE_parse_boot_argn("nmintelfb_shim", &shim, sizeof shim);
+      if (shim) nmintelfbAttachAccelShim(this);
+      else IFBLOG("accel shim skipped by nmintelfb_shim=0 (WS should adopt NMXAccel)"); }
 #endif
     /* WTL: accel registration gate - the accelerator must not deliver
      * mode changes to this framebuffer until start() has fully run
