@@ -2286,7 +2286,16 @@ IOReturn CLASS::externalMethod(uint32_t selector,
     }
 
     if (m_type == 0 && selector == 16) {
-        /* kIOAccelSurfaceControl stub */
+        /* kIOAccelSurfaceControl: the window server sends {0x10, 0xFFFFFFFF} with one scalar
+         * output reserved. The working NVIDIA legacy accelerator answers scalarOutput[0] = 0
+         * and sets scalarOutputCount = 1 (NMLegacyAccel.cpp, case kIOAccelSurfaceControl);
+         * the old bare success left the output unwritten, so WS read garbage back and never
+         * went on to create/lock/flush a real surface (observed 2026-12-20: only this poll,
+         * 13 clients, flips 0, panel black). */
+        if (arguments && arguments->scalarOutput && arguments->scalarOutputCount >= 1) {
+            arguments->scalarOutput[0] = 0;
+            arguments->scalarOutputCount = 1;
+        }
         return kIOReturnSuccess;
     }
 
