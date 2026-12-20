@@ -518,6 +518,14 @@ public:
         char who[96] = "";
         int keep = 0;
         if (PE_parse_boot_argn("-nmxkeepmetal", &keep, sizeof keep)) { ALOG("no-Metal fallback (%s): off (-nmxkeepmetal)", why); return; }
+        /* Our own panel is the display: CoreDisplay asserts "Failed to create MetalDevice" when a
+         * display pipe is registered for the display but Metal has no device for its accelerator
+         * (Display.cpp:3228, named 2026-12-20), so withholding the name here would create exactly
+         * that abort. Only a GPU with no display of ours may hide from Metal. */
+        if (fFB && isIntelPanel(fFB)) {
+            ALOG("no-Metal fallback (%s): our own panel owns the display -- MetalPluginName kept", why);
+            return;
+        }
         if (nmxOtherGpuHasMetal(who, sizeof who)) {
             ALOG("no-Metal fallback (%s): WindowServer has another Metal GPU: %s -- MetalPluginName kept for apps", why, who);
             return;
