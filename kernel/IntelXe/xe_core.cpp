@@ -2145,6 +2145,9 @@ int IntelXe::bringUp() {
 // registers, so the device is not reported up; what runs here is logged and tested through debug.intelxe.vf_relay.
 int IntelXe::vfDeviceInit() {
 	say("VF device init\n");
+	// Defensive: this path reads the device through gDev/bar0 (fuseInfoInit, ggttMap, ...).
+	// The deferred boot bring-up guarantees start() assigned them; a future caller must too.
+	if (!gDev || !bar0) { say("VF device init: gDev/bar0 not set yet\n"); return ENXIO; }
 	const int qerr = vfBringup(4);   // the protocol layer, always fresh: queries, CT, relay handshake
 	if (qerr || !vfGgttSize) {
 		say("VF device init: no GGTT window from the PF (%d)\n", qerr);

@@ -421,6 +421,8 @@ extern int gNonpriv;
 extern IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock;
 extern int gIrqWanted;
 void vfSysctlUnregister();   // xe_vf.cpp: drops debug.intelxe.vf_relay (stop, before its parent node)
+bool vfBootPending();        // xe_vf.cpp: intelxe_vf_relay boot-arg asked for a bring-up start() must enter later
+void vfBootRun();            // xe_vf.cpp: that bring-up, on the thread call start() entered
 // debug.intelxe.stats
 struct IntelXeStats {
 	uint32_t irqs, gtIrqs, displayIrqs, g2h[2], h2gFailed, h2gFull, fallbackWakes, rescued, jobsDirect, jobsDeferred,

@@ -28,6 +28,10 @@ extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte
 static int gVfRelayLevel = 0;          // the level last asked for (read back by the sysctl)
 static IntelXe *gVfDev = nullptr;      // the VF instance the sysctl runs on (set by vfSurvey)
 static bool gVfLive = false;           // intelxe_vf_relay boot-arg present: the bring-up sysctls are registered
+// The boot-arg bring-up is deferred out of vfSurvey(): it runs during start(), before gDev (and formerly gXePlat)
+// are assigned, and the VF path dereferences them (three panics on 2026-12-20: ctSetup 0x2c with gXePlat NULL,
+// then vfRegRead 0x260 with gDev NULL). start() enters vfBootRun() on a thread call once it is set up.
+static bool gVfBootPending = false;
 static volatile UInt32 gVfRunning = 0; // one bring-up at a time: several processes can write the sysctl
 static int vfRelayHandler SYSCTL_HANDLER_ARGS {
 	int level = gVfRelayLevel;
@@ -370,6 +374,10 @@ int IntelXe::vfCtRelayHandshake() {
 // comes from the GMD ID KLV; everything else is the MMIO read (zero on a VF for the PF-only ones). rd() routes
 // here when gIsVf, so the existing bring-up code reads correct fuses without a VF branch of its own.
 uint32_t IntelXe::vfRegRead(uint32_t off) {
+	// Defensive: rd() on a VF before start() assigned gDev/bar0 (the deferred bring-up
+	// exists so that cannot happen; this makes a future ordering mistake read as 0xffffffff
+	// instead of panicking - 2026-12-20: movl 0x260(%rdi) with rdi NULL).
+	if (!gDev || !bar0) return ~0u;
 	for (uint32_t i = 0; i < vfRuntimeRegN; i++)
 		if (vfRuntimeRegs[i].offset == off) return vfRuntimeRegs[i].value;
 	if (off == GMD_ID && vfGmdid) return vfGmdid;
@@ -593,12 +601,34 @@ void IntelXe::vfSurvey() {
 		vfOidRegistered = true;
 	}
 	if (relay) {
-		gVfRunning = 1;   // the boot run and a sysctl write must never overlap
-		vfBringup(relay);
-		gVfRunning = 0;
+		// NOT here: vfSurvey runs inside start(), before gDev is set (see gVfBootPending). start() enters
+		// vfBootRun() on a thread call at the end of its VF path, exactly as the PF's bringUpAsync.
+		gVfBootPending = true;
+		LOG("VF survey: intelxe_vf_relay=%d - the bring-up is deferred to after start() (vfBootRun)", relay);
 	} else {
 		LOG("VF survey: intelxe_vf_relay=0 - the bring-up sysctls are registered, nothing runs at boot (sudo sysctl debug.intelxe.vf_relay=1 runs it)");
 	}
+}
+
+// Whether start() has a deferred boot-arg bring-up to enter (read once, in its VF path).
+bool vfBootPending() {
+	return gVfBootPending;
+}
+
+// The deferred boot-arg bring-up (thread call entered by start): the same guarded run the sysctl does, so
+// the boot run and a sysctl write never overlap.
+void vfBootRun() {
+	if (!gVfBootPending) return;
+	gVfBootPending = false;
+	if (gVfRunning || !gVfDev) {
+		LOG("VF bring-up (deferred from boot): skipped (%s)", gVfRunning ? "another bring-up is running" : "no VF instance");
+		return;
+	}
+	const int level = gVfRelayLevel;
+	gVfRunning = 1;
+	const int err = gVfDev->vfRun(level);
+	gVfRunning = 0;
+	LOG("VF bring-up (deferred from boot): level %d -> %d", level, err);
 }
 
 // The public entry the debug.intelxe.vf_relay handler uses (vfRelayHandler above).
