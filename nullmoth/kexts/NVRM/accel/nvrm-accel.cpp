@@ -260,6 +260,23 @@ class NVDisplayMachine : public IOAccelLegacyDisplayMachine {
     OSDeclareDefaultStructors(NVDisplayMachine)
     NM_TAHOE_FWD(NVDisplayMachine)
 public:
+    /* Defer the family's sweep: IOAccelLegacyDisplayMachine::start walks the published framebuffers in
+     * sweep order, so the firmware IONDRVFramebuffer can take pipe index 0 before our registration lands,
+     * after which our found_framebuffer is refused as already-known and the panel pipe is unusable. The
+     * first start() only registers the service; NVAccel::startDeferredDisplayMachine runs the real start
+     * after our framebuffer registration. */
+    bool fDeferred = false;
+    bool fSweepStarted = false;
+    bool start(IOPCIDevice *provider) APPLE_KEXT_OVERRIDE {
+        if (!fDeferred) {
+            fDeferred = true;
+            ALOG("DM start deferred (our registration lands first)");
+            return IOService::start(provider);
+        }
+        if (fSweepStarted) return true;
+        fSweepStarted = true;
+        return IOAccelLegacyDisplayMachine::start(provider);
+    }
     bool displayModeWillChange() APPLE_KEXT_OVERRIDE { ALOG("DM displayModeWillChange"); return true; }
     bool displayModeDidChange() APPLE_KEXT_OVERRIDE {
         ALOG("DM displayModeDidChange -> true");
@@ -438,6 +455,13 @@ public:
         ALOG("registerService() (%s) -- Metal can now find MetalPluginName=NVMTLDriver", why);
     }
     void autoNote(const char *what) { setProperty("NMXAutoArm", what); ALOG("auto-arm: %s", what); }
+    // The second, real display-machine start, once our registration has landed (see NVDisplayMachine).
+    void startDeferredDisplayMachine() {
+        if (fDM && fDM->fDeferred && !fDM->fSweepStarted) {
+            ALOG("starting the deferred display machine after our registration");
+            fDM->start(fPCI);
+        }
+    }
 #ifdef NMX_NOMETAL_FALLBACK
     // macOS 26 black screen with a cursor (upstream c4f7e79 "a GPU with no Metal accelerator does not own the desktop",
     // adapted). The plugin gives WindowServer the B580 only while the arm is pending or done (nvmtl_accel_armed). When the
@@ -1026,6 +1050,7 @@ public:
         if (fRegLock) IOLockLock(fRegLock);
         registerFramebufferLocked(how);
         if (fRegLock) IOLockUnlock(fRegLock);
+        startDeferredDisplayMachine();   // outside fRegLock, after our registration (see NVDisplayMachine)
     }
     bool registerFramebufferLocked(int how) {
         if (!fDM) { ALOG("registerFramebuffer(%d): no display machine", how); return false; }
@@ -5564,6 +5589,7 @@ static void nmxAutoArm(NVAccel *a)
     snprintf(m, sizeof m, "armed: pipe, transactions, async %d, flip %d, guard %s%s", gSurfGpuOn, gNmxFlip,
              gr == kIOReturnSuccess ? "accel" : "not told", safe ? ", SAFE settings (boot guard)" : "");
     a->autoNote(m);
+    a->startDeferredDisplayMachine();   // our registration has landed: run the family's sweep now
     a->registerOnce("armed");
     // a head that published while the arm ran (after its registration walk) is registered now (knob on; else nothing)
     if (gNmxHeads) a->headsKick("after the boot arm", 2000);
