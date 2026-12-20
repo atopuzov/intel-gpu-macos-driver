@@ -610,9 +610,10 @@ struct XeQueue {
 	// gSchedLock: ring tail (bytes), last seqno handed out to a fence, last seqno written to the ring, ring tail after
 	// each job (seqno % 256) for ring space, the job FIFO and the scheduler list link.
 	uint32_t tail, seqno, submitted;
-	uint64_t lastBatch;         // the batch address of the last job emitted (the CAT dump walks it when the engine is already reset)
+	uint64_t lastBatch;         // the batch address of the last job emitted (fallback for the CAT dump)
+	uint64_t jobBatch[256];     // per seqno (seq % 256): that job's batch address - the CAT dump walks the oldest unfinished
 	uint32_t flushedGen;        // vm->ptGen this queue's last TLB-invalidating job saw (xe_exec_queue tlb_flush_seqno)
-	uint32_t ringPos[256];
+	uint32_t ringPos[256];      // ring tail after each job (seq % 256), to locate a job's ring commands for the dump
 	XeJob *jobHead, *jobTail;
 	uint32_t jobCount;          // jobs in jobHead's FIFO (xe's job_cnt counts the running ones too)
 	XeQueue *schedNext;
@@ -2004,8 +2005,12 @@ void IntelXe::gucOptInFeatures() {
 		auto *klv = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(miscMem->getBytesNoCopy()) + kOptInKlvOff);
 		klv[0] = 0x4001u << 16;   // PREP_GUC_KLV_TAG(OPT_IN_FEATURE_EXT_CAT_ERR_TYPE): key 31:16, length 0
 		flushRange(const_cast<uint32_t *>(klv), 4);
-		uint32_t o[4] = {0x550e, miscG + kOptInKlvOff, 0, 1};
-		ctSend(o, 4, 0, true);
+		// The GuC sees absolute GGTT addresses: on a VF the fixed slots are relative to the PF's GGTT window
+		// (gGgttBase = vfGgttStart), as ctSetup's CTB KLVs add it too.
+		const uint32_t addr = miscG + kOptInKlvOff + gGgttBase;
+		uint32_t o[4] = {0x550e, addr, 0, 1};
+		const int err = ctSend(o, 4, 0, true);
+		LOG("opt-in features: CAT error type KLV 0x4001 at 0x%x -> ctSend %d", addr, err);
 	}
 }
 void IntelXe::schedPolicyInit() {
@@ -4732,6 +4737,7 @@ static bool queueEmitEx(XeQueue *q, uint64_t batch, const uint32_t *inl, uint32_
 	const uint32_t gen = q->vm->ptGen;
 	const bool flush = tlbFlushDue(q, gen);
 	q->lastBatch = batch;   // for the CAT dump: by the time it runs the engine may be reset and its registers cleared
+	q->jobBatch[seq % 256] = batch;   // the oldest unfinished job's batch, not just the newest submission's
 	const uint32_t n = jobDwords(q, batch, inl, nInl, seq, flush, dw, uf, tlbWait);
 	if (!ringRoom(q, n)) return false;
 	if (!gDirect || !dsEnter(q, dw, n, seq, nInl)) ringWrite(q, dw, n, seq);
@@ -5559,9 +5565,9 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 			acthdVa = (uint64_t)gDev->mmioRead(b + 0x5c) << 32 | gDev->mmioRead(b + 0x74);
 		}
 	}
-	if (!walked && fq && !isBindQ(fq) && fq->lastBatch) {   // engine registers already reset: the driver's record
-		walked = true;
-		bbVa = fq->lastBatch;
+	if (!walked && fq && !isBindQ(fq)) {   // engine registers already reset: the driver's record
+		const uint64_t hb = fq->jobBatch[(seqnoOf(fq->slot) + 1) & 255];
+		if (hb || fq->lastBatch) { walked = true; bbVa = hb ? hb : fq->lastBatch; }
 	}
 	gDev->fwOn(false);
 	uint32_t n = 0;
@@ -5644,9 +5650,35 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 		if (haveDma)
 			g2hLog("  bb: bo device address 0x%llx at offset 0x%llx (run 0x%llx): %s\n", dma, boOff, run,
 				dma == leaf ? "the page table holds it" : "the page table does NOT hold it");
-		if (hit && hit->bo && hit->bo->sys && boOff + 6 * 4 <= hit->bo->size) {
+		if (hit && hit->bo && hit->bo->sys && boOff + 4 <= hit->bo->size) {
+			uint32_t words = 32;   // 128 bytes of the hung batch: enough to see the prologue and its jump target
+			if (hit->bo->size - boOff < (uint64_t)words * 4) words = (uint32_t)((hit->bo->size - boOff) / 4);
 			auto *w = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(hit->bo->sys->getBytesNoCopy()) + boOff);
-			g2hLog("  bb: contents %08x %08x %08x %08x %08x %08x\n", w[0], w[1], w[2], w[3], w[4], w[5]);
+			for (uint32_t i = 0; i < words; i += 8) {
+				char line[160];
+				int k = snprintf(line, sizeof line, "  bb+0x%02x:", i * 4);
+				for (uint32_t j = 0; j < 8 && i + j < words; j++)
+					k += snprintf(line + k, sizeof line - (size_t)k, " %08x", w[i + j]);
+				g2hLog("%s\n", line);
+			}
+		}
+		// The oldest unfinished job's ring commands (jobPre: PIPE_CONTROL, the CS_CHICKEN1 LRI, the start seqno store,
+		// and the MI_BATCH_BUFFER_START to its batch): where the stream was handed to the batch that hung.
+		if (q->lrcCpu) {
+			const uint32_t job = seqnoOf(q->slot) + 1;
+			const uint32_t rs = q->ringPos[(job - 1) & 255], re = q->ringPos[job & 255];
+			uint32_t len = re >= rs ? re - rs : ringSize - rs + re;
+			if (len > ringSize) len = ringSize;
+			if (len > 160) len = 160;
+			const uint32_t *ring = reinterpret_cast<const uint32_t *>(q->lrcCpu);
+			g2hLog("  ring (seq %u at +0x%x, %u dwords):\n", job, rs, len / 4);
+			for (uint32_t i = 0; i < len / 4; i += 8) {
+				char line[160];
+				int k = snprintf(line, sizeof line, "  ring+0x%02x:", rs + i * 4);
+				for (uint32_t j = 0; j < 8 && i + j < len / 4; j++)
+					k += snprintf(line + k, sizeof line - (size_t)k, " %08x", ring[(rs / 4 + i + j) & (ringSize / 4 - 1)]);
+				g2hLog("%s\n", line);
+			}
 		}
 	}
 	ptVerifyDump(fq->vm);
