@@ -5849,6 +5849,53 @@ int xeDumpLastBatches(char *b, size_t len) {
 	return (int)o.n;
 }
 
+// debug.intelxe.peekva (root): read n bytes of a live user queue's VM at a VA (binding lookup + BO contents, sys BOs
+// only) into a hex dump - binding tables, surface states, push-constant blocks, shader code.
+int xePeekVa(char *b, size_t len, uint64_t va, uint32_t nbytes) {
+	LastBatchBuf o = { b, len, 0 };
+	b[0] = 0;
+	if (!gDev) { lbAppend(&o, "no device\n"); return (int)o.n; }
+	if (nbytes > 4096) nbytes = 4096;
+	IOLockLock(gSchedLock);
+	const XeBinding *hit = nullptr;
+	XeVm *vm = nullptr;
+	for (uint32_t g = kMaxGucIds; g-- > 0 && !hit;) {
+		XeQueue *q = gQueueByGuc[0][g];
+		if (!q || isBindQ(q) || q->kernel || q->closed || !q->vm) continue;
+		for (uint32_t i = 0; i < q->vm->nBinds; i++) {
+			const XeBinding &bd = q->vm->binds[i];
+			if (va >= bd.addr && va < bd.addr + bd.range) { hit = &bd; vm = q->vm; break; }
+		}
+	}
+	if (!hit) {
+		lbAppend(&o, "0x%llx: no binding in a live user VM\n", (unsigned long long)va);
+		IOLockUnlock(gSchedLock);
+		return (int)o.n;
+	}
+	const uint64_t boOff = hit->off + (va - hit->addr);
+	uint64_t avail = hit->addr + hit->range - va;
+	if (hit->bo) {
+		const uint64_t boAvail = hit->bo->size > boOff ? hit->bo->size - boOff : 0;
+		if (avail > boAvail) avail = boAvail;
+	}
+	if (nbytes > avail) nbytes = (uint32_t)avail;
+	lbAppend(&o, "0x%llx: binding 0x%llx+0x%llx bo size 0x%llx off 0x%llx pat %u flags 0x%x sys %d\n", (unsigned long long)va,
+		(unsigned long long)hit->addr, (unsigned long long)hit->range, hit->bo ? (unsigned long long)hit->bo->size : 0ull,
+		(unsigned long long)boOff, hit->pat, hit->flags, hit->bo && hit->bo->sys ? 1 : 0);
+	if (hit->bo && hit->bo->sys) {
+		auto *w = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(hit->bo->sys->getBytesNoCopy()) + boOff);
+		const uint32_t words = nbytes / 4;
+		for (uint32_t i = 0; i < words; i += 8) {
+			lbAppend(&o, "  +0x%03x:", i * 4);
+			for (uint32_t j = 0; j < 8 && i + j < words; j++) lbAppend(&o, " %08x", w[i + j]);
+			lbAppend(&o, "\n");
+		}
+	}
+	(void)vm;
+	IOLockUnlock(gSchedLock);
+	return (int)o.n;
+}
+
 // rb8e: bind user fences waiting for their fence (ufAsyncAdd); the worker writes them (ufAsyncRun)
 static volatile uint32_t gUfaN;
 static void ufAsyncRun(const XeClientState *closing = nullptr);

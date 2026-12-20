@@ -416,6 +416,27 @@ static int lastBatchHandler SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, lastbatch, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, lastBatchHandler, "A",
 	"last ring/batch/binds of the live user queues (root; read captures them)")
+static char *gPeekBuf;
+static uint64_t gPeekVa; static uint32_t gPeekLen;
+static int peekVaHandler SYSCTL_HANDLER_ARGS {
+	if (req->p && proc_suser(req->p)) return EPERM;
+	if (req->newptr) {
+		char in[64];
+		if (req->newlen == 0 || req->newlen >= sizeof in) return EINVAL;
+		if (copyin(req->newptr, in, req->newlen) != 0) return EINVAL;
+		in[req->newlen] = 0;
+		unsigned long long va = 0, n = 0;
+		if (sscanf(in, "%llx %llx", &va, &n) < 1) return EINVAL;
+		gPeekVa = va; gPeekLen = (uint32_t)(n ? n : 64);
+		return 0;
+	}
+	if (!gDev) return SYSCTL_OUT(req, "no device\n", 11);
+	if (!gPeekBuf && !(gPeekBuf = static_cast<char *>(IOMalloc(65536)))) return ENOMEM;
+	const int n = xePeekVa(gPeekBuf, 65536, gPeekVa, gPeekLen);
+	return SYSCTL_OUT(req, gPeekBuf, (size_t)(n > 0 && n < 65535 ? n : 65535) + 1);
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, peekva, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, peekVaHandler, "A",
+	"read a live user VM at a VA (root): write 'HEXVA HEXLEN', read returns the hex dump")
 // catdiag: a diagnostic build. The kext's bundle version is VERSION's (build.py takes no suffix, and a kext version must
 // parse as one), so this says which build is loaded: `sysctl debug.intelxe.build`.
 static char gBuildTag[] = "rc018d: rc018c + catnight (waaudit with the CONTEXT_CONTROL fix, catdiag timeline, catpatch knobs) + gpgpu_preempt 3 (command level) by default";
@@ -1217,6 +1238,8 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_freq);
 	sysctl_register_oid(&sysctl__debug_intelxe_freq_manual);
 	sysctl_register_oid(&sysctl__debug_intelxe_g2h);
+	sysctl_register_oid(&sysctl__debug_intelxe_lastbatch);
+	sysctl_register_oid(&sysctl__debug_intelxe_peekva);
 	sysctl_register_oid(&sysctl__debug_intelxe_build);   // catdiag
 	sysctl_register_oid(&sysctl__debug_intelxe_irq);
 	sysctl_register_oid(&sysctl__debug_intelxe_video);
@@ -1467,6 +1490,8 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_video);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_irq);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_g2h);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_lastbatch);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_peekva);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_build);   // catdiag
 	sysctl_unregister_oid(&sysctl__debug_intelxe_freq_manual);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_freq);
