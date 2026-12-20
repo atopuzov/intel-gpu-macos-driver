@@ -962,6 +962,44 @@ public:
         }
     }
     unsigned registerPendingLocked(const char *why) {
+#ifdef NMX_XEGFX
+        /* Displacement before the walk, not only on publish: the arm walk can run while slot 4 still
+         * holds the firmware IONDRVFramebuffer (the panel poll had not fed fbPublished yet - observed
+         * live 2026-12-20: found_framebuffer(IONDRVFramebuffer index 4), pipe 0 bound to it, and every
+         * later panel registration refused as already-known). If the panel exists in the registry
+         * under our PCI device, displace the occupant now (same CAS/retain discipline as fbPublished,
+         * occupant retain leaked intentionally) so found_framebuffer binds pipe 0 to the panel. */
+        if (fPCI && fFBs[4] && fFBs[4]->getName() && !strcmp(fFBs[4]->getName(), "IONDRVFramebuffer")) {
+            IOService *panel = nullptr;
+            if (OSIterator *kids = fPCI->getChildIterator(gIOServicePlane)) {
+                while (IOService *c = OSDynamicCast(IOService, kids->getNextObject())) {
+                    if (OSIterator *gk = c->getChildIterator(gIOServicePlane)) {
+                        while (IOService *g = OSDynamicCast(IOService, gk->getNextObject())) {
+                            if (isIntelPanel(g)) { panel = g; panel->retain(); break; }
+                        }
+                        gk->release();
+                    }
+                    if (panel) break;
+                }
+                kids->release();
+            }
+            if (panel && panel != fFBs[4]) {
+                IOService *occupant = fFBs[4];
+                panel->retain();   // for the fFBs[4] slot
+                IOService *old4;
+                do { old4 = fFBs[4]; } while (old4 == occupant && !OSCompareAndSwapPtr(old4, panel, (void *volatile *)&fFBs[4]));
+                if (old4 == occupant) {
+                    ALOG("  %s: head 4: panel displaces %s at walk time (occupant refs leaked intentionally)", why, occupant->getName());
+                    OSBitOrAtomic(1u << 4, &gNvHeadsPublished);
+                    panel->retain();   // for the fFB slot if it pointed at the occupant
+                    IOService *oldF;
+                    do { oldF = fFB; } while (oldF == occupant && !OSCompareAndSwapPtr(oldF, panel, (void *volatile *)&fFB));
+                    if (oldF != occupant) panel->release();
+                } else panel->release();
+            }
+            if (panel) panel->release();   // our poll retain; the slots hold their own
+        }
+#endif
         unsigned added = 0;
         for (unsigned i = 0; i < kNvMaxFB; i++) {
             IOService *fb = fFBs[i];
