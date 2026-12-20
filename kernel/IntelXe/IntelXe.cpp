@@ -1159,6 +1159,8 @@ bool IntelXe::start(IOService *provider) {
 		// but the GPU is not claimed for Metal and IntelXeReady is not set until that bring-up starts the driver.
 		LOG("8086:%04x (%s): SR-IOV VF - PF-only bring-up skipped, debug.intelxe.vf_relay drives the VF path", id, plat->name);
 		setProperty("IntelXeVfDetected", kOSBooleanTrue);
+		gXePlat = plat;   // before vfSurvey: the boot-arg bring-up runs inside it and reads gXePlat (ctSetup faulted at 0x2c(%rax) with rax NULL, 3 boots 2026-12-20)
+		gXePlatId = id;
 		vfSurvey();
 	}
 	// A VF uses the PF's preloaded GuC (and has no HuC of its own): the built-in firmware images are not needed.
