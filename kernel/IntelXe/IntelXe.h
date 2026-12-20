@@ -247,6 +247,7 @@ public:
 	// send fails at once until the next CT setup, and the primary GT is reset (kick_reset)
 	volatile bool h2gDead[2] {};
 	void schedPolicyInit();   // guc_init_global_schedule_policy (xe_guc_submit_enable): after each primary GuC load
+	void gucOptInFeatures();  // xe_guc_opt_in_features_enable: OPT_IN_FEATURE_KLV (CAT error type), PF and VF
 	bool up {false};
 	uint16_t devId {0}, revId {0};
 	IOPCIDevice *pciDevice() { return pci; }

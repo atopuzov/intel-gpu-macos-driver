@@ -634,6 +634,7 @@ int IntelXe::vfGtReset() {
 	if (err) { say("GT reset (VF): CT relay handshake failed (%d)\n", err); return err; }
 	err = firstBatchSetupOnly();
 	if (err) { say("GT reset (VF): engine setup failed (%d)\n", err); return err; }
+	gucOptInFeatures();   // xe vf_uc_load_hw: after communication + connect, the CAT error type opt-in again
 	if (irqOn) irqGtEnable();
 	tlbDone = tlbSeqno;
 	xeTlbWordPublish();

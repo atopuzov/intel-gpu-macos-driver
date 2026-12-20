@@ -59,6 +59,56 @@ static const uint8_t xe2_rcs_offsets[] = {
 	0
 };
 
+// Xe_LPG (graphics 12.70-12.74, ARL/MTL): Linux xe_lrc.c mtl_rcs_offsets. The second LRI differs from Xe2's at
+// slots 0x24/0x26: Xe_LPG saves 0x28c/0x288 there (Xe2: 0x3ac CTX_TIMESTAMP_UDW / 0x108 INDIRECT_RING_STATE). Building
+// the image with the Xe2 list made Xe_LPG restore two saved values into the wrong registers on every switch.
+static const uint8_t mtl_rcs_offsets[] = {
+	LRC_NOP(1),
+	LRC_LRI(15, LRC_POSTED),
+	LRC_REG16(0x244), LRC_REG(0x034), LRC_REG(0x030), LRC_REG(0x038), LRC_REG(0x03c), LRC_REG(0x168), LRC_REG(0x140),
+	LRC_REG(0x110), LRC_REG(0x1c0), LRC_REG(0x1c4), LRC_REG(0x1c8), LRC_REG(0x180), LRC_REG16(0x2b4), LRC_REG(0x120),
+	LRC_REG(0x124),
+	LRC_NOP(1),
+	LRC_LRI(9, LRC_POSTED),
+	LRC_REG16(0x3a8), LRC_REG16(0x28c), LRC_REG16(0x288), LRC_REG16(0x284), LRC_REG16(0x280), LRC_REG16(0x27c),
+	LRC_REG16(0x278), LRC_REG16(0x274), LRC_REG16(0x270),
+	LRC_NOP(2),
+	LRC_LRI(2, LRC_POSTED),
+	LRC_REG16(0x5a8), LRC_REG16(0x5ac),
+	LRC_NOP(6),
+	LRC_LRI(1, 0),
+	LRC_REG(0x0c8),
+	0
+};
+
+// Xe_LPG copy engine: Linux xe_lrc.c gen12_xcs_offsets (13 registers in the first LRI, then 5 NOPs: no
+// PRT_BB_STATE/UDW 0x120/0x124 as Xe2's xe2_bcs_offsets has).
+static const uint8_t gen12_xcs_offsets[] = {
+	LRC_NOP(1),
+	LRC_LRI(13, LRC_POSTED),
+	LRC_REG16(0x244), LRC_REG(0x034), LRC_REG(0x030), LRC_REG(0x038), LRC_REG(0x03c), LRC_REG(0x168), LRC_REG(0x140),
+	LRC_REG(0x110), LRC_REG(0x1c0), LRC_REG(0x1c4), LRC_REG(0x1c8), LRC_REG(0x180), LRC_REG16(0x2b4),
+	LRC_NOP(5),
+	LRC_LRI(9, LRC_POSTED),
+	LRC_REG16(0x3a8), LRC_REG16(0x28c), LRC_REG16(0x288), LRC_REG16(0x284), LRC_REG16(0x280), LRC_REG16(0x27c),
+	LRC_REG16(0x278), LRC_REG16(0x274), LRC_REG16(0x270),
+	0
+};
+
+// Xe_LPG compute (graphics >= 12.55): Linux xe_lrc.c dg2_xcs_offsets.
+static const uint8_t dg2_xcs_offsets[] = {
+	LRC_NOP(1),
+	LRC_LRI(15, LRC_POSTED),
+	LRC_REG16(0x244), LRC_REG(0x034), LRC_REG(0x030), LRC_REG(0x038), LRC_REG(0x03c), LRC_REG(0x168), LRC_REG(0x140),
+	LRC_REG(0x110), LRC_REG(0x1c0), LRC_REG(0x1c4), LRC_REG(0x1c8), LRC_REG(0x180), LRC_REG16(0x2b4), LRC_REG(0x120),
+	LRC_REG(0x124),
+	LRC_NOP(1),
+	LRC_LRI(9, LRC_POSTED),
+	LRC_REG16(0x3a8), LRC_REG16(0x28c), LRC_REG16(0x288), LRC_REG16(0x284), LRC_REG16(0x280), LRC_REG16(0x27c),
+	LRC_REG16(0x278), LRC_REG16(0x274), LRC_REG16(0x270),
+	0
+};
+
 static const uint8_t xe2_xcs_offsets[] = {
 	XE2_CTX_COMMON,
 	0
@@ -79,6 +129,18 @@ static const uint8_t xe2_bcs_offsets[] = {
 	LRC_REG16(0x200), LRC_REG16(0x204),
 	0
 };
+
+// xe_lrc.c reg_offsets: the table the engine's context image layout needs (drmClass: 0 render, 1 copy, 4 compute).
+static inline const uint8_t *lrcOffsetsFor(uint16_t drmClass, uint32_t gfxVer) {
+	if (gfxVer >= 2000) {
+		if (drmClass == 0) return xe2_rcs_offsets;
+		if (drmClass == 1) return xe2_bcs_offsets;
+		return xe2_xcs_offsets;
+	}
+	if (drmClass == 0) return mtl_rcs_offsets;          // Xe_LPG 12.70-12.74 (the only <2000 platform this driver runs)
+	if (drmClass == 1) return gen12_xcs_offsets;
+	return gfxVer >= 1255 ? dg2_xcs_offsets : gen12_xcs_offsets;
+}
 
 // MI commands (instructions/xe_mi_commands.h, xe_instr_defs.h)
 #define MI_INSTR(op) ((uint32_t)(op) << 23)

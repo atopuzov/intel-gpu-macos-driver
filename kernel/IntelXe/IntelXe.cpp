@@ -3219,7 +3219,9 @@ static bool gIdledlyDone[2];
 uint32_t IntelXe::engineNonpriv(uint16_t drmClass, uint32_t *s) {
 	constexpr uint32_t RD = 1u << 28, DENY = 1u << 30, RANGE_4 = 1u;   // ACCESS_RW is 0
 	uint32_t n = 0;
-	if (drmClass == 0) {
+	if (drmClass == 0 && gXePlat->graphicsVerx100 >= 2001) {
+		// Wa_14024997852 is GRAPHICS_VERSION_RANGE(2001, 3005): these offsets are not the whitelist entries
+		// on Xe_LPG (12.70).
 		s[n++] = 0x6210;   // FF_MODE (Wa_14024997852)
 		s[n++] = 0x62a8;   // VFLSKPD (Wa_14024997852)
 	}
@@ -3249,7 +3251,9 @@ void IntelXe::engineExtras(uint32_t base, uint16_t drmClass) {
 		const uint32_t n = engineNonpriv(drmClass, s);
 		for (uint32_t i = 0; i < n; i++) wr(base + 0x4d0 + 4 * i, s[i]);
 	}
-	if (drmClass == 0) wr(base + 0xe0, (1u << 14) << 16 | 1u << 14);   // FF_SLICE_CS_CHICKEN1: FFSC_PERCTX_PREEMPT_CTRL
+	// FtrPerCtxtPreemptionGranularityControl is GRAPHICS_VERSION_RANGE(2000, ...) (xe_wa.c engine_was): not Xe_LPG.
+	if (drmClass == 0 && gXePlat->graphicsVerx100 >= 2000)
+		wr(base + 0xe0, (1u << 14) << 16 | 1u << 14);   // FF_SLICE_CS_CHICKEN1: FFSC_PERCTX_PREEMPT_CTRL
 }
 
 // xe_gt_has_discontiguous_dss_groups (xe_gt_topology.c:337): walking the DSS enabled for geometry or compute

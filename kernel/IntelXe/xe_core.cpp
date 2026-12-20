@@ -1999,7 +1999,7 @@ int gRcYield = 1;
 // scheduling. The KLV lives in the misc buffer's free page at 0x7000 (HWSPs end at 0x7000, the golden contexts start at
 // 0x8000). Primary GuC only.
 static constexpr uint32_t kOptInKlvOff = 0x7000;
-void IntelXe::schedPolicyInit() {
+void IntelXe::gucOptInFeatures() {
 	if (miscMem && xeGucSubmitVersion() >= (1u << 16 | 7u << 8)) {
 		auto *klv = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(miscMem->getBytesNoCopy()) + kOptInKlvOff);
 		klv[0] = 0x4001u << 16;   // PREP_GUC_KLV_TAG(OPT_IN_FEATURE_EXT_CAT_ERR_TYPE): key 31:16, length 0
@@ -2007,6 +2007,9 @@ void IntelXe::schedPolicyInit() {
 		uint32_t o[4] = {0x550e, miscG + kOptInKlvOff, 0, 1};
 		ctSend(o, 4, 0, true);
 	}
+}
+void IntelXe::schedPolicyInit() {
+	gucOptInFeatures();
 	if (!gRcYield) return;
 	uint32_t a[4] = {0x509, 0x1001u << 16 | 2, 80, 20};
 	ctSend(a, 4, 0, true);
@@ -2168,6 +2171,8 @@ int IntelXe::vfDeviceInit() {
 	if (!gSeqnoMem) gSeqnoMem = alloc(kSlots * kSlotBytes, false);
 	if (!gSeqnoMem || ggttMap(gSeqnoMem, seqnoG)) return ENOMEM;
 	if (scratchInit()) return ENOMEM;   // page tables in system memory: the integrated path's first real user
+	// xe vf_uc_load_hw: opt-in features (the CAT error type) after communication is up and before the default LRCs.
+	gucOptInFeatures();
 	const int gerr = recordGolden();
 	if (gIrqWanted && !irqOn && !irqInit()) say("VF device init: no MSI interrupt\n");
 	if (irqOn) irqGtEnable();
@@ -3918,8 +3923,7 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 		xeLrcFromDefault(regs);
 		gStats.lrcFromDefault++;
 	} else {
-		lrcSetOffsets(regs, eng->drmClass == 0 ? xe2_rcs_offsets : eng->drmClass == 1 ? xe2_bcs_offsets : xe2_xcs_offsets,
-			eng->base);
+		lrcSetOffsets(regs, lrcOffsetsFor(eng->drmClass, gXePlat->graphicsVerx100), eng->base);
 		regs[CTX_CONTEXT_CONTROL] = gCtxRestore ? 0x00090008u : kXeCtxCtrlEmpty;
 	}
 	regs[CTX_RING_START] = q->lrcGgtt + gGgttBase;   // absolute: the GuC reads it in the PF's GGTT space
@@ -3937,9 +3941,11 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	regs[CTX_ASID] = gAsidWrite ? vm->asid : 0;
 	uint32_t n = 0;
 	ring[n++] = MI_ARB_ON_OFF | MI_ARB_ENABLE;
-	if (eng->drmClass == 0) {
+	if (eng->drmClass == 0 && gXePlat->graphicsVerx100 >= 2000) {
 		// xe_wa.c lrc_was / xe_tuning.c lrc_tunings for graphics 20.01 render: context registers, set once in the
-		// ring (Linux records them into the default LRC with emit_wa_job).
+		// ring (Linux records them into the default LRC with emit_wa_job). These register offsets/bits are Xe2's:
+		// on an older platform (Xe_LPG 12.70, this VF) most of them do not apply - the else branch below is the
+		// Xe_LPG list (xe_wa.c lrc_was for GRAPHICS_VERSION_RANGE(1270,1274)).
 		const uint32_t lri[][2] = {
 			{0x7044, (1u << 5 | 1u << 10) * 0x10001},   // XEHP_PSS_CHICKEN FD_END_COLLECT, FLSH_IGNORES_PSD
 			{0x83a8, (1u << 13) * 0x10001},             // VF_SCRATCHPAD XE2_VFG_TED_CREDIT_INTERFACE_DISABLE
@@ -3961,6 +3967,17 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 			ring[n++] = 0x7304;                  // COMMON_SLICE_CHICKEN3
 			ring[n++] = (1u << 13) * 0x10001;    // DISABLE_STATE_CACHE_PERF_FIX (masked)
 		}
+	} else if (gXePlat->graphicsVerx100 >= 1270 && gXePlat->graphicsVerx100 < 2000) {
+		// Xe_LPG (ARL/MTL, graphics 12.70-12.74) LRC workarounds, Linux xe_wa.c lrc_was:
+		//   18019271663 GRAPHICS_VERSION_RANGE(1270,1274): CACHE_MODE_1 (0x7004) MSAA_OPTIMIZATION_REDUC_DISABLE bit 11,
+		//     masked - no engine-class rule, so every engine's LRC carries it;
+		//   14019877138 GRAPHICS_VERSION_RANGE(1270,1274), ENGINE_CLASS(RENDER): XEHP_PSS_CHICKEN (0x7044)
+		//     FD_END_COLLECT bit 5, masked (no FLSH_IGNORES_PSD: that is Xe2 2004's WA 14019988906).
+		const bool rcs = eng->drmClass == 0;
+		const uint32_t nl = rcs ? 2 : 1;
+		ring[n++] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(nl);
+		ring[n++] = 0x7004; ring[n++] = (1u << 11) * 0x10001u;
+		if (rcs) { ring[n++] = 0x7044; ring[n++] = (1u << 5) * 0x10001u; }
 	}
 	// waaudit: lrc_setup DISABLE_WMTP_ON_UNSUPPORTED_HW (xe_hw_engine.c:361-367, in the default LRC of render and
 	// compute when XEHP_FUSE4 CFEG_WMTP_DISABLE is set): CS_CHICKEN1(base) GPGPU preemption at thread-group level. Here in
