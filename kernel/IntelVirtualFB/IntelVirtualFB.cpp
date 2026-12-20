@@ -676,7 +676,30 @@ bool IntelVirtualFB::start(IOService *provider)
      * "no-shim FB so wrangler accel = NMXAccel". nmintelfb_shim=0 leaves it out for that A/B. */
     { int shim = 1; PE_parse_boot_argn("nmintelfb_shim", &shim, sizeof shim);
       if (shim) nmintelfbAttachAccelShim(this);
-      else IFBLOG("accel shim skipped by nmintelfb_shim=0 (WS should adopt NMXAccel)"); }
+      else {
+          IFBLOG("accel shim skipped by nmintelfb_shim=0 (WS should adopt NMXAccel)");
+          /* Without the shim child, IOAccelFindAccelerator(fb) finds nothing: the FB carries no
+           * IOAccelTypes (verified live 2026-12-20) and WindowServer aborts in
+           * CoreDisplay_CreateDisplayForCGXDisplayDevice while creating this display. The old stack
+           * got IOAccelTypes=.../IGPU@4/NMXAccel index 1 set on the FB by the framework's fbopen
+           * path after a manual open (virtual-panel-gl-handoff.md:33-34). Set it here, derived from
+           * our own registry path (the PCI ancestor + /NMXAccel); it resolves when NMXAccel exists. */
+          char path[512];
+          int plen = (int)sizeof(path) - 1;
+          if (getPath(path, &plen, gIOServicePlane)) {
+              path[plen >= 0 && plen < (int)sizeof(path) ? plen : (int)sizeof(path) - 1] = '\0';
+              char *cut = nullptr;
+              for (char *p = path; *p; p++)
+                  if (!strncmp(p, "/IntelVirtualFBVirtualNub", 25)) { cut = p; break; }
+              if (cut) {
+                  *cut = '\0';
+                  strlcat(path, "/NMXAccel", sizeof(path));
+                  setProperty("IOAccelTypes", path);
+                  setProperty("IOAccelIndex", (uint64_t)1, 32U);
+                  IFBLOG("accel shim skipped: FB IOAccelTypes=%s index 1 (NMXAccel)", path);
+              } else IFBLOG("accel shim skipped: own path %s has no virtual-nub component", path);
+          }
+      } }
 #endif
     /* WTL: accel registration gate - the accelerator must not deliver
      * mode changes to this framebuffer until start() has fully run
