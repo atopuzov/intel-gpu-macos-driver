@@ -18,7 +18,7 @@
 SYSCTL_DECL(_debug_intelxe);
 extern struct sysctl_oid sysctl__debug_intelxe;   // the node itself (SYSCTL_DECL only declares its children list)
 extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte_ae, sysctl__debug_intelxe_bo_map,
-	sysctl__debug_intelxe_vf_ggtt_batch,
+	sysctl__debug_intelxe_vf_ggtt_batch, sysctl__debug_intelxe_vf_engregs,
 	sysctl__debug_intelxe_pdp_raw, sysctl__debug_intelxe_ctx_mode, sysctl__debug_intelxe_pdp_mode,
 	sysctl__debug_intelxe_ctx_restore,
 	sysctl__debug_intelxe_asid_write, sysctl__debug_intelxe_force_restore, sysctl__debug_intelxe_pt_root_level,
@@ -367,7 +367,9 @@ int IntelXe::vfCtRelayHandshake() {
 	const uint32_t major = msg[3] >> 16, minor = msg[3] & 0xffff;
 	vfPfVersion = msg[3];
 	LOG("VF CT relay: VF/PF ABI %u.%u agreed", major, minor);
-	return major ? 0 : ENODATA;
+	if (!major) return ENODATA;
+	vfCtUp = true;   // xe vf_uc_load_hw: submission_state.enabled before the golden LRCs; gates VF GGTT invalidations
+	return 0;
 }
 
 // ─── The register view of a VF ────────────────────────────────────────────────────────────────────────────────
@@ -583,6 +585,7 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_pte_ae);
 		sysctl_register_oid(&sysctl__debug_intelxe_bo_map);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_batch);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_engregs);
 		sysctl_register_oid(&sysctl__debug_intelxe_pdp_raw);
 		sysctl_register_oid(&sysctl__debug_intelxe_ctx_mode);
 		sysctl_register_oid(&sysctl__debug_intelxe_pdp_mode);
@@ -624,6 +627,7 @@ void IntelXe::vfSurvey() {
 // every re-registration after a reset fails (H2G 0x4502 -> error 0x101), so the GT reset loop never recovered
 // (boot 14:47:45 on 2026-12-20). gDevLock held (gtReset, gpuResume).
 int IntelXe::vfGtReset() {
+	vfCtUp = false;   // the GuC reset drops the old CT: no invalidations until the new relay handshake
 	int err = vfGucReset();
 	if (err) { say("GT reset (VF): GuC VF reset failed (%d)\n", err); return err; }
 	uint32_t v = 0;
@@ -694,6 +698,7 @@ void vfSysctlUnregister() {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ctx_mode);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pdp_raw);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ggtt_batch);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_engregs);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pte_ae);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_bo_map);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pt_pat);

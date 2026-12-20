@@ -340,6 +340,7 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, pt_pat, CTLFLAG_RW, &gPtPat, 0, "A/B: PAT i
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pte_ae, CTLFLAG_RW, &gPteAe, 0, "A/B: 1 = every leaf PTE gets AE (device atomics) as before; 0 = without it (Linux sets it only for atomics-capable VMAs)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, bo_map, CTLFLAG_RW, &gBoMapMode, 0, "system BO CPU mappings: 0 = WB for all (old), 1 = honour cpu_caching (WC BOs write-combined, default), 2 = WC for all, 3 = uncached for all; new mappings take it");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_batch, CTLFLAG_RW, &gVfGgttBatch, 0, "A/B: the golden recording's job executes a tiny batch through the GGTT instead of a ring-only job (is the batch or the PPGTT walk what CATs?)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_engregs, CTLFLAG_RW, &gVfEngRegs, 0, "VF engine register writes: 0 = skipped as Linux xe does (default), 1 = written as before (RING_CMD_CCTL/HWSTAM/GFX_MODE/CSFE_CHICKEN1/PSMI_CTL/NONPRIV/HWS_PGA/RCU_MODE)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pdp_raw, CTLFLAG_RW, &gPdpRaw, 0, "A/B: the context's PDP0 is the raw PML4 address (as i915 writes it) instead of address|PRESENT|RW|PAT (as xe and we do)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, ctx_mode, CTLFLAG_RW, &gCtxMode, 0, "A/B: the context descriptor's addressing mode (i915: 3 = legacy 64-bit for a 4-level VM; 0 = advanced context)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pdp_mode, CTLFLAG_RW, &gPdpMode, 0, "A/B: 0 = PDP0 is the root table's address (xe, i915 4-level); 1 = PDP0..3 are the root's entries 0..3 (i915 non-4-level, with ctx_mode 1)");
@@ -1503,6 +1504,10 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_step);
 	sysctl_unregister_oid(&sysctl__debug_intelxe);
 	gDev = nullptr;
+	vfScratchDma.unmap();
+	OSSafeReleaseNULL(vfScratchMem);
+	vfScratchPte = 0;
+	vfCtUp = false;
 	OSSafeReleaseNULL(sysPage);
 	OSSafeReleaseNULL(lrc1Mem);
 	OSSafeReleaseNULL(lrcMem);
@@ -2152,14 +2157,12 @@ int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, 
 	}
 	IOLockUnlock(gGgttLock);
 	if (err) return err;
-	(void)gsm[(ggtt >> 12)];
-	// A VF has no MMIO TLB invalidation register to write (i915's gen12vf_ggtt_invalidate only ever uses the GuC);
-	// the PF's GuC applied the PTE on its side, and once our CT is up xeGgttInvalidate takes the GuC path.
-	if (gIsVf) {
-		if (inval) *inval = 0;
-		return 0;
-	}
-	// rb8d: xe_ggtt.c xe_ggtt_insert_bo of an XE_BO_FLAG_GGTT_INVALIDATE BO (an LRC, the CT) invalidates and waits
+	if (gIsVf) (void)rd(0x1901f8);   // VF_CAP_REG read barrier as xe_ggtt_invalidate does
+	else (void)gsm[(ggtt >> 12)];
+	// rb8d: xe_ggtt.c xe_ggtt_insert_bo of an XE_BO_FLAG_GGTT_INVALIDATE BO (an LRC, the CT) invalidates and waits.
+	// On a VF this is the GuC action over the CT relay (gen12vf_ggtt_invalidate, only while the GuC is ready; a VF
+	// has no MMIO invalidation register). Linux i915 calls ggtt->invalidate(ggtt) after every relayed PTE update;
+	// without it a reused LRC slot could hit a stale GGTT TLB translation.
 	const uint32_t seq = xeGgttInvalidate(gt);
 	if (inval) *inval = seq;
 	else xeGgttInvalWait(seq);
@@ -2203,10 +2206,35 @@ int IntelXe::ggttMapVram(uint64_t dpa, uint32_t len, uint32_t ggtt, uint32_t gt,
 	const uint64_t pat = uc ? 3ull << 52 : 1ull << 53;
 	volatile uint8_t *regs = reinterpret_cast<volatile uint8_t *>(bar0->getVirtualAddress());
 	volatile uint64_t *gsm = reinterpret_cast<volatile uint64_t *>(regs + 0x800000);
-	for (uint32_t off = 0; off < len; off += 4096) ggttPteWrite(regs, ggtt + off, (dpa + off) | 1 | 2 | pat);
+	int err = 0;
+	for (uint32_t off = 0; off < len; off += 4096) {
+		const uint64_t pte = (dpa + off) | 1 | 2 | pat;
+		if (gIsVf) {
+			// A VF writes its GGTT PTEs through the PF relay (Wa_22018453856); the PF writes them in its GSM.
+			if (!vfPfVersion) {
+				LOG("VF: GGTT PTE write at 0x%x before any PF relay handshake, refused", ggtt + off);
+				err = ENODEV;
+				break;
+			}
+			if ((err = vfRelayGgttUpdate(ggtt + off, pte))) break;
+		} else {
+			ggttPteWrite(regs, ggtt + off, pte);
+		}
+	}
 	IOLockUnlock(gGgttLock);
-	(void)gsm[(ggtt >> 12)];
-	// rb8d: xe_ggtt.c xe_ggtt_insert_bo of an XE_BO_FLAG_GGTT_INVALIDATE BO (an LRC, the CT) invalidates and waits
+	if (err) {
+		if (gGgttLock) {
+			IOLockLock(gGgttLock);
+			if (r < gGgttRecN && gGgttRec[r].ggtt == ggtt && gGgttRec[r].gt == gt && !gGgttRec[r].mem)
+				gGgttRec[r] = gGgttRec[--gGgttRecN];
+			IOLockUnlock(gGgttLock);
+		}
+		return err;
+	}
+	if (gIsVf) (void)rd(0x1901f8);   // VF_CAP_REG read barrier as xe_ggtt_invalidate does
+	else (void)gsm[(ggtt >> 12)];
+	// rb8d: xe_ggtt.c xe_ggtt_insert_bo of an XE_BO_FLAG_GGTT_INVALIDATE BO (an LRC, the CT) invalidates and waits.
+	// On a VF, the GuC action over the CT relay once the handshake is done.
 	const uint32_t seq = xeGgttInvalidate(gt);
 	if (inval) *inval = seq;
 	else xeGgttInvalWait(seq);
@@ -2232,9 +2260,35 @@ void IntelXe::ggttInvalidate(uint32_t gt) {
 void IntelXe::ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt) {
 	volatile uint8_t *regs = reinterpret_cast<volatile uint8_t *>(bar0->getVirtualAddress());
 	volatile uint64_t *gsm = reinterpret_cast<volatile uint64_t *>(regs + 0x800000);
-	for (uint32_t off = 0; off < len; off += 4096) ggttPteWrite(regs, ggtt + off, 0);
-	(void)gsm[ggtt >> 12];
-	xeGgttInvalWait(xeGgttInvalidate(gt));
+	if (gIsVf) {
+		// A VF cannot write the GSM directly: its PTEs go through the PF relay. A cleared PTE must stay present and
+		// point at a zero scratch page (Linux i915 VF's vm->scratch[0]->encode, xe ggtt->scratch); writing 0 would
+		// map physical address 0 present. Allocated lazily on the first clear.
+		int err = 0;
+		IOLockLock(gGgttLock);
+		if (!vfScratchPte) {
+			if (!vfScratchMem) vfScratchMem = alloc(0x1000, false);
+			uint64_t pa = 0, run = 0;
+			if (vfScratchMem && (vfScratchDma.n || vfScratchDma.map(vfScratchMem)) && vfScratchDma.lookup(0, &pa, &run) && run >= 4096)
+				vfScratchPte = pa | 1 | (1ull << 53);   // PRESENT | PAT 2 (WB), as ggttMap's system pages
+			else
+				say("VF ggttClear: no scratch page, PTEs at 0x%x left as they are\n", ggtt);
+		}
+		if (!vfScratchPte) err = ENOMEM;
+		else if (!vfPfVersion) {
+			LOG("VF: GGTT clear at 0x%x before any PF relay handshake, refused", ggtt);
+			err = ENODEV;
+		} else {
+			for (uint32_t off = 0; off < len && !err; off += 4096) err = vfRelayGgttUpdate(ggtt + off, vfScratchPte);
+			if (err) say("VF ggttClear: relay update at 0x%x failed (%d)\n", ggtt, err);
+		}
+		IOLockUnlock(gGgttLock);
+		xeGgttInvalWait(xeGgttInvalidate(gt));
+	} else {
+		for (uint32_t off = 0; off < len; off += 4096) ggttPteWrite(regs, ggtt + off, 0);
+		(void)gsm[ggtt >> 12];
+		xeGgttInvalWait(xeGgttInvalidate(gt));
+	}
 	if (!gGgttLock) return;
 	IOLockLock(gGgttLock);
 	for (uint32_t i = 0; i < gGgttRecN; i++)
@@ -3094,6 +3148,7 @@ int IntelXe::mmioSend(const uint32_t *req, uint32_t len, uint32_t *reply, uint32
 // G2H ring 128 KB at 8 KB. Registered with HOST2GUC_SELF_CFG KLVs over MMIO, then HOST2GUC_CONTROL_CTB enable.
 
 int IntelXe::ctSetup(uint32_t gt) {
+	if (!gt) vfCtUp = false;   // until vfCtRelayHandshake succeeds on the fresh CT
 	IOBufferMemoryDescriptor *&mem = gt ? mCtMem : ctMem;
 	const uint32_t cG = gt ? mCtG : ctG;
 	// A VF's GGTT is a PF-provisioned window at vfGgttStart: the GuC sees absolute GGTT addresses in the CTB
@@ -3516,26 +3571,33 @@ int IntelXe::firstBatchSetupOnly() {
 		if (ccs & 1u << i)   // COMPUTE: Xe2 3 pages, Xe_LPG 14 as render
 			gEngines[gNumEngines++] = {4, l++, i, 4, ccsBase[i], gXePlat->graphicsVerx100 >= 2000 ? 0x3000u : 0xE000u,
 				0x3000u + i * 0x1000};
-	for (uint32_t i = 0; i < gNumEngines; i++) {
-		const XeEngine &e = gEngines[i];
-		uint32_t readMocs = e.drmClass == 4 ? 4 : 3;     // dGFX Xe2 compute reads through the WB MOCS entry
-		wr(e.base + 0xc4, 0x3f7eu << 16 | 3u << 8 | readMocs << 1);   // RING_CMD_CCTL
-		wr(e.base + 0x98, ~0u);                                       // RING_HWSTAM
-		wr(e.base + 0x29c, 8u << 16 | 8u);                            // GFX_MODE: GFX_DISABLE_LEGACY_MODE
-		// CSFE_CHICKEN1: CS_PRIORITY_MEM_READ, and Wa_16021639441 GHWSP_CSB_REPORT_DIS | PPHWSP_CSB_AND_TIMESTAMP_REPORT_DIS
-		wr(e.base + 0xd4, 0xc080u << 16 | 0xc080u);
-		wr(e.base + 0x50, 1u << 28 | 1u << 12);                        // RING_PSMI_CTL: Wa_16023105232
-		engineExtras(e.base, e.drmClass);   // rb7p: NONPRIV whitelist slots, FF_SLICE_CS_CHICKEN1 (render)
-		wr(e.base + 0x80, miscG + e.hwsp + gGgttBase);                            // RING_HWS_PGA
+	// Linux xe writes none of these on a VF: xe_reg_sr_apply_mmio returns early for a VF (live/context/default
+	// engine regs), xe_hw_engine_enable_ring is not called (RING_HWSTAM, RING_HWS_PGA, RCU_MODE), and no engine
+	// WA/tuning/PAT/MOCS is applied. The VF's engine registers are the PF's to program; debug.intelxe.vf_engregs=1
+	// restores the old writes for A/B.
+	if (!gIsVf || gVfEngRegs) {
+		for (uint32_t i = 0; i < gNumEngines; i++) {
+			const XeEngine &e = gEngines[i];
+			uint32_t readMocs = e.drmClass == 4 ? 4 : 3;     // dGFX Xe2 compute reads through the WB MOCS entry
+			wr(e.base + 0xc4, 0x3f7eu << 16 | 3u << 8 | readMocs << 1);   // RING_CMD_CCTL
+			wr(e.base + 0x98, ~0u);                                       // RING_HWSTAM
+			wr(e.base + 0x29c, 8u << 16 | 8u);                            // GFX_MODE: GFX_DISABLE_LEGACY_MODE
+			// CSFE_CHICKEN1: CS_PRIORITY_MEM_READ, and Wa_16021639441 GHWSP_CSB_REPORT_DIS | PPHWSP_CSB_AND_TIMESTAMP_REPORT_DIS
+			wr(e.base + 0xd4, 0xc080u << 16 | 0xc080u);
+			wr(e.base + 0x50, 1u << 28 | 1u << 12);                        // RING_PSMI_CTL: Wa_16023105232
+			engineExtras(e.base, e.drmClass);   // rb7p: NONPRIV whitelist slots, FF_SLICE_CS_CHICKEN1 (render)
+			wr(e.base + 0x80, miscG + e.hwsp + gGgttBase);                 // RING_HWS_PGA
+		}
+		if (ccs) wr(0x14800, 1u << 16 | 1u);                              // RCU_MODE: CCS enable
 	}
-	if (ccs) wr(0x14800, 1u << 16 | 1u);                              // RCU_MODE: CCS enable
 
 	if (gIsVf) {
 		// A VF owns only its engine registers. The GT-level workarounds/tunings, PAT/MOCS and the GuC firmware
 		// (with WOPCM, ADS and its load) belong to the PF: xe_wa's rules exclude a VF, xe_pat.c and xe_mocs.c
 		// return early for one, and xe_guc_init returns right after CT init (the GuC is preloaded; the CT is up
-		// from the VF bring-up).
-		say("VF: engine registers set; GT workarounds, PAT/MOCS and the GuC load skipped (the PF's)\n");
+		// from the VF bring-up). The engine registers themselves are skipped by default too (vf_engregs).
+		say("VF: engine registers %s; GT workarounds, PAT/MOCS and the GuC load skipped (the PF's)\n",
+			gVfEngRegs ? "set (debug.intelxe.vf_engregs)" : "skipped (debug.intelxe.vf_engregs=0)");
 		forcewake(false);   // a no-op on a VF
 		return 0;
 	}

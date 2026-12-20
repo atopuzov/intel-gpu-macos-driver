@@ -1584,10 +1584,15 @@ void *xemac_mmap(void *addr, size_t len, int prot, int flags, int fd, uint64_t o
 	IOOptionBits options = kIOMapAnywhere;
 	if (!(prot & PROT_WRITE))
 		options |= kIOMapReadOnly;
-	/* VRAM through BAR2 (the kernel sets offset bit 63): write-combined like xe's VRAM mmaps. The default cache mode
-	 * for device memory is uncached, which held CPU writes into VRAM BOs at 56 MB/s. */
-	if (offset >> 63)
+	/* Cache mode from the GEM_MMAP_OFFSET offset flags (the kext's clientMemoryForType *options are not honoured for
+	 * system-BO mappings): bit 63 = VRAM through BAR2, write-combined like xe's VRAM mmaps (the default cache mode
+	 * for device memory is uncached, which held CPU writes into VRAM BOs at 56 MB/s); bits 61/62 = system BO cache
+	 * mode, 1 = write-combined (DRM_XE_GEM_CPU_CACHING_WC / debug.intelxe.bo_map 2), 2 = uncached (bo_map 3).
+	 * The IOConnectMapMemory64 type is the low 32 bits of offset >> 12, so the flag bits never reach it. */
+	if (offset & ((1ull << 63) | (1ull << 61)))
 		options |= kIOMapWriteCombineCache;
+	else if (offset & (1ull << 62))
+		options |= kIOMapInhibitCache;
 	kern_return_t kr = IOConnectMapMemory64(file->conn, type, mach_task_self(), &at, &size, options);
 	if (kr != KERN_SUCCESS) {
 		free(m);

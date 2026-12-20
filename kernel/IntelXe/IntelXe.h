@@ -132,6 +132,15 @@ private:
 	uint32_t vfGucVersion {0}, vfPfVersion {0}, vfGmdid {0}, vfPagingEngines {0};
 	int32_t vfSchedGroups {-1};
 	uint32_t vfRelayId {0};
+	// The primary GuC's CT relay is up (vfCtRelayHandshake succeeded, cleared by every ctSetup/vfGtReset): what
+	// Linux's VF xe_uc_load_hw sets as guc->submission_state.enabled before xe_gt_record_default_lrcs, and the
+	// gate for VF GGTT TLB invalidations (xeGgttInvalidate), which the PF's GuC applies to our relayed PTEs.
+	bool vfCtUp {false};
+	// VF ggttClear: the zero scratch page every cleared GGTT PTE points at (xe_ggtt_clear's ggtt->scratch). A VF
+	// cannot write the GSM directly and a cleared PTE must stay present (0 would map physical address 0).
+	IOBufferMemoryDescriptor *vfScratchMem {nullptr};
+	DmaMap vfScratchDma;
+	uint64_t vfScratchPte {0};
 	struct VfRuntimeReg { uint32_t offset, value; };
 	VfRuntimeReg vfRuntimeRegs[16] {};
 	uint32_t vfRuntimeRegN {0};
@@ -249,6 +258,7 @@ public:
 	void schedPolicyInit();   // guc_init_global_schedule_policy (xe_guc_submit_enable): after each primary GuC load
 	void gucOptInFeatures();  // xe_guc_opt_in_features_enable: OPT_IN_FEATURE_KLV (CAT error type), PF and VF
 	bool up {false};
+	bool vfCtReady() const { return vfCtUp; }   // the VF's CT relay handshake is done (xeGgttInvalidate)
 	uint16_t devId {0}, revId {0};
 	IOPCIDevice *pciDevice() { return pci; }
 	IOMemoryMap *vramMap() { return bar2; }
@@ -391,6 +401,7 @@ extern int gGucRc, gRc6Ctl, gFwHold, gMmioAddr, gRangeInval, gHugePages, gCtxPol
 extern int gPtPat, gPteAe;   // A/B levers for the page-table encoding (xe_core.cpp)
 extern int gBoMapMode;       // debug.intelxe.bo_map: CPU cache mode of system BO user mappings (xe_core.cpp)
 extern int gVfGgttBatch;     // the golden job runs a GGTT batch instead of a ring-only job (xe_core.cpp)
+extern int gVfEngRegs;       // debug.intelxe.vf_engregs: 1 = write VF engine registers as before (default 0: skipped, as Linux xe)
 extern int gPdpRaw, gCtxMode, gPdpMode;   // context conventions to A/B: raw PDP0, addressing mode, PDP entries (xe_core.cpp)
 extern int gCtxRestore, gAsidWrite, gForceRestore, gPtRootLevel;   // more of them (xe_core.cpp)
 extern int gBatchGgtt, gPtFlush, gGoldenWaitMs, gVfRetry, gVfRetryMs;   // live levers (xe_core.cpp)

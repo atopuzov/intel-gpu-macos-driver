@@ -11,9 +11,10 @@
 //    IOCPARM_LEN bytes in and out of the caller's memory itself and returns {errno} as one scalar output.
 //    Pointers inside the structures (drm_xe_device_query.data, drm_xe_exec.syncs, ...) are user addresses of the
 //    calling task. Returns 0, or -1 with errno set, like ioctl(2).
-//  - DRM_IOCTL_XE_GEM_MMAP_OFFSET returns offset = (u64)handle << 12. xemac_mmap(addr, len, prot, flags, fd, offset)
-//    maps memory type (offset >> 12) with IOConnectMapMemory64 (kIOMapAnywhere unless MAP_FIXED, write-combined for
-//    VRAM and WC BOs as the kext reports through the map's cache mode). xemac_munmap() undoes it.
+//  - DRM_IOCTL_XE_GEM_MMAP_OFFSET returns offset = (u64)handle << 12 | cache flags: bit 63 VRAM (BAR2, write-combined),
+//    bit 61 system BO write-combined, bit 62 system BO uncached (0 cached WB). xemac_mmap(addr, len, prot, flags, fd,
+//    offset) maps memory type (uint32_t)(offset >> 12) with IOConnectMapMemory64 (kIOMapAnywhere unless MAP_FIXED,
+//    the cache mode from the offset flags). xemac_munmap() undoes it.
 //  - Absolute timeouts (drm_syncobj_wait / drm_syncobj_timeline_wait timeout_nsec, xe user-fence waits with ABSTIME)
 //    are compared with the kernel's mach_absolute_time() in nanoseconds, i.e. CLOCK_UPTIME_RAW. xemac_ioctl converts
 //    values computed from CLOCK_MONOTONIC to that clock before passing them on (INT64_MAX stays "forever", 0 = poll).

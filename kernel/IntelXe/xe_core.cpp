@@ -1753,6 +1753,9 @@ static XeEaGt gEa[2];
 static uint32_t gEaSends, gEaRefused, gEaGpmReads, gEaGpmBad;
 
 void IntelXe::engActEnable(uint32_t gt) {
+	// Linux is_engine_activity_supported() is false on an SR-IOV VF: the GuC rejects the action (0x550c), and the
+	// PF owns the engine-activity buffer. Without this every VF bring-up/reset logged a rejected H2G.
+	if (gIsVf) return;
 	const uint32_t g = gt ? 1 : 0;
 	XeEaGt &ea = gEa[g];
 	ea.on = false;
@@ -2607,11 +2610,12 @@ static void tlbStallCheck() {
 static struct { uint32_t guc, mmio, waits, timeouts, maxWaitUs; } gGgttSt;   // debug.intelxe.stats
 uint32_t xeGgttInvalidate(uint32_t gt) {
 	if (!gDev) return 0;   // set in IntelXe::start before any GGTT mapping
-	const bool viaGuc = gDev->up && gTlbLock && !gResetting && !gSuspended && !gDev->suspended && !gWedged &&
-		!gDev->h2gDead[0];
-	// A VF has no MMIO TLB invalidation register to write (i915's gen12vf_ggtt_invalidate only ever uses the GuC,
-	// and only when it is ready), and the PF applied the relayed PTE updates on its side: without a ready CT
-	// there is nothing left to do.
+	// A VF's GuC is ready once the CT relay handshake succeeded (Linux: guc->submission_state.enabled, set by
+	// vf_uc_load_hw before xe_gt_record_default_lrcs, independent of device up; a VF GT reset brings the CT and relay
+	// up again inside the reset). Without a ready CT the PF has nothing to invalidate with (i915's
+	// gen12vf_ggtt_invalidate skips a GuC that is not ready, and there is no MMIO register for a VF).
+	const bool ready = gIsVf ? gDev->vfCtReady() : (gDev->up && !gResetting);
+	const bool viaGuc = ready && gTlbLock && !gSuspended && !gDev->suspended && !gWedged && !gDev->h2gDead[0];
 	if (gIsVf && !viaGuc) return 0;
 	if (!viaGuc) {
 		gDev->ggttInvalidateMmio(gt);
@@ -3534,6 +3538,11 @@ int gBoMapMode = 1;
 // ring-only job. A CAT then says batches fail on the VF whatever the address space; a completed job says the PPGTT
 // walk is the only broken part.
 int gVfGgttBatch = 0;
+// debug.intelxe.vf_engregs: 1 = keep writing the engine registers (RING_CMD_CCTL, RING_HWSTAM, GFX_MODE,
+// CSFE_CHICKEN1, RING_PSMI_CTL, NONPRIV, RING_HWS_PGA, RCU_MODE) in firstBatchSetupOnly's VF branch. Linux xe skips
+// every one of them on a VF (xe_reg_sr_apply_mmio returns early for a VF, xe_hw_engine_enable_ring is not called,
+// no engine WA/tuning, no PAT/MOCS); the default 0 follows the oracle, 1 restores the old A/B behaviour.
+int gVfEngRegs = 0;
 // debug.intelxe.pdp_raw / ctx_mode: the context conventions, defaulted to the i915 ones - the driver that ran real
 // PPGTT on this VF (user directive 2026-12-18: review what the old driver does and implement that). PDP0 is i915's
 // raw PML4 address (`ASSIGN_CTX_PML4` writes px_dma with no flags; xe adds PRESENT|RW|PAT) and the descriptor's
@@ -10093,6 +10102,20 @@ static uint32_t boMapNew(XeClientState *c, XeBo *bo) {
 // clientMemoryForType which (kIOReturnBusy / kIOReturnBadArgument). IOConnectUnmapMemory64 asks clientMemoryForType for
 // the same type again to find the mapping it removes, so a request while a mapping of it is still there (live) is
 // answered as before: refusing it would leave that mapping in place for good. A purged BO has none (purgeBlocked).
+// CPU cache mode of a system-memory BO user mapping (see debug.intelxe.bo_map): 0 default WB, 1 write-combined,
+// 2 uncached. Shared by xeClientMemory and GEM_MMAP_OFFSET's offset flags.
+static int boSysCacheMode(const XeBo *bo) {
+	return gBoMapMode == 1 ? (bo->caching == DRM_XE_GEM_CPU_CACHING_WC ? 1 : 0)
+	     : gBoMapMode == 2 ? 1 : gBoMapMode == 3 ? 2 : 0;
+}
+// GEM_MMAP_OFFSET offset flags (xemac_mmap turns them into IOConnectMapMemory64 options; the kext's
+// clientMemoryForType *options are not honoured for system-BO mappings, the caller's options are):
+// bit 63 = VRAM BAR2 mapping (write-combined), bits 62/61 = system BO cache mode (0 WB, 1 WC, 2 uncached).
+// The type/IOConnectMapMemory64 argument is the low 32 bits of offset >> 12, so these bits never reach it.
+static constexpr uint64_t kMapOffsetWc = 1ull << 61, kMapOffsetUc = 1ull << 62, kMapOffsetVram = 1ull << 63;
+static uint64_t boMmapOffset(uint32_t handle, int cache) {
+	return ((uint64_t)handle << 12) | (cache == 1 ? kMapOffsetWc : cache == 2 ? kMapOffsetUc : 0);
+}
 static bool mapRefused(const XeBo *bo, bool live, IOReturn *why) {
 	if (!bo || !bo->purgeTrack || bo->purgeState == kMadvWillneed || live) return false;
 	*why = bo->purgeState == kMadvDontneed ? kIOReturnBusy : kIOReturnBadArgument;
@@ -10186,9 +10209,7 @@ IOMemoryDescriptor *xeClientMemory(XeClientState *c, uint32_t handle, int *cache
 	if (bo && !bo->vram && bo->sys) {
 		// a system BO: write-combined when it was created WC (Linux xe: pgprot_writecombine; its GPU PAT 1 is
 		// non-coherent), or as debug.intelxe.bo_map asks
-		const int m2 = gBoMapMode == 1 ? (bo->caching == DRM_XE_GEM_CPU_CACHING_WC ? 1 : 0)
-		             : gBoMapMode == 2 ? 1 : gBoMapMode == 3 ? 2 : 0;
-		*cache = m2;
+		*cache = boSysCacheMode(bo);
 		bo->sys->retain();
 		m = bo->sys;
 	}
@@ -12672,7 +12693,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 				if (!(bo = static_cast<XeBo *>(c->bos.get(m->handle)))) return ENOENT;
 			}
 			if (!bo->vram) {   // system memory: its own pages, one descriptor (bo->sys) for every map, found by handle
-				m->offset = (uint64_t)m->handle << 12;
+				m->offset = boMmapOffset(m->handle, boSysCacheMode(bo));
 				break;
 			}
 			// The CPU must not see the VRAM before its clear has landed (a CPU fault waits for the BO's kernel fences).
@@ -12688,7 +12709,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			// Bit 63 tells xemac_mmap to ask for a write-combined mapping: IOConnectMapMemory64's caller picks the cache
 			// mode (kIOMapUserOptionsMask covers it), and BAR2 defaults to uncached. The cookie (XeCpuMap) is bits 43:12,
 			// the IOConnectMapMemory64 type.
-			m->offset = (uint64_t)cookie << 12 | 1ull << 63;
+			m->offset = ((uint64_t)cookie << 12) | kMapOffsetVram;
 			break;
 		}
 		case DRM_IOCTL_XE_VM_CREATE: {
