@@ -919,13 +919,18 @@ public:
     void deliverModeChange() {
         if (!fDM) return;
 #ifdef NMX_XEGFX
-        // Never broadcast on the VM: display_mode_did_change walks EVERY pipe and calls into its IOFramebuffer,
-        // and the boot IONDRVFramebuffer's pipe makes IOFramebuffer::getAttributeExt null-deref (panics 15:19,
-        // 15:34, 16:53 and once more at 19:55 on the build with only the non-null-link guard - so the guard is not
-        // enough: the crash is inside the family's call for a pipe that is not ours). Nothing on the VM needs the
-        // broadcast: WindowServer enumerates the modes itself when it starts.
-        ALOG("  deliverModeChange: skipped on the VM (the family broadcast crashes on the boot framebuffer's pipe)");
-        return;
+        // Gated broadcast on the VM. The unconditional form panicked (15:19/15:34/16:53/19:55: the family's
+        // display_mode_did_change walks EVERY pipe and calls into the boot IONDRVFramebuffer, whose pipe
+        // null-derefs in IOFramebuffer::getAttributeExt). It is safe only while the DM holds no pipe but
+        // ours: our head-4 registration has landed (bit 4 piped) and the deferred sweep has NOT run yet
+        // (fSweepStarted false - the sweep is what adds the firmware pipe). onCountGrewLocked runs in
+        // exactly that window (registration, before startDeferredDisplayMachine). Outside it, skip.
+        if (!(gNvHeadsPiped & (1u << 4)) || fDM->fSweepStarted) {
+            ALOG("  deliverModeChange: skipped on the VM (head4 piped %u, sweep started %d)",
+                 (unsigned)(gNvHeadsPiped >> 4 & 1), (int)fDM->fSweepStarted);
+            return;
+        }
+        ALOG("  deliverModeChange: broadcasting on the VM with only our pipe registered");
 #endif
         uint8_t *dm = (uint8_t *)fDM;
         ALOG("  delivering display_mode_will_change/did_change (nest %u, pipes %u)",
