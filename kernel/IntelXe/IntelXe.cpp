@@ -1317,9 +1317,13 @@ bool IntelXe::start(IOService *provider) {
 		// vfSurvey() runs earlier in start(), before gDev is assigned, and the bring-up dereferences it
 		// (2026-12-20 panics: ctSetup 0x2c with gXePlat NULL, vfRegRead 0x260 with gDev NULL). guardCall is
 		// free on this path (it is the PF's -intelxe_lazy boot-guard call) and stop() cancels and frees it.
-		if (vfBootPending() && (guardCall = thread_call_allocate_with_options([](thread_call_param_t, thread_call_param_t) {
-			vfBootRun();
-		}, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE))) thread_call_enter(guardCall);
+		if (vfBootPending()) {
+			guardCall = thread_call_allocate_with_options([](thread_call_param_t, thread_call_param_t) {
+				vfBootRun();
+			}, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+			if (guardCall) thread_call_enter(guardCall);
+			else LOG("VF bring-up (deferred from boot): thread call allocation failed - NOT running");
+		}
 	} else if (!intelxeBootArg("IntelXe", "-intelxe_lazy", dummy, sizeof(dummy))) bringUpAsync();
 	else if ((guardCall = thread_call_allocate_with_options([](thread_call_param_t p0, thread_call_param_t) {
 		auto *d = static_cast<IntelXe *>(p0);   // no bring-up thread: the boot guard on its own
@@ -1363,14 +1367,17 @@ void IntelXe::stop(IOService *provider) {
 		powerNotifier->remove();
 		powerNotifier = nullptr;
 	}
+	// thread_call_free returns FALSE while the callout is still running (it may wait on gDev/bar0):
+	// cancel and retry until it is out, as IntelVirtualFB does for its VBL call (the VF bring-up runs on
+	// guardCall, so its callback can outlive the first cancel).
 	if (upCall) {
 		thread_call_cancel(upCall);
-		thread_call_free(upCall);
+		while (!thread_call_free(upCall)) { thread_call_cancel(upCall); IOSleep(5); }
 		upCall = nullptr;
 	}
 	if (guardCall) {
 		thread_call_cancel(guardCall);
-		thread_call_free(guardCall);
+		while (!thread_call_free(guardCall)) { thread_call_cancel(guardCall); IOSleep(5); }
 		guardCall = nullptr;
 	}
 	INTELXE_PM_OIDS(INTELXE_UNREG_OID)

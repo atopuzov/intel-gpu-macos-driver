@@ -2051,6 +2051,7 @@ void IntelXe::pcStart() {
 // The fuse-derived engine state and the reference clock, read once by each bring-up path (xe_gt_init_hwconfig,
 // xe_gt_clock_init): read-only register reads, so the VF runs it too (its rd() serves the PF's runtime register list).
 static void fuseInfoInit() {
+	if (!gDev) return;   // defensive: start() assigns it before the (deferred) bring-up runs
 	gWmtpFused = gDev->mmio(kXeFuse4) & kXeCfegWmtpDisable;   // catpatch (xe_gt.c has_wmtp_disabled)
 	gGeomDss = gDev->mmio(XELP_GT_GEOMETRY_DSS_ENABLE);
 	gCompDss = gDev->mmio(XEHP_GT_COMPUTE_DSS_ENABLE);
@@ -2069,6 +2070,7 @@ static void fuseInfoInit() {
 
 // The PCI identity and the system memory size: what the device query and the BO accounting answer with.
 static void deviceIdentityInit() {
+	if (!gDev) return;   // defensive: start() assigns it before the (deferred) bring-up runs
 	IOPCIDevice *p = gDev->pciDevice();
 	gDev->devId = p ? p->configRead16(kIOPCIConfigDeviceID) : 0;
 	gDev->revId = p ? p->configRead8(kIOPCIConfigRevisionID) : 0;

@@ -374,10 +374,12 @@ int IntelXe::vfCtRelayHandshake() {
 // comes from the GMD ID KLV; everything else is the MMIO read (zero on a VF for the PF-only ones). rd() routes
 // here when gIsVf, so the existing bring-up code reads correct fuses without a VF branch of its own.
 uint32_t IntelXe::vfRegRead(uint32_t off) {
-	// Defensive: rd() on a VF before start() assigned gDev/bar0 (the deferred bring-up
-	// exists so that cannot happen; this makes a future ordering mistake read as 0xffffffff
-	// instead of panicking - 2026-12-20: movl 0x260(%rdi) with rdi NULL).
-	if (!gDev || !bar0) return ~0u;
+	// Defensive: the register window must exist (vfSurvey itself reads through rd() before gDev is
+	// assigned - bar0 is mapped earlier - so this checks bar0, not gDev). Callers that reach here
+	// through gDev check it themselves (fuseInfoInit/deviceIdentityInit/vfDeviceInit), which is what
+	// makes a future ordering mistake read as 0xffffffff instead of panicking (2026-12-20:
+	// movl 0x260(%rdi) with rdi NULL).
+	if (!bar0) return ~0u;
 	for (uint32_t i = 0; i < vfRuntimeRegN; i++)
 		if (vfRuntimeRegs[i].offset == off) return vfRuntimeRegs[i].value;
 	if (off == GMD_ID && vfGmdid) return vfGmdid;
@@ -603,6 +605,7 @@ void IntelXe::vfSurvey() {
 	if (relay) {
 		// NOT here: vfSurvey runs inside start(), before gDev is set (see gVfBootPending). start() enters
 		// vfBootRun() on a thread call at the end of its VF path, exactly as the PF's bringUpAsync.
+		gVfRelayLevel = relay;   // the deferred run reads it back (the sysctl handler writes it too)
 		gVfBootPending = true;
 		LOG("VF survey: intelxe_vf_relay=%d - the bring-up is deferred to after start() (vfBootRun)", relay);
 	} else {
@@ -620,12 +623,11 @@ bool vfBootPending() {
 void vfBootRun() {
 	if (!gVfBootPending) return;
 	gVfBootPending = false;
-	if (gVfRunning || !gVfDev) {
-		LOG("VF bring-up (deferred from boot): skipped (%s)", gVfRunning ? "another bring-up is running" : "no VF instance");
-		return;
-	}
+	if (!gVfDev) { LOG("VF bring-up (deferred from boot): no VF instance"); return; }
+	// The same atomic claim the sysctl handler takes (OSCompareAndSwap, never a check-then-set): the boot
+	// run and a sysctl write must never overlap.
+	if (!OSCompareAndSwap(0, 1, &gVfRunning)) { LOG("VF bring-up (deferred from boot): another bring-up is running, skipped"); return; }
 	const int level = gVfRelayLevel;
-	gVfRunning = 1;
 	const int err = gVfDev->vfRun(level);
 	gVfRunning = 0;
 	LOG("VF bring-up (deferred from boot): level %d -> %d", level, err);
