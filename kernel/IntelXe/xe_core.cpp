@@ -5723,6 +5723,49 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 			}
 		}
 	}
+	// Full batch of the first two dumps of this boot (and the VM's bindings with the first): every instruction from
+	// the ring's batch start up to 0x2000 bytes, so the batch can be decoded and all its addresses checked against
+	// the bindings.
+	{
+		static uint32_t gFullBatchDumps;
+		static bool gBindsDumped;
+		if (bbVa && fq->vm && gFullBatchDumps < 2) {
+			const XeBinding *hb = nullptr;
+			for (uint32_t i = 0; i < fq->vm->nBinds && !hb; i++) {
+				const XeBinding &bd = fq->vm->binds[i];
+				if (bbVa >= bd.addr && bbVa < bd.addr + bd.range) hb = &bd;
+			}
+			if (hb && hb->bo && hb->bo->sys) {
+				const uint64_t boStart = hb->off + (bbVa - hb->addr);
+				uint64_t len = 0x2000;
+				if (boStart + len > hb->bo->size) len = hb->bo->size > boStart ? hb->bo->size - boStart : 0;
+				len &= ~3ull;
+				gFullBatchDumps++;
+				g2hLog("  batch full 0x%llx (binding 0x%llx+0x%llx, bo 0x%llx+0x%llx, off 0x%llx, %llu bytes, savedBB 0x%llx):\n",
+					bbVa, hb->addr, hb->range, hb->bo->dpa, hb->bo->size, boStart, len, savedBbVa);
+				auto *w = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(hb->bo->sys->getBytesNoCopy()) + boStart);
+				const uint32_t words = (uint32_t)(len / 4);
+				for (uint32_t i = 0; i < words; i += 8) {
+					char line[176];
+					int k = snprintf(line, sizeof line, "  bat+0x%03x:", i * 4);
+					for (uint32_t j = 0; j < 8 && i + j < words; j++)
+						k += snprintf(line + k, sizeof line - (size_t)k, " %08x", w[i + j]);
+					g2hLog("%s\n", line);
+				}
+			}
+			if (!gBindsDumped) {
+				gBindsDumped = true;
+				const uint32_t nb = fq->vm->nBinds < 96 ? fq->vm->nBinds : 96;
+				g2hLog("  vm binds %u:\n", fq->vm->nBinds);
+				for (uint32_t i = 0; i < nb; i++) {
+					const XeBinding &bd = fq->vm->binds[i];
+					g2hLog("  bind %2u: va 0x%llx range 0x%llx bo 0x%llx size 0x%llx off 0x%llx pat %u flags 0x%x\n", i,
+						(unsigned long long)bd.addr, (unsigned long long)bd.range, bd.bo ? (unsigned long long)bd.bo->dpa : 0ull,
+						bd.bo ? (unsigned long long)bd.bo->size : 0ull, (unsigned long long)bd.off, bd.pat, bd.flags);
+				}
+			}
+		}
+	}
 	ptVerifyDump(fq->vm);
 }
 
