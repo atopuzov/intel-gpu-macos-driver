@@ -146,6 +146,7 @@ private:
 	void vfSurvey();   // the read-only VF register survey, then vfBringup when the boot-arg asks for it (xe_vf.cpp)
 	// xe_vf.cpp: the VF bring-up (docs/design/DESIGN-vf-port.md milestone B), every step logged.
 	int vfBringup(int level);
+	int vfGtReset();      // xe_vf.cpp: the VF's GT reset (GuC VF reset + CT + engines), gtReset/gpuResume on a VF
 	int vfDeviceInit();   // xe_core.cpp: the VF's share of bringUp (memory, GGTT, interrupts)
 	uint32_t vfRegRead(uint32_t off);   // rd() on a VF: the PF's runtime value, else MMIO (xe_gt_sriov_vf_read32)
 	int vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4]);

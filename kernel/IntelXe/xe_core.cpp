@@ -5755,11 +5755,17 @@ static void zombieFree();
 // reset on its own, the unconfirmed queue is banned (the ban floor keeps its fences signaled).
 // Kernel queues are never banned: a clear that did not run must not read as done.
 static void watchRun(thread_call_param_t, thread_call_param_t) {
-	const uint64_t now = nowNs(), limitMs = gJobTimeoutMs > 0 ? (uint64_t)gJobTimeoutMs : 0, limit = limitMs * 1000000ull;
+	const uint64_t limitMs = gJobTimeoutMs > 0 ? (uint64_t)gJobTimeoutMs : 0, limit = limitMs * 1000000ull;
 	bool outstanding = false, banned = false, kick = false;
 	const char *reset = gResetReq ? gResetWhy : nullptr;
 	xeTlbWordPublish();   // tlbinring: backstop for a job waiting in the ring for an invalidation
 	IOLockLock(gSchedLock);
+	// Taken under gSchedLock: queueKickOff and this function both stamp tdrSince under this lock. A `now` sampled
+	// before the lock let a queue kicked off in between look like it had been waiting 2^64 - dt ns (the
+	// "18446744073656 ms" in the 2026-12-20 log), which tripped the 5 s disable timeout and reset the GT at once.
+	const uint64_t now = nowNs();
+	// A queue timestamp that is ahead of `now` reads as 0, never as an underflowed age.
+	auto ageMs = [&](uint64_t since) -> uint64_t { return since <= now ? (now - since) / 1000000 : 0; };
 	gWatchArmed = false;
 	for (uint32_t g = 0; g < 2 && !reset && !gResetting; g++)
 		for (uint32_t i = 0; i < kMaxGucIds; i++) {
@@ -5804,12 +5810,12 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 						}
 					} else {   // tdr 2: off the engine, so its fences may signal now
 						g2hLog("queue guc_id %u%s (class %u) off the engine after %llu ms: banned%s\n", q->gucId,
-							g ? " media" : "", q->cls, (now - q->tdrSince) / 1000000, queueWhere(q, wh, sizeof(wh)));
+							g ? " media" : "", q->cls, ageMs(q->tdrSince), queueWhere(q, wh, sizeof(wh)));
 						queueBan(q);
 						banned = true;
 					}
 					q->tdr = 0;
-				} else if (now - q->tdrSince > 5000000000ull) {
+				} else if (ageMs(q->tdrSince) > 5000) {
 					if (g) {
 						g2hLog("queue guc_id %u media: schedule disable not confirmed in 5 s: banned (no media GT reset)%s\n",
 							q->gucId, queueWhere(q, wh, sizeof(wh)));
@@ -5821,7 +5827,7 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 						reset = "schedule disable not confirmed";
 						// catdiag: which queue, and the GuC scheduling messages around its error
 						g2hLog("queue guc_id %u (%s, class %u): schedule disable not confirmed in %llu ms (guc 0x%x%s): GT reset\n",
-							q->gucId, q->kernel ? "kernel" : q->name, q->cls, (now - q->tdrSince) / 1000000,
+							q->gucId, q->kernel ? "kernel" : q->name, q->cls, ageMs(q->tdrSince),
 							gGucState[g][q->gucId], q->schedOffSent ? ", disable sent" : ", disable NOT sent");
 						diagTimeline(q, "schedule disable not confirmed", true);
 					}

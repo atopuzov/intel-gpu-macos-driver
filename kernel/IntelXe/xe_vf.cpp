@@ -613,6 +613,35 @@ void IntelXe::vfSurvey() {
 	}
 }
 
+// A GT reset on a VF (xe_gt.c do_gt_reset + do_gt_restart under IS_SRIOV_VF): GDRST is PF-only and writes to it are
+// dropped by the VF MMIO gate, so the reset goes through the PF's GuC: xe_gt_sriov_vf_reset -> VF2GUC_VF_RESET
+// (vf_reset_guc_state), then the restart = vf_gt_restart -> xe_uc_sanitize_reset (xe_guc_reset on a VF ->
+// xe_gt_sriov_vf_bootstrap: VF reset + version handshake), xe_guc_enable_communication (the CT self-config and enable)
+// and xe_gt_sriov_vf_connect (the VF/PF relay handshake over the fresh CT). The VF-owned engine registers are written
+// again as in firstBatchSetupOnly's VF branch. Without the VF reset the GuC keeps the old contexts registered and
+// every re-registration after a reset fails (H2G 0x4502 -> error 0x101), so the GT reset loop never recovered
+// (boot 14:47:45 on 2026-12-20). gDevLock held (gtReset, gpuResume).
+int IntelXe::vfGtReset() {
+	int err = vfGucReset();
+	if (err) { say("GT reset (VF): GuC VF reset failed (%d)\n", err); return err; }
+	uint32_t v = 0;
+	err = vfGucMatchVersion(&v);
+	if (err) { say("GT reset (VF): GuC version match failed (%d)\n", err); return err; }
+	vfGucVersion = v;
+	err = ctSetup(0);
+	if (err) { say("GT reset (VF): CT setup failed (%d)\n", err); return err; }
+	err = vfCtRelayHandshake();
+	if (err) { say("GT reset (VF): CT relay handshake failed (%d)\n", err); return err; }
+	err = firstBatchSetupOnly();
+	if (err) { say("GT reset (VF): engine setup failed (%d)\n", err); return err; }
+	if (irqOn) irqGtEnable();
+	tlbDone = tlbSeqno;
+	xeTlbWordPublish();
+	say("GT reset (VF): done (GuC VF reset, version %u.%u.%u.%u, CT relay and engines up)\n", v >> 24, (v >> 16) & 0xff,
+		(v >> 8) & 0xff, v & 0xff);
+	return 0;
+}
+
 // Whether start() has a deferred boot-arg bring-up to enter (read once, in its VF path).
 bool vfBootPending() {
 	return gVfBootPending;

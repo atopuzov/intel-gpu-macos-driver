@@ -2438,6 +2438,7 @@ void IntelXe::bringUpAsync() {
 // the contexts afterwards. gDevLock.
 int IntelXe::gtReset() {
 	if (!up || !mapBar0()) return ENXIO;
+	if (gIsVf) return vfGtReset();   // PF-only GDRST is dropped on a VF: xe_gt_sriov_vf_reset + vf_gt_restart (xe_vf.cpp)
 	if (!forcewake(true)) return ETIMEDOUT;
 	// rb7: the LRCs live in VRAM, written by the CPU through BAR2, which lands in the GPU's L2 (Wa_16023588340): write it
 	// back before the full reset, so no ring or context field the next registration needs can stay behind in it.
@@ -2579,6 +2580,14 @@ void IntelXe::forcewakeRestore() {
 // the GuC loaded as at bring-up (WOPCM is programmed again if it lost its lock), SLPC and GuC RC, interrupts. The
 // caller (xeResume) rewrites the page tables, registers the queues again and restores the VRAM. gDevLock.
 int IntelXe::gpuResume() {
+	if (gIsVf) {
+		// A VF has no pcode mailbox, ReBAR controls or forcewake of its own: the resume is the VF restart path (GuC VF
+		// reset, version match, CT self-config/enable, relay handshake, engines) exactly as after a GT reset.
+		if (!mapBar0()) return ENXIO;
+		const int verr = vfGtReset();
+		if (!verr) suspended = false;
+		return verr;
+	}
 	if (rebarOff && rebarN) {
 		bool changed = false;
 		for (uint32_t i = 0; i < rebarN && i < 6; i++)

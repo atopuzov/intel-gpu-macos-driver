@@ -142,8 +142,11 @@ def main():
  if a.only in (None,'IntelXeFB'):
   # IOPropertyMatch IntelXeReady: on macOS 26 the card can drop off the bus in the first seconds of boot; IntelXe.kext sets
   # IntelXeReady on the PCI device and re-registers it once bring-up succeeded, so the framebuffer matches only then.
+  # IOPCIMatch comes from kext()'s default (the four supported cards plus the VF 0x7d67), not the personality dict:
+  # kext() passes IOPCIMatch explicitly, so listing it in the dict as well was a TypeError ('got multiple values
+  # for keyword argument IOPCIMatch') that aborted every full build after IntelXe.kext had been written.
   kext('IntelXeFB','io.github.yusufklncc.IntelXeFB',[FBDIR/'IntelXeFB.cpp',FBDIR/'IntelXeLink.cpp',FBDIR/'IntelXeEdid.cpp'],fblibs,
-   dict(IOProbeScore=60000,IOMatchCategory='IOFramebuffer',IOPCIMatch='0xe20b8086 0xe20c8086 0xe2118086 0xe2128086',
+   dict(IOProbeScore=60000,IOMatchCategory='IOFramebuffer',
     IOPropertyMatch=dict(IntelXeReady=True)),ioclass='IntelXeFramebuffer',
    opt=['-O0'] if a.debug else ['-O2','-Wframe-larger-than=3072'])
   # /Library/Extensions: install.sh refuses an unsigned binary, so the kext is signed ad hoc here (IntelXe.kext stays

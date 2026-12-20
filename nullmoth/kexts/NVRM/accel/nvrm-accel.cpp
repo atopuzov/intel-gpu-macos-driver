@@ -4329,7 +4329,7 @@ static volatile unsigned char *nvAccelResCpu(IOAccelResource2 *res, unsigned *w,
 static unsigned nvCopyRectsLogged = 0;
 bool nvAccelCopyRects(IOAccelResource2 *dst, IOAccelResource2 *src, const void *rects, unsigned n)
 {
-    unsigned dw, dh, dp, sw, sh, sp;
+    unsigned dw = 0, dh = 0, dp = 0, sw = 0, sh = 0, sp = 0;
     volatile unsigned char *d = dst ? nvAccelResCpu(dst, &dw, &dh, &dp) : nullptr;
     volatile unsigned char *s = src ? nvAccelResCpu(src, &sw, &sh, &sp) : nullptr;
     if (!d || !s || !rects || dp < 4 || sp < 4) {
