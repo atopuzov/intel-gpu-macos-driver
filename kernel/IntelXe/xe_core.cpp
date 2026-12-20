@@ -5541,7 +5541,7 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 		return;
 	}
 	bool walked = false;
-	uint64_t bbVa = 0, acthdVa = 0;
+	uint64_t bbVa = 0, acthdVa = 0, savedBbVa = 0;
 	const uint32_t f = gDev->mmioRead(0xcec4), d0 = gDev->mmioRead(0xceb8), d1 = gDev->mmioRead(0xcebc);
 	// uptrdiag v4 (9523feb), ported for catdiag: XEHP_RING_FAULT_REG bit 0 is its valid bit; the TLB data registers belong
 	// to a fault only while it is set (i915's gen8_check_faults reads them only then; Linux xe does not read them at all).
@@ -5604,6 +5604,7 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 		// The saved context image's ring and batch state (CPU-readable even when the VF cannot read engine MMIO): ring
 		// head/tail and the batch address/state the context last saved - how far the hung job got.
 		const uint64_t savedBb = (uint64_t)regs[CTX_BB_ADDR_UDW] << 32 | regs[CTX_BB_ADDR];
+		savedBbVa = savedBb;
 		g2hLog("  ctx saved: ring head 0x%x tail 0x%x; bbaddr 0x%llx bbstate 0x%x\n", regs[CTX_RING_HEAD],
 			regs[CTX_RING_TAIL], savedBb, regs[CTX_BB_STATE]);
 	}
@@ -5691,6 +5692,34 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 				for (uint32_t j = 0; j < 8 && i + j < len / 4; j++)
 					k += snprintf(line + k, sizeof line - (size_t)k, " %08x", ring[(rs / 4 + i + j) & (ringSize / 4 - 1)]);
 				g2hLog("%s\n", line);
+			}
+		}
+	}
+	// The saved RING_BBADDR is the instruction pointer within the batch the context was executing: read 0x20 bytes
+	// before and 0x40 after it (from the batch's BO, system memory) to name the hung instruction.
+	if (savedBbVa) {
+		const XeBinding *hb = nullptr;
+		for (uint32_t i = 0; i < fq->vm->nBinds && !hb; i++) {
+			const XeBinding &bd = fq->vm->binds[i];
+			if (savedBbVa >= bd.addr && savedBbVa < bd.addr + bd.range) hb = &bd;
+		}
+		if (hb && hb->bo && hb->bo->sys) {
+			const uint64_t hbo = hb->off + (savedBbVa - hb->addr);   // offset of the hung IP within the BO
+			if (hbo < hb->bo->size) {
+				const uint64_t start = hbo >= 0x40 ? (hbo - 0x40) & ~3ull : 0;
+				uint64_t end = (hbo + 0x80) & ~3ull;
+				if (end > hb->bo->size) end = hb->bo->size;
+				g2hLog("  bb@hung 0x%llx (%s 0x%llx, +0x%llx):\n", savedBbVa, savedBbVa >= bbVa ? "batch" : "BO",
+					savedBbVa >= bbVa ? bbVa : hb->addr, savedBbVa >= bbVa ? savedBbVa - bbVa : savedBbVa - hb->addr);
+				auto *w = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(hb->bo->sys->getBytesNoCopy()) + start);
+				const uint32_t words = (uint32_t)((end - start) / 4);
+				for (uint32_t i = 0; i < words; i += 8) {
+					char line[176];
+					int k = snprintf(line, sizeof line, "  bb@%+lld:", (long long)(start + i * 4 - hbo));
+					for (uint32_t j = 0; j < 8 && i + j < words; j++)
+						k += snprintf(line + k, sizeof line - (size_t)k, " %08x", w[i + j]);
+					g2hLog("%s\n", line);
+				}
 			}
 		}
 	}
