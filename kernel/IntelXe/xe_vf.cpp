@@ -17,7 +17,8 @@
 // switch is a boot-arg, so "remove it and reboot" always stops this code.
 SYSCTL_DECL(_debug_intelxe);
 extern struct sysctl_oid sysctl__debug_intelxe;   // the node itself (SYSCTL_DECL only declares its children list)
-extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte_ae, sysctl__debug_intelxe_vf_ggtt_batch,
+extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte_ae, sysctl__debug_intelxe_bo_map,
+	sysctl__debug_intelxe_vf_ggtt_batch,
 	sysctl__debug_intelxe_pdp_raw, sysctl__debug_intelxe_ctx_mode, sysctl__debug_intelxe_pdp_mode,
 	sysctl__debug_intelxe_ctx_restore,
 	sysctl__debug_intelxe_asid_write, sysctl__debug_intelxe_force_restore, sysctl__debug_intelxe_pt_root_level,
@@ -580,6 +581,7 @@ void IntelXe::vfSurvey() {
 		// matrix measures the baseline four times.
 		sysctl_register_oid(&sysctl__debug_intelxe_pt_pat);
 		sysctl_register_oid(&sysctl__debug_intelxe_pte_ae);
+		sysctl_register_oid(&sysctl__debug_intelxe_bo_map);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_batch);
 		sysctl_register_oid(&sysctl__debug_intelxe_pdp_raw);
 		sysctl_register_oid(&sysctl__debug_intelxe_ctx_mode);
@@ -693,6 +695,7 @@ void vfSysctlUnregister() {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pdp_raw);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ggtt_batch);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pte_ae);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_bo_map);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pt_pat);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_relay);
 	vfOidRegistered = false;

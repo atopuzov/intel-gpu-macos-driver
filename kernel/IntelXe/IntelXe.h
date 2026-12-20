@@ -389,6 +389,7 @@ extern int gMediaSlpc;
 extern int gSlpcMin, gSlpcMax, gSlpcIgnoreEff, gSlpcStrategy, gSlpcProfile, gSlpcParamId, gSlpcParamVal;
 extern int gGucRc, gRc6Ctl, gFwHold, gMmioAddr, gRangeInval, gHugePages, gCtxPolicies, gJobTimeoutMs, gRcYield;
 extern int gPtPat, gPteAe;   // A/B levers for the page-table encoding (xe_core.cpp)
+extern int gBoMapMode;       // debug.intelxe.bo_map: CPU cache mode of system BO user mappings (xe_core.cpp)
 extern int gVfGgttBatch;     // the golden job runs a GGTT batch instead of a ring-only job (xe_core.cpp)
 extern int gPdpRaw, gCtxMode, gPdpMode;   // context conventions to A/B: raw PDP0, addressing mode, PDP entries (xe_core.cpp)
 extern int gCtxRestore, gAsidWrite, gForceRestore, gPtRootLevel;   // more of them (xe_core.cpp)

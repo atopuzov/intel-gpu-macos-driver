@@ -338,6 +338,7 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, rc_yield, CTLFLAG_RW, &gRcYield, 0, "GuC re
 SYSCTL_INT(_debug_intelxe, OID_AUTO, job_timeout_ms, CTLFLAG_RW, &gJobTimeoutMs, 0, "job watchdog: ban a queue whose oldest job has not completed for this long; 0 = off");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pt_pat, CTLFLAG_RW, &gPtPat, 0, "A/B: PAT index of page-table entries (3 = uncached as i915, 0 = WB as Linux xe); new binds and contexts take it");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pte_ae, CTLFLAG_RW, &gPteAe, 0, "A/B: 1 = every leaf PTE gets AE (device atomics) as before; 0 = without it (Linux sets it only for atomics-capable VMAs)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, bo_map, CTLFLAG_RW, &gBoMapMode, 0, "system BO CPU mappings: 0 = WB for all (old), 1 = honour cpu_caching (WC BOs write-combined, default), 2 = WC for all, 3 = uncached for all; new mappings take it");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_batch, CTLFLAG_RW, &gVfGgttBatch, 0, "A/B: the golden recording's job executes a tiny batch through the GGTT instead of a ring-only job (is the batch or the PPGTT walk what CATs?)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pdp_raw, CTLFLAG_RW, &gPdpRaw, 0, "A/B: the context's PDP0 is the raw PML4 address (as i915 writes it) instead of address|PRESENT|RW|PAT (as xe and we do)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, ctx_mode, CTLFLAG_RW, &gCtxMode, 0, "A/B: the context descriptor's addressing mode (i915: 3 = legacy 64-bit for a 4-level VM; 0 = advanced context)");

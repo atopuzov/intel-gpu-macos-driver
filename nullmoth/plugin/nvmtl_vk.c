@@ -4411,7 +4411,12 @@ static int nvmtl_wit_ready(void)
     pthread_mutex_unlock(&g_keep_lock);
     return st > 0;
 }
-static uint32_t nvmtl_wit_read(uint32_t s) { return ((volatile uint32_t *)g_wit.map)[s % NVMTL_WIT_SLOTS]; }
+static uint32_t nvmtl_wit_read(uint32_t s) {
+    static int fl = -1; if (fl < 0) { const char *e = getenv("NVMTL_WIT_CLFLUSH"); fl = e && e[0] == '1'; }
+    volatile uint32_t *p = ((volatile uint32_t *)g_wit.map) + (s % NVMTL_WIT_SLOTS);
+    if (fl) { __asm__ volatile("clflush (%0)" : : "r"((void *)p) : "memory"); __asm__ volatile("mfence" : : : "memory"); }
+    return *p;
+}
 static uint32_t nvmtl_wit_record(nvk_cmdbuf *c)
 {
     /* A command buffer that ran compiled machine code is never certified for reuse: the program, its

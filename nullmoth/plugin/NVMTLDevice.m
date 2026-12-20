@@ -2280,6 +2280,18 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
         return nvmtl_fail(err, [NSString stringWithFormat:@"pipeline: vkCreateGraphicsPipelines FAILED (%@ / %@)", vf->_fname, ff->_fname]); }
     nvlog("newRenderPipelineStateWithDescriptor: -> %p (VkPipeline from %lu+%lu B of SPIR-V)",
           (__bridge void *)ps, (unsigned long)vf->_spirv.length, (unsigned long)ff->_spirv.length); nvmtl_render_keep_linked(ps, vf, ff);
+    // NVMTL_SKIP_FS=<hex>[,<hex>...] against the UNLINKED stage hashes (the trace's "vs %08x fs %08x"): the check in
+    // nvmtl_vk_pipeline_create_impl sees the varying-linked module, whose hash differs from the trace's.
+    { const char *sk = getenv("NVMTL_SKIP_FS");
+      if (sk && *sk) for (int st = 0; st < 2; st++) {
+          const NVMTLFunction *fn_ = st ? ffx : vf;
+          if (!fn_) continue;
+          NSData *d = fn_->_spirv; if (!d.length) continue;
+          uint32_t hh = 2166136261u; const uint8_t *bb = d.bytes;
+          for (NSUInteger i = 0; i < d.length; i++) { hh ^= bb[i]; hh *= 16777619u; }
+          char want[16]; snprintf(want, sizeof want, "%08x", hh);
+          if (strstr(sk, want)) { ps->_p.skip_draws = 1; nvlog("NVMTL_SKIP_FS: %s shader %s - its draws are skipped", st ? "fragment" : "vertex", want); }
+      } }
     nvmtl_pipe_keep_handles(ps, 1, d.vertexLinkedFunctions); if (!noFrag) nvmtl_pipe_keep_handles(ps, 2, d.fragmentLinkedFunctions);
     return ps; }
 

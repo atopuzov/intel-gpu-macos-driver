@@ -3520,6 +3520,15 @@ int gJobTimeoutMs = 10000;
 // the PAT index of page-table entries (i915: uncached, 3; Linux xe: WB, 0) and the leaf's AE bit (device atomics,
 // which Linux sets only for an atomics-capable VMA, not on every leaf). New binds and new page tables take them.
 int gPtPat = 3, gPteAe = 1;
+// debug.intelxe.bo_map: the CPU cache mode of system-memory BO user mappings (xeClientMemory). Linux xe maps a BO
+// created with DRM_XE_GEM_CPU_CACHING_WC write-combined (pgprot_writecombine) and a WB BO write-back; this VM's CPU
+// caches are not coherent with GPU DMA (user/tests/kernel/kxtest.c cpuSync: "on a machine whose CPU caches are not
+// coherent with it (this VM)"; the plugin's own witness test reads 0 from a GPU-written host-visible BO until the line
+// is clflushed). WAS every system BO mapped write-back whatever its cpu_caching, so ANV's command buffers, descriptor
+// and state pools (PAT 1, WC on the GPU side, no snooping: anv_device_get_pat_entry writecombining) were written into
+// CPU caches the GPU does not see. 0 = write-back for all (the old behaviour), 1 = honour cpu_caching (default),
+// 2 = write-combined for every system BO, 3 = uncached for every system BO. New mappings take it.
+int gBoMapMode = 1;
 // debug.intelxe.vf_ggtt_batch: the golden recording's job executes a tiny batch (MI_BATCH_BUFFER_END in the GGTT-mapped
 // misc page) through the GGTT - MI_BATCH_BUFFER_START without the PPGTT flag, as the ring's own jumps - instead of a
 // ring-only job. A CAT then says batches fail on the VF whatever the address space; a completed job says the PPGTT
@@ -10098,7 +10107,9 @@ static bool boMappedNow(const XeBo *bo) {   // a CPU mapping of bo is (or may st
 	return live || (bo->sys && (uint32_t)bo->sys->getRetainCount() > bo->sysRefs);
 }
 
-IOMemoryDescriptor *xeClientMemory(XeClientState *c, uint32_t handle, bool *wc, IOReturn *why) {
+// *cache: 0 = default (write-back), 1 = write-combined, 2 = uncached (IOConnectMapMemory64's cache mode, set by
+// clientMemoryForType). See debug.intelxe.bo_map (gBoMapMode) for why system BOs honour DRM_XE_GEM_CPU_CACHING_WC.
+IOMemoryDescriptor *xeClientMemory(XeClientState *c, uint32_t handle, int *cache, IOReturn *why) {
 	if (handle == kStatusPageType) return statusPage();   // INTELXE_CAP_STATUS_PAGE (the caller maps it read-only)
 	if (gSuspended) waitUntil(nullptr, INT64_MAX, kWaitKernel, [] { return !gSuspended; });
 	IOMemoryDescriptor *m = nullptr;
@@ -10116,7 +10127,7 @@ IOMemoryDescriptor *xeClientMemory(XeClientState *c, uint32_t handle, bool *wc, 
 			m = cm->md;
 			// bar_revoke: a map whose BO left the window names its new system pages (cached, as the redirect left the
 			// object): a write-combined request would change the cache mode under the existing mapping
-			*wc = !cm->bo || cm->bo->vram;
+			*cache = (!cm->bo || cm->bo->vram) ? 1 : (gBoMapMode >= 2 ? (gBoMapMode == 2 ? 1 : 2) : 0);
 			if (cm->bo) cm->bo->touchNs = nowNs();
 		}
 		IOLockUnlock(c->lock);
@@ -10166,14 +10177,18 @@ IOMemoryDescriptor *xeClientMemory(XeClientState *c, uint32_t handle, bool *wc, 
 			hm->used = true;
 			hm->md->retain();
 			m = hm->md;
-			*wc = true;
+			*cache = 1;
 		}
 		IOLockUnlock(c->lock);
 		boPut(bo);
 		return m;
 	}
 	if (bo && !bo->vram && bo->sys) {
-		*wc = false;
+		// a system BO: write-combined when it was created WC (Linux xe: pgprot_writecombine; its GPU PAT 1 is
+		// non-coherent), or as debug.intelxe.bo_map asks
+		const int m2 = gBoMapMode == 1 ? (bo->caching == DRM_XE_GEM_CPU_CACHING_WC ? 1 : 0)
+		             : gBoMapMode == 2 ? 1 : gBoMapMode == 3 ? 2 : 0;
+		*cache = m2;
 		bo->sys->retain();
 		m = bo->sys;
 	}

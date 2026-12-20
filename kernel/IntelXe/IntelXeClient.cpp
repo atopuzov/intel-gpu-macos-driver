@@ -15,7 +15,7 @@ void xeClientDestroy(XeClientState *c);
 void xeClientEnter(XeClientState *c);
 void xeClientLeave(XeClientState *c);
 int xeIoctl(XeClientState *c, uint32_t request, uint64_t arg);
-IOMemoryDescriptor *xeClientMemory(XeClientState *c, uint32_t handle, bool *wc, IOReturn *why);
+IOMemoryDescriptor *xeClientMemory(XeClientState *c, uint32_t handle, int *cache, IOReturn *why);
 int xeScanoutPin(void *task, uint64_t va, uint64_t size, uint64_t *dpa, void **pin, IntelXeDpaRun *runs = nullptr,
 	uint32_t maxRuns = 0, uint32_t *nRuns = nullptr);
 void xeScanoutUnpin(void *pin);
@@ -173,13 +173,14 @@ IOReturn IOAccelIntelXeClient::externalMethod(uint32_t selector, IOExternalMetho
 }
 
 IOReturn IOAccelIntelXeClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
-	bool wc = false;
+	int cache = 0;   // 0 default (WB), 1 write-combined, 2 uncached
 	IOReturn why = kIOReturnBadArgument;   // rb7r: kIOReturnBusy for a DONTNEED BO (xe's mmap: EBUSY)
 	XeClientState *s = enter();
-	IOMemoryDescriptor *m = s ? xeClientMemory(s, type, &wc, &why) : nullptr;
+	IOMemoryDescriptor *m = s ? xeClientMemory(s, type, &cache, &why) : nullptr;
 	if (s) xeClientLeave(s);
 	if (!m) return why;
-	if (wc) *options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+	if (cache == 2) *options = (*options & ~kIOMapCacheMask) | kIOMapInhibitCache;
+	else if (cache == 1) *options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
 	if (type == (1u << 30) - 1) *options |= kIOMapReadOnly;   // INTELXE_CAP_STATUS_PAGE: every client reads, nobody writes
 	*memory = m;
 	return kIOReturnSuccess;

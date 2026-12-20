@@ -4384,6 +4384,7 @@ __attribute__((noinline)) static void nvmtl_ps_bindfns_slow(__unsafe_unretained 
         selected=[self nvmtlSamplerPipeline];
         if (!selected) return NO;
     }
+    selected->_p.skip_draws = _ps->_p.skip_draws;   // NVMTL_SKIP_FS is decided on the base pipeline's unlinked modules; a sampler variant carries its own copy
     nvmtl_retain_resource(_cb, selected);
     if (t_pso_dump) { t_pso_dump = 0; nvmtl_pso_dump(selected, (NVMTLFunction *)_ps->_descriptor.fragmentFunction,
                                                      (NVMTLFunction *)selected->_descriptor.fragmentFunction); }
