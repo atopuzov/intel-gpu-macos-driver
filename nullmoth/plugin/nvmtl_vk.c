@@ -2673,10 +2673,13 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
 static int nvmtl_gpu_headless(void)
 {
     static int h = -1;
-    /* AMD/Intel (NMXAccel): WindowServer draws into NMXGPU's framebuffer, so this device is always an app-only GPU */
-    if (h < 0 && nvmtl_vk_vendor() != 0x10de) { h = 1; nvlog("AMD/Intel GPU: IOSurfaces are copied out to system memory"); }
+    /* AMD/Intel (NMXAccel) used to be "always an app-only GPU" (WindowServer draws into NMXGPU's
+       framebuffer) - but in a VM whose display IS this accelerator's virtual framebuffer that premise is
+       false, and copying every IOSurface out per process keeps WindowServer's frames from our scanout
+       surfaces. The kernel's answer (debug.nvaccel_headless) decides; absent, the old 1 is kept. */
     if (h < 0) { int v = 0; size_t n = sizeof v; h = sysctlbyname("debug.nvaccel_headless", &v, &n, NULL, 0) == 0 && v;
-                 if (h) nvlog("headless GPU: the display belongs to another GPU - IOSurfaces are copied out to system memory"); }
+                 if (h) nvlog("headless GPU: the display belongs to another GPU - IOSurfaces are copied out to system memory");
+                 else if (nvmtl_vk_vendor() != 0x10de) nvlog("AMD/Intel GPU: the kernel reports a display on this accelerator - IOSurfaces stay shared"); }
     return h;
 }
 /* B580 (ANV): IOSurfaces live in one VRAM backing per surface when Mesa has the entry points, implicit sync works
