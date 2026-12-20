@@ -925,9 +925,16 @@ public:
         // ours: our head-4 registration has landed (bit 4 piped) and the deferred sweep has NOT run yet
         // (fSweepStarted false - the sweep is what adds the firmware pipe). onCountGrewLocked runs in
         // exactly that window (registration, before startDeferredDisplayMachine). Outside it, skip.
-        if (!(gNvHeadsPiped & (1u << 4)) || fDM->fSweepStarted) {
-            ALOG("  deliverModeChange: skipped on the VM (head4 piped %u, sweep started %d)",
-                 (unsigned)(gNvHeadsPiped >> 4 & 1), (int)fDM->fSweepStarted);
+        /* Bit 4 alone is not proof the pipe is ours: slot 4 can hold the firmware FB when the walk
+         * runs before the panel displaces it. Require the stronger identity: exactly one DM pipe,
+         * bound to fFB, and fFB is the Intel panel. */
+        uint8_t *dm0 = (uint8_t *)fDM;
+        const uint32_t npipes = *(const volatile uint32_t *)(dm0 + 0x108);
+        void *onlyPipe = npipes == 1 ? *(void *const volatile *)(dm0 + 0x88) : nullptr;
+        IOService *pipeFB = onlyPipe ? *(IOService *const volatile *)((const uint8_t *)onlyPipe + 0x98) : nullptr;
+        if (!(gNvHeadsPiped & (1u << 4)) || fDM->fSweepStarted || npipes != 1 || pipeFB != fFB || !fFB || !isIntelPanel(fFB)) {
+            ALOG("  deliverModeChange: skipped on the VM (head4 piped %u, sweep started %d, pipes %u, pipeFB is ours %d)",
+                 (unsigned)(gNvHeadsPiped >> 4 & 1), (int)fDM->fSweepStarted, npipes, (int)(pipeFB == fFB && fFB && isIntelPanel(fFB)));
             return;
         }
         ALOG("  deliverModeChange: broadcasting on the VM with only our pipe registered");
