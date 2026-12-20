@@ -437,6 +437,7 @@ public:
     OSObject *newMemoryMap() APPLE_KEXT_OVERRIDE { NVMemoryMap *m = OSTypeAlloc(NVMemoryMap); ALOG("newMemoryMap -> %p", m); return m; }
 
     NVDisplayMachine *fDM = nullptr;
+    volatile UInt32 fDMSweepClaimed = 0;   // startDeferredDisplayMachine claims the sweep once, atomically
     IOPCIDevice *fPCI = nullptr;
     // GPU core temperature: BAR0 is mapped lazily on the first tick, never in start().
     IOMemoryMap        *fTempMap    = nullptr;
@@ -456,8 +457,10 @@ public:
     }
     void autoNote(const char *what) { setProperty("NMXAutoArm", what); ALOG("auto-arm: %s", what); }
     // The second, real display-machine start, once our registration has landed (see NVDisplayMachine).
+    // Claimed atomically: registerFramebuffer and the arm thread can race here.
     void startDeferredDisplayMachine() {
-        if (fDM && fDM->fDeferred && !fDM->fSweepStarted) {
+        if (fDM && fDM->fDeferred && !fDM->fSweepStarted && fPCI &&
+            OSCompareAndSwap(0, 1, &fDMSweepClaimed)) {
             ALOG("starting the deferred display machine after our registration");
             fDM->start(fPCI);
         }
@@ -1047,10 +1050,13 @@ public:
              "(heads published 0x%x, registered 0x%x, piped 0x%x)", gNvHeadsPublished, gNvHeadsRegistered, gNvHeadsPiped);
     }
     void registerFramebuffer(int how) {
+        bool ok = false;
         if (fRegLock) IOLockLock(fRegLock);
-        registerFramebufferLocked(how);
+        ok = registerFramebufferLocked(how);
         if (fRegLock) IOLockUnlock(fRegLock);
-        startDeferredDisplayMachine();   // outside fRegLock, after our registration (see NVDisplayMachine)
+        // Outside fRegLock, and only on a landed registration: sweeping with nothing registered
+        // consumes the once-guard and can hand pipe 0 to the firmware framebuffer.
+        if (ok) startDeferredDisplayMachine();
     }
     bool registerFramebufferLocked(int how) {
         if (!fDM) { ALOG("registerFramebuffer(%d): no display machine", how); return false; }
