@@ -5769,6 +5769,86 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 	ptVerifyDump(fq->vm);
 }
 
+// debug.intelxe.lastbatch: the last submitted job's ring commands, batch (0x2000 bytes) and the VM's bindings of each
+// live user queue - to compare a working CLI batch with a hung WindowServer batch without waiting for a timeout.
+struct LastBatchBuf { char *b; size_t len, n; };
+static void lbAppend(LastBatchBuf *o, const char *fmt, ...) __printflike(2, 3);
+static void lbAppend(LastBatchBuf *o, const char *fmt, ...) {
+	if (o->n + 1 >= o->len) return;
+	va_list ap;
+	va_start(ap, fmt);
+	const int k = vsnprintf(o->b + o->n, o->len - o->n, fmt, ap);
+	va_end(ap);
+	if (k > 0) o->n = o->n + (size_t)k < o->len - 1 ? o->n + (size_t)k : o->len - 1;
+}
+int xeDumpLastBatches(char *b, size_t len) {
+	LastBatchBuf o = { b, len, 0 };
+	b[0] = 0;
+	if (!gDev) { lbAppend(&o, "no device\n"); return (int)o.n; }
+	IOLockLock(gSchedLock);
+	int qn = 0;
+	for (uint32_t g = 0; g < kMaxGucIds && qn < 3; g++) {
+		XeQueue *q = gQueueByGuc[0][g];
+		if (!q || isBindQ(q) || q->kernel || q->closed || !q->vm || !q->lrcCpu || q->submitted == 0) continue;
+		qn++;
+		const uint32_t seq = q->submitted;
+		const uint64_t batch = q->jobBatch[seq & 255] ? q->jobBatch[seq & 255] : q->lastBatch;
+		lbAppend(&o, "queue guc %u %s pid %d seq %u (done %u started %u) batch 0x%llx\n", q->gucId, q->name, q->pid, seq,
+			seqnoOf(q->slot), slotWord(q->slot, 1), (unsigned long long)batch);
+		{
+			const uint32_t rs = q->ringPos[(seq - 1) & 255], re = q->ringPos[seq & 255];
+			uint32_t rl = re >= rs ? re - rs : ringSize - rs + re;
+			if (rl > ringSize) rl = ringSize;
+			if (rl) {
+				const uint32_t *ring = reinterpret_cast<const uint32_t *>(q->lrcCpu);
+				lbAppend(&o, "  ring +0x%x..0x%x (%u dwords):\n", rs, re, rl / 4);
+				for (uint32_t off = 0; off < rl; off += 32) {
+					lbAppend(&o, "  r+0x%03x:", (rs + off) & (ringSize - 1));
+					for (uint32_t j = 0; j < 8 && off + j * 4 < rl; j++) {
+						for (uint32_t k = 0; k < 4 && off + (j * 4 + k) * 4 < rl; k++) {
+							const uint32_t pos = (rs + off + (j * 4 + k) * 4) / 4;
+							lbAppend(&o, " %08x", ring[pos & (ringSize / 4 - 1)]);
+						}
+						if (off + (j + 1) * 16 < rl && j < 7) lbAppend(&o, " %s", " ");
+					}
+					lbAppend(&o, "\n");
+				}
+			}
+		}
+		const XeBinding *hb = nullptr;
+		for (uint32_t i = 0; i < q->vm->nBinds && !hb; i++) {
+			const XeBinding &bd = q->vm->binds[i];
+			if (batch >= bd.addr && batch < bd.addr + bd.range) hb = &bd;
+		}
+		if (hb && hb->bo && hb->bo->sys) {
+			const uint64_t boStart = hb->off + (batch - hb->addr);
+			uint64_t blen = 0x2000;
+			if (boStart + blen > hb->bo->size) blen = hb->bo->size > boStart ? hb->bo->size - boStart : 0;
+			blen &= ~3ull;
+			lbAppend(&o, "  batch 0x%llx (binding 0x%llx+0x%llx off 0x%llx bo size 0x%llx, %llu bytes):\n",
+				(unsigned long long)batch, (unsigned long long)hb->addr, (unsigned long long)hb->range,
+				(unsigned long long)boStart, (unsigned long long)hb->bo->size, (unsigned long long)blen);
+			auto *w = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(hb->bo->sys->getBytesNoCopy()) + boStart);
+			const uint32_t words = (uint32_t)(blen / 4);
+			for (uint32_t i = 0; i < words; i += 8)
+				lbAppend(&o, "  b+0x%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", i * 4, w[i], w[i+1], w[i+2], w[i+3],
+					w[i+4], w[i+5], w[i+6], w[i+7]);
+		} else {
+			lbAppend(&o, "  batch not in a system BO binding\n");
+		}
+		lbAppend(&o, "  binds %u:\n", q->vm->nBinds);
+		for (uint32_t i = 0; i < q->vm->nBinds && i < 96; i++) {
+			const XeBinding &bd = q->vm->binds[i];
+			lbAppend(&o, "  bind %2u: va 0x%llx range 0x%llx size 0x%llx off 0x%llx pat %u flags 0x%x\n", i,
+				(unsigned long long)bd.addr, (unsigned long long)bd.range, bd.bo ? (unsigned long long)bd.bo->size : 0ull,
+				(unsigned long long)bd.off, bd.pat, bd.flags);
+		}
+	}
+	IOLockUnlock(gSchedLock);
+	if (!qn) lbAppend(&o, "no user queue with a submitted job\n");
+	return (int)o.n;
+}
+
 // rb8e: bind user fences waiting for their fence (ufAsyncAdd); the worker writes them (ufAsyncRun)
 static volatile uint32_t gUfaN;
 static void ufAsyncRun(const XeClientState *closing = nullptr);

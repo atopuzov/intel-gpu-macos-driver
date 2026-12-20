@@ -398,6 +398,24 @@ static int g2hHandler SYSCTL_HANDLER_ARGS {
 	return err;
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, g2h, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, g2hHandler, "A", "unusual G2H messages (root)");
+// debug.intelxe.lastbatch (root): write 1 to capture the last submitted job's ring, batch and VM bindings of up to 3
+// live user queues into a buffer; read returns that capture. Lets a working CLI batch be compared with a hung one.
+static int lastBatchHandler SYSCTL_HANDLER_ARGS {
+	if (req->p && proc_suser(req->p)) return EPERM;
+	if (req->newptr) {
+		int v = 0;
+		return sysctl_handle_int(oidp, &v, 0, req);
+	}
+	if (!gDev) return SYSCTL_OUT(req, "no device\n", 11);
+	char *buf = static_cast<char *>(IOMalloc(65536));
+	if (!buf) return ENOMEM;
+	const int n = xeDumpLastBatches(buf, 65536);
+	int err = SYSCTL_OUT(req, buf, (size_t)(n > 0 && n < 65535 ? n : 65535) + 1);
+	IOFree(buf, 65536);
+	return err;
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, lastbatch, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, lastBatchHandler, "A",
+	"last ring/batch/binds of the live user queues (root; read captures them)")
 // catdiag: a diagnostic build. The kext's bundle version is VERSION's (build.py takes no suffix, and a kext version must
 // parse as one), so this says which build is loaded: `sysctl debug.intelxe.build`.
 static char gBuildTag[] = "rc018d: rc018c + catnight (waaudit with the CONTEXT_CONTROL fix, catdiag timeline, catpatch knobs) + gpgpu_preempt 3 (command level) by default";
