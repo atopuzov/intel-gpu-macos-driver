@@ -417,7 +417,7 @@ static int lastBatchHandler SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, lastbatch, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, lastBatchHandler, "A",
 	"last ring/batch/binds of the live user queues (root; read captures them)")
 static char *gPeekBuf;
-static uint64_t gPeekVa; static uint32_t gPeekLen;
+static uint64_t gPeekVa; static uint32_t gPeekLen, gPeekPid;
 static int peekVaHandler SYSCTL_HANDLER_ARGS {
 	if (req->p && proc_suser(req->p)) return EPERM;
 	if (req->newptr) {
@@ -426,17 +426,18 @@ static int peekVaHandler SYSCTL_HANDLER_ARGS {
 		if (copyin(req->newptr, in, req->newlen) != 0) return EINVAL;
 		in[req->newlen] = 0;
 		unsigned long long va = 0, n = 0;
-		if (sscanf(in, "%llx %llx", &va, &n) < 1) return EINVAL;
-		gPeekVa = va; gPeekLen = (uint32_t)(n ? n : 64);
+		unsigned int pid = 0;
+		if (sscanf(in, "%llx %llx %u", &va, &n, &pid) < 1) return EINVAL;
+		gPeekVa = va; gPeekLen = (uint32_t)(n ? n : 64); gPeekPid = pid;
 		return 0;
 	}
 	if (!gDev) return SYSCTL_OUT(req, "no device\n", 11);
 	if (!gPeekBuf && !(gPeekBuf = static_cast<char *>(IOMalloc(65536)))) return ENOMEM;
-	const int n = xePeekVa(gPeekBuf, 65536, gPeekVa, gPeekLen);
+	const int n = xePeekVa(gPeekBuf, 65536, gPeekVa, gPeekLen, gPeekPid);
 	return SYSCTL_OUT(req, gPeekBuf, (size_t)(n > 0 && n < 65535 ? n : 65535) + 1);
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, peekva, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, peekVaHandler, "A",
-	"read a live user VM at a VA (root): write 'HEXVA HEXLEN', read returns the hex dump")
+	"read a live user VM at a VA (root): write 'HEXVA HEXLEN [PID]', read returns the hex dump")
 // catdiag: a diagnostic build. The kext's bundle version is VERSION's (build.py takes no suffix, and a kext version must
 // parse as one), so this says which build is loaded: `sysctl debug.intelxe.build`.
 static char gBuildTag[] = "rc018d: rc018c + catnight (waaudit with the CONTEXT_CONTROL fix, catdiag timeline, catpatch knobs) + gpgpu_preempt 3 (command level) by default";

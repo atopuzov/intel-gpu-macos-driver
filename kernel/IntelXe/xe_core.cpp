@@ -5787,14 +5787,16 @@ int xeDumpLastBatches(char *b, size_t len) {
 	if (!gDev) { lbAppend(&o, "no device\n"); return (int)o.n; }
 	IOLockLock(gSchedLock);
 	int qn = 0;
-	for (uint32_t g = 0; g < kMaxGucIds && qn < 3; g++) {
+	bool bindsDone = false;
+	for (uint32_t g = kMaxGucIds; g-- > 0 && qn < 6;) {
 		XeQueue *q = gQueueByGuc[0][g];
 		if (!q || isBindQ(q) || q->kernel || q->closed || !q->vm || !q->lrcCpu || q->submitted == 0) continue;
 		qn++;
-		const uint32_t seq = q->submitted;
+		const uint32_t done = seqnoOf(q->slot), started = slotWord(q->slot, 1);
+		const uint32_t seq = (int32_t)(started - done) > 0 && (int32_t)(q->submitted - started) >= 0 ? started : q->submitted;
 		const uint64_t batch = q->jobBatch[seq & 255] ? q->jobBatch[seq & 255] : q->lastBatch;
-		lbAppend(&o, "queue guc %u %s pid %d seq %u (done %u started %u) batch 0x%llx\n", q->gucId, q->name, q->pid, seq,
-			seqnoOf(q->slot), slotWord(q->slot, 1), (unsigned long long)batch);
+		lbAppend(&o, "queue guc %u %s pid %d seq %u (done %u started %u submitted %u) batch 0x%llx\n", q->gucId, q->name,
+			q->pid, seq, done, started, q->submitted, (unsigned long long)batch);
 		{
 			const uint32_t rs = q->ringPos[(seq - 1) & 255], re = q->ringPos[seq & 255];
 			uint32_t rl = re >= rs ? re - rs : ringSize - rs + re;
@@ -5836,12 +5838,15 @@ int xeDumpLastBatches(char *b, size_t len) {
 		} else {
 			lbAppend(&o, "  batch not in a system BO binding\n");
 		}
-		lbAppend(&o, "  binds %u:\n", q->vm->nBinds);
-		for (uint32_t i = 0; i < q->vm->nBinds && i < 96; i++) {
-			const XeBinding &bd = q->vm->binds[i];
-			lbAppend(&o, "  bind %2u: va 0x%llx range 0x%llx size 0x%llx off 0x%llx pat %u flags 0x%x\n", i,
-				(unsigned long long)bd.addr, (unsigned long long)bd.range, bd.bo ? (unsigned long long)bd.bo->size : 0ull,
-				(unsigned long long)bd.off, bd.pat, bd.flags);
+		if (!bindsDone) {
+			bindsDone = true;
+			lbAppend(&o, "  binds %u:\n", q->vm->nBinds);
+			for (uint32_t i = 0; i < q->vm->nBinds && i < 96; i++) {
+				const XeBinding &bd = q->vm->binds[i];
+				lbAppend(&o, "  bind %2u: va 0x%llx range 0x%llx size 0x%llx off 0x%llx pat %u flags 0x%x\n", i,
+					(unsigned long long)bd.addr, (unsigned long long)bd.range, bd.bo ? (unsigned long long)bd.bo->size : 0ull,
+					(unsigned long long)bd.off, bd.pat, bd.flags);
+			}
 		}
 	}
 	IOLockUnlock(gSchedLock);
@@ -5849,26 +5854,26 @@ int xeDumpLastBatches(char *b, size_t len) {
 	return (int)o.n;
 }
 
-// debug.intelxe.peekva (root): read n bytes of a live user queue's VM at a VA (binding lookup + BO contents, sys BOs
-// only) into a hex dump - binding tables, surface states, push-constant blocks, shader code.
-int xePeekVa(char *b, size_t len, uint64_t va, uint32_t nbytes) {
+// debug.intelxe.peekva (root): read n bytes of a live user VM at a VA (binding lookup + BO contents, sys BOs only)
+// into a hex dump - binding tables, surface states, push-constant blocks, shader code. wantPid 0: any user VM.
+int xePeekVa(char *b, size_t len, uint64_t va, uint32_t nbytes, uint32_t wantPid) {
 	LastBatchBuf o = { b, len, 0 };
 	b[0] = 0;
 	if (!gDev) { lbAppend(&o, "no device\n"); return (int)o.n; }
 	if (nbytes > 4096) nbytes = 4096;
 	IOLockLock(gSchedLock);
 	const XeBinding *hit = nullptr;
-	XeVm *vm = nullptr;
 	for (uint32_t g = kMaxGucIds; g-- > 0 && !hit;) {
 		XeQueue *q = gQueueByGuc[0][g];
 		if (!q || isBindQ(q) || q->kernel || q->closed || !q->vm) continue;
+		if (wantPid && q->pid != wantPid) continue;
 		for (uint32_t i = 0; i < q->vm->nBinds; i++) {
 			const XeBinding &bd = q->vm->binds[i];
-			if (va >= bd.addr && va < bd.addr + bd.range) { hit = &bd; vm = q->vm; break; }
+			if (va >= bd.addr && va < bd.addr + bd.range) { hit = &bd; break; }
 		}
 	}
 	if (!hit) {
-		lbAppend(&o, "0x%llx: no binding in a live user VM\n", (unsigned long long)va);
+		lbAppend(&o, "0x%llx: no binding in a live user VM (pid %u)\n", (unsigned long long)va, wantPid);
 		IOLockUnlock(gSchedLock);
 		return (int)o.n;
 	}
@@ -5891,7 +5896,6 @@ int xePeekVa(char *b, size_t len, uint64_t va, uint32_t nbytes) {
 			lbAppend(&o, "\n");
 		}
 	}
-	(void)vm;
 	IOLockUnlock(gSchedLock);
 	return (int)o.n;
 }

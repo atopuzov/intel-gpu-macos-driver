@@ -410,7 +410,7 @@ extern int gGpgpuPreempt;     // catpatch: debug.intelxe.gpgpu_preempt (xe_core.
 int xeGpgpuPreemptSet(int v);   // catpatch: EINVAL for a value the knob refuses
 int xeCtxPreemptString(char *b, size_t len);   // catpatch: debug.intelxe.ctxpreempt
 int xeDumpLastBatches(char *b, size_t len);   // debug.intelxe.lastbatch: last ring/batch/binds of live user queues
-int xePeekVa(char *b, size_t len, uint64_t va, uint32_t nbytes);   // debug.intelxe.peekva: heap dump of a live user VM
+int xePeekVa(char *b, size_t len, uint64_t va, uint32_t nbytes, uint32_t wantPid);   // debug.intelxe.peekva: hex dump of a live user VM
 extern int gJobTime;         // debug.intelxe.jobtime (xe_core.cpp)
 int xeJobTimeSet(int on);
 int xeJobTimeString(char *b, size_t len, int fwHold);
