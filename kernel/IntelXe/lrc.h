@@ -167,6 +167,9 @@ static inline const uint8_t *lrcOffsetsFor(uint16_t drmClass, uint32_t gfxVer) {
 #define CTX_ASID (0x2e + 1)
 #define CTX_PDP0_UDW (0x30 + 1)
 #define CTX_PDP0_LDW (0x32 + 1)
+#define CTX_BB_ADDR_UDW (0x0c + 1)   // slots 0x0c/0x0d: reg 0x168, then its value
+#define CTX_BB_ADDR (0x0e + 1)       // slots 0x0e/0x0f: reg 0x140
+#define CTX_BB_STATE (0x10 + 1)      // slots 0x10/0x11: reg 0x110
 
 static inline void lrcSetOffsets(uint32_t *regs, const uint8_t *data, uint32_t base) {
 	while (*data) {

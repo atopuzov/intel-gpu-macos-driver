@@ -2529,6 +2529,10 @@ int xeGpgpuPreemptSet(int v) {
 	g2hLog("catpatch: gpgpu_preempt = %d (%s)%s\n", v, xeGpgpuName(v), v ? ", from the next render batch on" : ": nothing written from now on");
 	return 0;
 }
+// The ASID a page-selective invalidation names must be the ASID the contexts carry (CTX_ASID): xe writes
+// vm->usm.asid into both only where the platform has ASIDs (has_asid, graphics 20+); on Xe_LPG the context has 0.
+// We wrote 0 into CTX_ASID (gAsidWrite 0) but passed vm->asid here: an invalidation for an ASID no context uses.
+static inline uint32_t tlbAsid(const XeVm *vm) { return (gAsidWrite && vm) ? vm->asid : 0; }
 static uint32_t tlbInvalidateRange(uint32_t asid, uint64_t start, uint64_t end, bool lite = false) {
 	uint32_t lg = 0;
 	if (!gRangeInval || !xeTlbInvalRange(start, end, &start, &lg)) return tlbInvalidateIssue(lite);   // xe_tlbinval.h
@@ -5597,6 +5601,11 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 		const uint64_t pdp = (uint64_t)regs[CTX_PDP0_UDW] << 32 | regs[CTX_PDP0_LDW];
 		g2hLog("  ctx pdp0 0x%llx (vm root 0x%llx: %s), asid %u (vm %u)\n", pdp, pdeOf(fq->vm->root),
 			pdp == pdeOf(fq->vm->root) ? "same" : "DIFFERENT", regs[CTX_ASID], fq->vm->asid);
+		// The saved context image's ring and batch state (CPU-readable even when the VF cannot read engine MMIO): ring
+		// head/tail and the batch address/state the context last saved - how far the hung job got.
+		const uint64_t savedBb = (uint64_t)regs[CTX_BB_ADDR_UDW] << 32 | regs[CTX_BB_ADDR];
+		g2hLog("  ctx saved: ring head 0x%x tail 0x%x; bbaddr 0x%llx bbstate 0x%x\n", regs[CTX_RING_HEAD],
+			regs[CTX_RING_TAIL], savedBb, regs[CTX_BB_STATE]);
 	}
 	// catpatch: the GPGPU preemption level the faulting context and the other render contexts were saved with
 	// (xe_preempt.h; debug.intelxe.gpgpu_preempt), the faulting one first, at most 8 others
@@ -5949,11 +5958,16 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 			// Live engine state while the context is still on the engine (the GuC resets it 640 ms after the disable
 			// below, and the later dump sees only the post-reset zeros): the exact load/instruction pointer.
 			q->tdrSeq = done + 1;
-			if (const XeEngine *e = q->eng; e && !e->gt && gDev) {
+			// Engine MMIO reads return 0 on a VF (non-VF registers are inaccessible, xe_gt_sriov_vf_read32): only a
+			// PF can sample the live IP here. On a VF the saved context image (engineDumpBody) carries the state.
+			if (const XeEngine *e = q->eng; e && !e->gt && gDev && !gIsVf) {
 				const uint32_t b = e->base;
 				g2hLog("job timeout: queue guc_id %u (class %u) seqno %u ran %llu ms live: lrca 0x%x head 0x%x tail 0x%x bbad 0x%x%08x acthd 0x%x%08x\n",
 					q->gucId, q->cls, done + 1, (now - q->wdSince) / 1000000, gDev->mmio(b + 0x240), gDev->mmio(b + 0x34),
 					gDev->mmio(b + 0x30), gDev->mmio(b + 0x168), gDev->mmio(b + 0x140), gDev->mmio(b + 0x5c), gDev->mmio(b + 0x74));
+			} else if (gIsVf) {
+				g2hLog("job timeout: queue guc_id %u (class %u) seqno %u ran %llu ms (VF: engine regs unreadable)\n", q->gucId,
+					q->cls, done + 1, (now - q->wdSince) / 1000000);
 			}
 			q->tdrSince = now;
 			queueSchedOff(q);
@@ -6337,7 +6351,7 @@ static uint32_t migWindowSeal(BindCtx *ctx, XeVm *jobsOf = nullptr) {
 	gDev->deviceWmb();
 	OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&gMigVm->ptGen));
 	// tlblite: LITE only when the copies are waited for (jobsOf: every caller passes gMigVm)
-	const uint32_t seq = ctx->unmapped ? tlbInvalidateRange(gMigVm->asid, ctx->lo, ctx->hi, jobsOf && tlbLiteOk(gMigVm)) : 0;
+	const uint32_t seq = ctx->unmapped ? tlbInvalidateRange(tlbAsid(gMigVm), ctx->lo, ctx->hi, jobsOf && tlbLiteOk(gMigVm)) : 0;
 	deferSeal(ctx, seq ? seq : gTlbSeq, jobsOf);
 	return seq;
 }
@@ -6721,7 +6735,7 @@ static int boRemap(XeVm **vms, uint32_t nv, XeBo *bo) {
 		gDev->deviceWmb();   // rb8c: xe_device_wmb, as xe_migrate_update_pgtables_cpu after its PTE writes
 		OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&vm->ptGen));
 		vm->remapNs = nowNs();
-		if (ctx.unmapped) deferSeal(&ctx, tlbInvalidateRange(vm->asid, ctx.lo, ctx.hi, tlbLiteOk(vm)), vm);   // tlblite
+		if (ctx.unmapped) deferSeal(&ctx, tlbInvalidateRange(tlbAsid(vm), ctx.lo, ctx.hi, tlbLiteOk(vm)), vm);   // tlblite
 	}
 	return err;
 }
@@ -7102,7 +7116,7 @@ static int boPurge(XeClientState *c, XeBo *bo) {
 	for (uint32_t v = 0; v < nv; v++) {
 		OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&vms[v]->ptGen));
 		if (ctx[v].unmapped || ctx[v].parked) {
-			const uint32_t seq = tlbInvalidateRange(vms[v]->asid, ctx[v].lo, ctx[v].hi, tlbLiteOk(vms[v]));   // tlblite
+			const uint32_t seq = tlbInvalidateRange(tlbAsid(vms[v]), ctx[v].lo, ctx[v].hi, tlbLiteOk(vms[v]));   // tlblite
 			deferSeal(&ctx[v], seq, vms[v]);
 			vms[v]->unbindNs = nowNs();   // rb8b
 			vms[v]->unbinds++;
@@ -9188,7 +9202,7 @@ static int bindApply(XeClientState *c, XeVm *vm, XeBindTl *tl, const drm_xe_vm_b
 	const bool unbound = ctx.unmapped || ctx.parked;
 	uint32_t seq = 0;
 	if (unbound) {
-		seq = tlbInvalidateRange(vm->asid, ctx.lo, ctx.hi, tlbLiteOk(vm));   // tlblite: its frees wait for the VM's jobs
+		seq = tlbInvalidateRange(tlbAsid(vm), ctx.lo, ctx.hi, tlbLiteOk(vm));   // tlblite: its frees wait for the VM's jobs
 		deferSeal(&ctx, seq, vm);   // rb8c: and the VM's jobs of this moment
 		vm->unbindNs = nowNs();   // rb8b: engineDump
 		vm->unbinds++;
