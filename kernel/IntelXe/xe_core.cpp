@@ -630,6 +630,7 @@ struct XeQueue {
 	uint32_t wdSeq;             // job watchdog (gSchedLock): completed seqno when last seen moving, and since when
 	uint64_t wdSince;
 	uint8_t tdr;                // timeout check in progress (gSchedLock): 1 schedule disable sent to sample the context's
+	uint32_t tdrSeq;            // the seqno the watchdog/GuC blamed (the dump's job: by ban time done+1 is the ban floor)
 	uint64_t tdrSince;          // run time, 2 being taken off the engine, banned once the GuC confirms (queueKickOff);
 	                            // submission to the ring is held
 	uint32_t tdrSample;         // check_timeout's job->sample_timestamp: the saved CTX_TIMESTAMP at the last timeout check
@@ -4855,6 +4856,7 @@ static void queueKickOff(XeQueue *q) {
 	if (q->banned || q->tdr == 2) return;
 	q->tdr = 2;
 	q->tdrSince = nowNs();
+	q->tdrSeq = seqnoOf(q->slot) + 1;
 	if (!q->schedOffSent) {
 		queueMinPreempt(q);
 		queueSchedOff(q);
@@ -5565,8 +5567,10 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 			acthdVa = (uint64_t)gDev->mmioRead(b + 0x5c) << 32 | gDev->mmioRead(b + 0x74);
 		}
 	}
+	const uint32_t dumpSeq = fq && fq->tdrSeq && (int32_t)(fq->submitted - fq->tdrSeq) >= 0 ? fq->tdrSeq
+		: seqnoOf(fq->slot) + 1;
 	if (!walked && fq && !isBindQ(fq)) {   // engine registers already reset: the driver's record
-		const uint64_t hb = fq->jobBatch[(seqnoOf(fq->slot) + 1) & 255];
+		const uint64_t hb = fq->jobBatch[dumpSeq & 255];
 		if (hb || fq->lastBatch) { walked = true; bbVa = hb ? hb : fq->lastBatch; }
 	}
 	gDev->fwOn(false);
@@ -5651,7 +5655,7 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 			g2hLog("  bb: bo device address 0x%llx at offset 0x%llx (run 0x%llx): %s\n", dma, boOff, run,
 				dma == leaf ? "the page table holds it" : "the page table does NOT hold it");
 		if (hit && hit->bo && hit->bo->sys && boOff + 4 <= hit->bo->size) {
-			uint32_t words = 32;   // 128 bytes of the hung batch: enough to see the prologue and its jump target
+			uint32_t words = 64;   // 256 bytes of the hung batch: the prologue and its jump target
 			if (hit->bo->size - boOff < (uint64_t)words * 4) words = (uint32_t)((hit->bo->size - boOff) / 4);
 			auto *w = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(hit->bo->sys->getBytesNoCopy()) + boOff);
 			for (uint32_t i = 0; i < words; i += 8) {
@@ -5665,7 +5669,7 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 		// The oldest unfinished job's ring commands (jobPre: PIPE_CONTROL, the CS_CHICKEN1 LRI, the start seqno store,
 		// and the MI_BATCH_BUFFER_START to its batch): where the stream was handed to the batch that hung.
 		if (q->lrcCpu) {
-			const uint32_t job = seqnoOf(q->slot) + 1;
+			const uint32_t job = dumpSeq;
 			const uint32_t rs = q->ringPos[(job - 1) & 255], re = q->ringPos[job & 255];
 			uint32_t len = re >= rs ? re - rs : ringSize - rs + re;
 			if (len > ringSize) len = ringSize;
@@ -5920,6 +5924,7 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 				continue;
 			}
 			if (!started) {   // "GuC never scheduled this job"
+				q->tdrSeq = done + 1;
 				gStats.tdrNotStarted++;
 				if (!g && jobKarma(q, done + 1) <= 2) {   // timeout_needs_gt_reset, xe_sched_invalidate_job(job, 2)
 					g2hLog("job timeout: queue guc_id %u (class %u) seqno %u never started in %llu ms%s: GT reset\n", q->gucId,
@@ -5940,6 +5945,15 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 				gStats.watchdogBans++;
 				queueKickOff(q);
 				continue;
+			}
+			// Live engine state while the context is still on the engine (the GuC resets it 640 ms after the disable
+			// below, and the later dump sees only the post-reset zeros): the exact load/instruction pointer.
+			q->tdrSeq = done + 1;
+			if (const XeEngine *e = q->eng; e && !e->gt && gDev) {
+				const uint32_t b = e->base;
+				g2hLog("job timeout: queue guc_id %u (class %u) seqno %u ran %llu ms live: lrca 0x%x head 0x%x tail 0x%x bbad 0x%x%08x acthd 0x%x%08x\n",
+					q->gucId, q->cls, done + 1, (now - q->wdSince) / 1000000, gDev->mmio(b + 0x240), gDev->mmio(b + 0x34),
+					gDev->mmio(b + 0x30), gDev->mmio(b + 0x168), gDev->mmio(b + 0x140), gDev->mmio(b + 0x5c), gDev->mmio(b + 0x74));
 			}
 			q->tdrSince = now;
 			queueSchedOff(q);
