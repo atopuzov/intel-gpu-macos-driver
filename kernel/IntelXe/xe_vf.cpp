@@ -26,10 +26,7 @@ extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte
 	sysctl__debug_intelxe_batch_ggtt, sysctl__debug_intelxe_pt_flush, sysctl__debug_intelxe_golden_wait_ms,
 	sysctl__debug_intelxe_vf_retry, sysctl__debug_intelxe_vf_retry_ms, sysctl__debug_intelxe_vf_guc_wait_ms,
 	sysctl__debug_intelxe_vf_guc_busy_ms, sysctl__debug_intelxe_vf_reset_tries, sysctl__debug_intelxe_vf_guc_retries,
-	sysctl__debug_intelxe_vf_reset_delay_ms, sysctl__debug_intelxe_vf_skip_reset, sysctl__debug_intelxe_vf_up_render_only,
-	sysctl__debug_intelxe_range_inval, sysctl__debug_intelxe_tlb_op, sysctl__debug_intelxe_jobpost_arbdis,
-	sysctl__debug_intelxe_vf_hwconfig, sysctl__debug_intelxe_vf_lrc_wa, sysctl__debug_intelxe_vf_ring_wa,
-	sysctl__debug_intelxe_vf_ggtt_pat;
+	sysctl__debug_intelxe_vf_reset_delay_ms, sysctl__debug_intelxe_vf_skip_reset, sysctl__debug_intelxe_vf_up_render_only;
 static int gVfRelayLevel = 0;          // the level last asked for (read back by the sysctl)
 static IntelXe *gVfDev = nullptr;      // the VF instance the sysctl runs on (set by vfSurvey)
 static bool gVfLive = false;           // intelxe_vf_relay boot-arg present: the bring-up sysctls are registered
@@ -749,13 +746,6 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_retries);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_skip_reset);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_up_render_only);
-		sysctl_register_oid(&sysctl__debug_intelxe_range_inval);
-		sysctl_register_oid(&sysctl__debug_intelxe_tlb_op);
-		sysctl_register_oid(&sysctl__debug_intelxe_jobpost_arbdis);
-		sysctl_register_oid(&sysctl__debug_intelxe_vf_hwconfig);
-		sysctl_register_oid(&sysctl__debug_intelxe_vf_lrc_wa);
-		sysctl_register_oid(&sysctl__debug_intelxe_vf_ring_wa);
-		sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_pat);
 		vfOidRegistered = true;
 	}
 	if (relay) {
@@ -832,13 +822,6 @@ void vfSysctlUnregister() {
 	if (!vfOidRegistered) return;
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_skip_reset);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_up_render_only);
-	sysctl_unregister_oid(&sysctl__debug_intelxe_range_inval);
-	sysctl_unregister_oid(&sysctl__debug_intelxe_tlb_op);
-	sysctl_unregister_oid(&sysctl__debug_intelxe_jobpost_arbdis);
-	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_hwconfig);
-	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_lrc_wa);
-	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ring_wa);
-	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ggtt_pat);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_delay_ms);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_guc_retries);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_tries);

@@ -1277,6 +1277,11 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_unbind_async);
 	sysctl_register_oid(&sysctl__debug_intelxe_range_inval);
 	sysctl_register_oid(&sysctl__debug_intelxe_tlb_op);   // tlblite
+	sysctl_register_oid(&sysctl__debug_intelxe_jobpost_arbdis);
+	sysctl_register_oid(&sysctl__debug_intelxe_vf_hwconfig);
+	sysctl_register_oid(&sysctl__debug_intelxe_vf_lrc_wa);
+	sysctl_register_oid(&sysctl__debug_intelxe_vf_ring_wa);
+	sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_pat);
 	sysctl_register_oid(&sysctl__debug_intelxe_tlb_every_batch);
 	sysctl_register_oid(&sysctl__debug_intelxe_gpgpu_preempt);   // catpatch
 	sysctl_register_oid(&sysctl__debug_intelxe_ds_wmb);          // catpatch
@@ -1492,6 +1497,11 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_tlb_inring);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_range_inval);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_tlb_op);   // tlblite
+	sysctl_unregister_oid(&sysctl__debug_intelxe_jobpost_arbdis);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_hwconfig);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_lrc_wa);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ring_wa);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ggtt_pat);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_hugepages);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ctx_policies);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_rc_yield);
