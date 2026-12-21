@@ -266,6 +266,14 @@ static Vtd *open_session(Vtd *v, char *whyp, size_t whyn) {
 	v->dcaps = (VkVideoDecodeCapabilitiesKHR){ VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, v->dcaps.pNext };
 	v->caps = (VkVideoCapabilitiesKHR){ VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &v->dcaps };
 	VkResult r = ((PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)dev->gipa(dev->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR"))(dev->pd, &v->profile, &v->caps);
+	// Xe_LPG (graphics < 20) has no film-grain support in ANV (anv_video.c rejects filmGrainSupport); the AV1
+	// profile query is retried without it so Main 4:2:0 streams decode (the hardware ignores the grain fields).
+	if (r && v->codec == CODEC_AV1 && v->av1prof.filmGrainSupport) {
+		v->av1prof.filmGrainSupport = VK_FALSE;
+		v->dcaps = (VkVideoDecodeCapabilitiesKHR){ VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, &v->av1caps };
+		v->caps = (VkVideoCapabilitiesKHR){ VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &v->dcaps };
+		r = ((PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)dev->gipa(dev->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR"))(dev->pd, &v->profile, &v->caps);
+	}
 	if (r) FAIL("vkGetPhysicalDeviceVideoCapabilitiesKHR -> %d", r);
 	if (!(v->dcaps.flags & VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR)) FAIL("the device does not decode in place (DPB_AND_OUTPUT_COINCIDE)");
 	if (v->cw > v->caps.maxCodedExtent.width || v->ch > v->caps.maxCodedExtent.height) FAIL("%ux%u is larger than the device decodes", v->cw, v->ch);
