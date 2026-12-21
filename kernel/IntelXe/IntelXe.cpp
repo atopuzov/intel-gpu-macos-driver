@@ -4648,6 +4648,10 @@ void IntelXe::irqMemirq() {
 	gStats.irqs++;
 	if (gtEvent || g2h) gStats.gtIrqs++;
 	if (g2h) gucPollGt(0);
+	// The media GuC has no VF memirq source of its own (only the primary GT's LRC slots and KLVs register one), so its
+	// G2H (TLB_INVALIDATION_DONE, context events) is drained here on every primary interrupt; otherwise it waited for
+	// a 2 ms wait fallback or the 2.25 s TLB stall watchdog while primary interrupts kept the waiter awake.
+	if (mCtOn) gucPollGt(MEDIA_GT_GSI_OFFSET);
 	xeIrqEvent(gtEvent);
 	irqActive = 0;
 }
