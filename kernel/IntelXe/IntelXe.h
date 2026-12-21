@@ -77,6 +77,9 @@ extern bool gIsVf;             // SR-IOV VF detected at probe (VF_CAP): the PF-o
 // relay's OFFSET field is relative - but every address programmed into hardware (context ring start, HWS_PGA, CTB
 // KLVs, seqno/scratch stores) is absolute, so those add gGgttBase. Set once the GGTT start KLV is known.
 extern uint32_t gGgttBase;
+// VF memory-based interrupt page (debug.intelxe.memirq): 9 pages (XE_HW_ENGINE_MAX_INSTANCE) in free space before
+// the seqno slots at 0x1f00000.
+static constexpr uint32_t memirqG = 0x1700000, kMemirqPages = 9, kMemirqBytes = kMemirqPages * 0x1000;
 struct DmaMap {
 	IODMACommand *cmd {nullptr};
 	IODMACommand::Segment64 *seg {nullptr};
@@ -141,6 +144,11 @@ private:
 	IOBufferMemoryDescriptor *vfScratchMem {nullptr};
 	DmaMap vfScratchDma;
 	uint64_t vfScratchPte {0};
+	// debug.intelxe.memirq: the VF's memory-based interrupt page (xe_memirq.c layout: 9 x 4 KB when MSI-X, one
+	// per engine instance; status at +0x0, source at +0x400, enable mask at +0x440), mapped in the GGTT at memirqG.
+	IOBufferMemoryDescriptor *vfMemirqMem {nullptr};
+	uint32_t vfMemirqLen {0};
+	bool vfMemirqMapped {false};
 	struct VfRuntimeReg { uint32_t offset, value; };
 	VfRuntimeReg vfRuntimeRegs[16] {};
 	uint32_t vfRuntimeRegN {0};
@@ -227,6 +235,13 @@ public:
 	// xe_core.cpp: the device behind the user client (bringUp with gDevLock held)
 	int bringUp();
 	int vfRun(int level);   // xe_vf.cpp: the VF bring-up, from start() or debug.intelxe.vf_relay
+	// VF A/B knobs (0.1.89; defaults 0 = 0.1.88 behavior): memory-based interrupts, semaphore interrupt routing.
+	int vfMemirqPrepare();   // allocate/map the memirq page and register it with the GuC over MMIO self-config
+	bool vfMemirqReady() const { return vfMemirqMem != nullptr; }
+	bool vfMemirqActive() const;   // VF memirq selected and prepared: irqHandle reads the page, not DG1 MMIO
+	uint32_t vfMemirqGgtt() const { return memirqG; }
+	uint32_t irqVector() const { return irqVec; }
+	void vfSemIntrApply();   // debug.intelxe.vf_sem_intr: GEN12_GUC_SEM_INTR_ENABLES (0xc71c)
 	void pcStart();        // SLPC start and parameters, GuC RC (xe_guc_pc_start, xe_guc_rc_enable): bring-up and GT reset
 	int gtReset();         // xe_gt.c gt_reset_worker: GDRST full, then the GT, GuC and CT set up again (gDevLock)
 	void gtStop();         // xe_gt_shutdown: GDRST full only (gDevLock)
@@ -311,11 +326,13 @@ public:
 	void irqGtEnable();    // engine and GuC interrupt enables (after the GuC load)
 	void irqTeardown();
 	void irqHandle();
+	void irqMemirq();      // VF memory-based interrupt handler (xe_memirq_handler)
 	IOWorkLoop *workLoop {nullptr};
 	IOInterruptEventSource *irqSource {nullptr};
 	volatile bool irqOn {false};
 	volatile uint32_t irqActive {0};   // irqHandle running (set before the first acknowledge, cleared after the wakeups)
 	bool irqPending();                 // DG1_MSTR_TILE_INTR shows a tile interrupt not yet taken by irqHandle
+	uint32_t irqVec {0};               // MSI/MSI-X vector index installed by irqInit (CS_INT_VEC_DATA)
 	uint32_t irqCount {0};
 	thread_call_t upCall {nullptr};
 	IONotifier *powerNotifier {nullptr};   // system power-off / restart: quiesce (xe_device_shutdown)
@@ -402,6 +419,10 @@ extern int gPtPat, gPteAe;   // A/B levers for the page-table encoding (xe_core.
 extern int gBoMapMode;       // debug.intelxe.bo_map: CPU cache mode of system BO user mappings (xe_core.cpp)
 extern int gVfGgttBatch;     // the golden job runs a GGTT batch instead of a ring-only job (xe_core.cpp)
 extern int gVfEngRegs;       // debug.intelxe.vf_engregs: 1 = write VF engine registers as before (default 0: skipped, as Linux xe)
+extern int gVfRpcs;          // debug.intelxe.rpcs: raw CTX_R_PWR_CLK_STATE for VF render contexts (0 = unchanged)
+extern int gVfCtxPrio;       // debug.intelxe.ctx_prio: 1 = i915 GEN12_CTX_PRIORITY bits in VF render/compute descriptors
+extern int gVfSemIntr;       // debug.intelxe.vf_sem_intr: 1 = GEN12_GUC_SEM_INTR_ENABLES = 0x800000ff
+extern int gVfMemirq;        // debug.intelxe.memirq: 1 = VF memory-based interrupts (page, GuC KLVs, LRC slots, handler)
 extern int gPdpRaw, gCtxMode, gPdpMode;   // context conventions to A/B: raw PDP0, addressing mode, PDP entries (xe_core.cpp)
 extern int gCtxRestore, gAsidWrite, gForceRestore, gPtRootLevel;   // more of them (xe_core.cpp)
 extern int gBatchGgtt, gPtFlush, gGoldenWaitMs, gVfRetry, gVfRetryMs;   // live levers (xe_core.cpp)

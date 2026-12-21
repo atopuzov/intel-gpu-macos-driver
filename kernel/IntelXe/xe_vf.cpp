@@ -18,7 +18,8 @@
 SYSCTL_DECL(_debug_intelxe);
 extern struct sysctl_oid sysctl__debug_intelxe;   // the node itself (SYSCTL_DECL only declares its children list)
 extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte_ae, sysctl__debug_intelxe_bo_map,
-	sysctl__debug_intelxe_vf_ggtt_batch, sysctl__debug_intelxe_vf_engregs,
+	sysctl__debug_intelxe_vf_ggtt_batch, sysctl__debug_intelxe_vf_engregs, sysctl__debug_intelxe_rpcs,
+	sysctl__debug_intelxe_ctx_prio,
 	sysctl__debug_intelxe_pdp_raw, sysctl__debug_intelxe_ctx_mode, sysctl__debug_intelxe_pdp_mode,
 	sysctl__debug_intelxe_ctx_restore,
 	sysctl__debug_intelxe_asid_write, sysctl__debug_intelxe_force_restore, sysctl__debug_intelxe_pt_root_level,
@@ -48,6 +49,44 @@ static int vfRelayHandler SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, vf_relay, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfRelayHandler, "I",
 	"run the VF bring-up at this level (1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime regs, 4 + CT relay, 5 + MSI-X, 6 + device init)");
+// 0.1.89 VF A/B knobs (default 0 = 0.1.88 behavior). vf_sem_intr writes GEN12_GUC_SEM_INTR_ENABLES (0xc71c) as
+// i915's guc_route_semaphores does on a VF (0x800000ff = ROUTE_TO_GUC | ENABLE_ALL). memirq sets up the VF
+// memory-based interrupt page, registers its GuC source/status KLVs, puts the LRC block (0x50..0x5b) into new
+// contexts and switches irqHandle to the memirq page (xe_memirq.c / i915 init_vf_irq_reg_state).
+int gVfSemIntr = 0, gVfMemirq = 0;
+static int vfSemIntrHandler SYSCTL_HANDLER_ARGS {
+	int v = gVfSemIntr;
+	const int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr) return err;
+	if (v != 0 && v != 1) return EINVAL;
+	gVfSemIntr = v;
+	if (gVfDev && gVfDev->vfCtReady()) gVfDev->vfSemIntrApply();
+	LOG("VF semaphore interrupts: debug.intelxe.vf_sem_intr=%d%s", v, gVfDev && gVfDev->vfCtReady() ? "" : " (applied at bring-up)");
+	return 0;
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, vf_sem_intr, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfSemIntrHandler, "I",
+	"VF semaphore interrupt routing: 0 = untouched (default), 1 = GEN12_GUC_SEM_INTR_ENABLES = 0x800000ff as i915");
+static int vfMemirqHandler SYSCTL_HANDLER_ARGS {
+	int v = gVfMemirq;
+	const int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr) return err;
+	if (v != 0 && v != 1) return EINVAL;
+	const int old = gVfMemirq;
+	gVfMemirq = v;
+	if (v && gVfDev && gVfDev->vfCtReady()) {
+		const int perr = gVfDev->vfMemirqPrepare();
+		if (perr) {
+			gVfMemirq = old;
+			LOG("VF memirq: enable failed (%d)", perr);
+			return perr;
+		}
+	}
+	if (!v && gVfDev && gVfDev->up) gVfDev->irqGtEnable();   // back to the DG1 MMIO interrupt enables
+	LOG("VF memirq: debug.intelxe.memirq=%d%s", v, v && !(gVfDev && gVfDev->vfCtReady()) ? " (prepared at bring-up)" : "");
+	return 0;
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, memirq, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfMemirqHandler, "I",
+	"VF memory-based interrupts: 0 = DG1 MMIO path (default), 1 = memirq page + GuC KLVs + LRC slots 0x50..0x5b");
 static bool vfOidRegistered = false;
 
 // ─── ABI (Linux xe / i915 headers, named per exchange below) ─────────────────────────────────────────────────────
@@ -405,6 +444,7 @@ void IntelXe::vfGgttPlan() {
 		{"ADS", adsG, 1ull << 20},                                  // the ADS blob and private data
 		{"CT", ctG, 0x2000 + (uint64_t)kG2hDwords * 4},            // CT descriptors and both rings
 		{"misc", miscG, miscSize},                                  // HWSPs and the golden contexts
+		{"memirq", memirqG, kMemirqBytes},                          // VF memory-based interrupts (debug.intelxe.memirq)
 		{"LRC pool", lrcPoolG, (uint64_t)kSlots * lrcSlotBytes},    // one window per exec queue
 	};
 	for (auto &s : slots)
@@ -420,6 +460,65 @@ void IntelXe::vfSubmissionPlan() {
 		LOG("VF submission plan: contexts %u..%u, doorbells %u..%u, %s",
 			vfBeginCtx, vfBeginCtx + vfNumCtxs - 1, vfBeginDb, vfBeginDb + (vfNumDbs ? vfNumDbs - 1 : 0),
 			vfBeginCtx ? "nonzero first context: the driver's 0-based numbering must be shifted" : "0-based as the driver assumes");
+}
+
+// ─── VF A/B knobs: memory-based interrupts and semaphore routing ───────────────────────────────────────────────
+bool IntelXe::vfMemirqActive() const {
+	return gIsVf && gVfMemirq && vfMemirqMem != nullptr;
+}
+
+void IntelXe::vfSemIntrApply() {
+	if (!gIsVf || !bar0) return;
+	const uint32_t val = gVfSemIntr ? 0x800000ffu : 0u;   // GUC_SEM_INTR_ROUTE_TO_GUC | GUC_SEM_INTR_ENABLE_ALL
+	wr(0xc71c, val);                                       // GEN12_GUC_SEM_INTR_ENABLES
+	LOG("VF semaphore interrupts: GEN12_GUC_SEM_INTR_ENABLES 0xc71c = 0x%08x", val);
+}
+
+// xe_memirq_init + xe_memirq_init_guc / i915 intel_iov_memirq_init + prepare_guc: one 9-page system allocation
+// (XE_HW_ENGINE_MAX_INSTANCE pages, MSI-X layout), mapped in the GGTT (PAT 2 = UC on Xe_LPG), enable mask 0xffff at
+// +0x440, GuC source at base+0x400+ilog2(INTR_GUC=25) and status at base+25*16 registered with SELF_CFG KLVs 0x0901
+// and 0x0900 over MMIO. Called from ctSetup before CTB enable, and live from debug.intelxe.memirq.
+int IntelXe::vfMemirqPrepare() {
+	if (!gIsVf || !gVfMemirq) return 0;
+	if (!bar0) return ENXIO;
+	if (!vfMemirqMem) {
+		vfMemirqMem = alloc(kMemirqBytes, false);
+		if (!vfMemirqMem) {
+			LOG("VF memirq: allocation of %u bytes failed", kMemirqBytes);
+			return ENOMEM;
+		}
+		vfMemirqLen = kMemirqBytes;
+	}
+	uint8_t *base = static_cast<uint8_t *>(vfMemirqMem->getBytesNoCopy());
+	if (!base) return ENOMEM;
+	bzero(base, vfMemirqLen);
+	*reinterpret_cast<volatile uint32_t *>(base + 0x440) = 0xffffu;   // all 16 interrupt vectors enabled (xe memirq_set_enable)
+	flushRange(base, vfMemirqLen);
+	const int gerr = ggttMap(vfMemirqMem, memirqG);
+	if (gerr) {
+		LOG("VF memirq: GGTT map at 0x%x failed (%d)", memirqG, gerr);
+		if (!vfMemirqMapped) {
+			OSSafeReleaseNULL(vfMemirqMem);
+			vfMemirqLen = 0;
+		}
+		return gerr;
+	}
+	vfMemirqMapped = true;
+	const uint32_t gBase = (uint32_t)vfGgttStart;
+	const uint32_t source = gBase + memirqG + 0x400 + 25;   // I915_VF_IRQ_SOURCE + GEN11_GUC
+	const uint32_t status = gBase + memirqG + 25 * 16;      // I915_VF_IRQ_STATUS + GEN11_GUC * 16
+	const struct { uint16_t key; uint32_t val; } kl[] = {{0x0901, source}, {0x0900, status}};
+	for (auto &k : kl) {
+		uint32_t req[4] = {0x0508, (uint32_t)k.key << 16 | 2u, k.val, 0}, n = 0;   // HOST2GUC_SELF_CFG, len 2
+		const int err = mmioSend(req, 4, &n, 0);
+		if (err || n != 1) {
+			LOG("VF memirq: GuC self-config KLV 0x%04x at 0x%08x failed (%d, reply %u)", k.key, k.val, err, n);
+			return err ? err : EPROTO;
+		}
+	}
+	LOG("VF memirq: GGTT 0x%x (+0x%x absolute, %u bytes), enable 0xffff at 0x%x, GuC source 0x%08x status 0x%08x",
+		memirqG, gBase, vfMemirqLen, memirqG + 0x440, source, status);
+	return 0;
 }
 
 // ─── The bring-up sequence ────────────────────────────────────────────────────────────────────────────────────// Milestone B, every step logged and the first blocking failure returned: GuC MMIO VF reset and interface version,
@@ -512,6 +611,7 @@ int IntelXe::vfBringup(int level) {
 			}
 		}
 	}
+	if (ctUp && gVfSemIntr) vfSemIntrApply();
 	if (level >= 5) {
 		// MSI-X, the source the PF bring-up installs (irqInit), then the GT interrupt enables. A VF has its own
 		// MSI-X capability; writes to registers the PF did not assign to it are dropped by the VF MMIO gate.
@@ -586,6 +686,10 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_bo_map);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_batch);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_engregs);
+		sysctl_register_oid(&sysctl__debug_intelxe_rpcs);
+		sysctl_register_oid(&sysctl__debug_intelxe_ctx_prio);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_sem_intr);
+		sysctl_register_oid(&sysctl__debug_intelxe_memirq);
 		sysctl_register_oid(&sysctl__debug_intelxe_pdp_raw);
 		sysctl_register_oid(&sysctl__debug_intelxe_ctx_mode);
 		sysctl_register_oid(&sysctl__debug_intelxe_pdp_mode);
@@ -641,6 +745,7 @@ int IntelXe::vfGtReset() {
 	err = firstBatchSetupOnly();
 	if (err) { say("GT reset (VF): engine setup failed (%d)\n", err); return err; }
 	gucOptInFeatures();   // xe vf_uc_load_hw: after communication + connect, the CAT error type opt-in again
+	if (gVfSemIntr) vfSemIntrApply();
 	if (irqOn) irqGtEnable();
 	tlbDone = tlbSeqno;
 	xeTlbWordPublish();
@@ -699,6 +804,10 @@ void vfSysctlUnregister() {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pdp_raw);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ggtt_batch);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_engregs);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_rpcs);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_ctx_prio);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_memirq);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_sem_intr);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pte_ae);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_bo_map);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pt_pat);

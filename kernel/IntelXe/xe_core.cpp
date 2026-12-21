@@ -2182,6 +2182,10 @@ int IntelXe::vfDeviceInit() {
 	if (scratchInit()) return ENOMEM;   // page tables in system memory: the integrated path's first real user
 	// xe vf_uc_load_hw: opt-in features (the CAT error type) after communication is up and before the default LRCs.
 	gucOptInFeatures();
+	if (gVfMemirq && !vfMemirqReady()) {   // the knob was set after ctSetup but before the golden LRCs
+		const int merr = vfMemirqPrepare();
+		if (merr) say("VF device init: memirq setup failed (%d)\n", merr);
+	}
 	const int gerr = recordGolden();
 	if (gIrqWanted && !irqOn && !irqInit()) say("VF device init: no MSI interrupt\n");
 	if (irqOn) irqGtEnable();
@@ -3543,6 +3547,11 @@ int gVfGgttBatch = 0;
 // every one of them on a VF (xe_reg_sr_apply_mmio returns early for a VF, xe_hw_engine_enable_ring is not called,
 // no engine WA/tuning, no PAT/MOCS); the default 0 follows the oracle, 1 restores the old A/B behaviour.
 int gVfEngRegs = 0;
+// debug.intelxe.rpcs: raw value for CTX_R_PWR_CLK_STATE (slot 0x43) in new VF render contexts, 0 = leave as 0.1.88
+// (i915's intel_sseu_make_rpcs computes 0 on Xe_HP: xehp_sseu_info_init leaves has_slice_pg/subslice_pg/eu_pg 0).
+// debug.intelxe.ctx_prio: 1 = set GEN12_CTX_PRIORITY bits 10:9 in the VF context descriptor of render/compute queues
+// from the queue priority, as i915's prepare_context_registration_info_v70 does for I915_ENGINE_HAS_EU_PRIORITY.
+int gVfRpcs = 0, gVfCtxPrio = 0;
 // debug.intelxe.pdp_raw / ctx_mode: the context conventions, defaulted to the i915 ones - the driver that ran real
 // PPGTT on this VF (user directive 2026-12-18: review what the old driver does and implement that). PDP0 is i915's
 // raw PML4 address (`ASSIGN_CTX_PML4` writes px_dma with no flags; xe adds PRESENT|RW|PAT) and the descriptor's
@@ -3839,8 +3848,19 @@ static const XeEngine *engineFor(uint16_t cls, uint16_t inst) {
 // class, NVL-S and later); the GuC maps logical ids to engines with the ADS mapping table (guc_mapping_table_init).
 static void queueRegister(XeQueue *q, bool enable) {
 	const XeEngine *eng = q->eng;
+	// rb7j: priority from the queue (xe_exec_queue_prio_to_guc: LOW -> NORMAL 3, NORMAL -> KMD_NORMAL 2, HIGH -> HIGH 1,
+	// kernel -> KMD_HIGH 0).
+	static const uint32_t kGucPrio[3] = {3, 2, 1};
+	const uint32_t gucPrio = q->kernel ? 0u : kGucPrio[q->prio < 3 ? q->prio : 1];
+	// debug.intelxe.ctx_prio: i915 map_guc_prio_to_lrc_desc_prio for engines with I915_ENGINE_HAS_EU_PRIORITY
+	// (render/compute): KMD_NORMAL(2) -> NORMAL (1<<9), NORMAL(3) -> LOW (0), HIGH(1)/KMD_HIGH(0) -> HIGH (2<<9).
+	uint32_t prioBits = 0;
+	if (gIsVf && gVfCtxPrio && (eng->drmClass == 0 || eng->drmClass == 4)) {
+		const uint32_t lrcPrio = gucPrio == 2 ? 1u : (gucPrio == 0 || gucPrio == 1) ? 2u : 0u;
+		prioBits = lrcPrio << 9;
+	}
 	const uint32_t desc = (q->lrcGgtt + ringSize + gGgttBase) | 1u | (uint32_t)gCtxMode << 3 | 1u << 8 |
-		(gForceRestore ? 1u << 2 : 0);   // absolute GGTT
+		(gForceRestore ? 1u << 2 : 0) | prioBits;   // absolute GGTT
 	uint32_t reg[12] = {0x4502, 1, q->gucId, eng->gucClass, q->logicalMask, 0, 0, 0, 0, 0, desc, 0};
 	gDev->guc(reg, 12, eng->gt);
 	if (!q->kernel) {   // what the GuC rejects REGISTER_CONTEXT for (IntelXeH2GRejected): the payload survives in the registry
@@ -3854,12 +3874,9 @@ static void queueRegister(XeQueue *q, bool enable) {
 		// KMD_NORMAL (KMD_HIGH for kernel queues), execution quantum (timeslice) 1 ms, preemption timeout 640 ms
 		// (CONFIG_DRM_XE_PREEMPT_TIMEOUT), no SLPC frequency request. Without them the GuC's own defaults apply, and a
 		// context that does not yield is never preempted off the engine.
-		// rb7j: priority from the queue (xe_exec_queue_prio_to_guc: LOW -> NORMAL 3, NORMAL -> KMD_NORMAL 2, HIGH -> HIGH 1,
-		// kernel -> KMD_HIGH 0), its timeslice, and for DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT the SLPM_GT_FREQUENCY KLV's
-		// SLPC_CTX_FREQ_REQ_IS_COMPUTE (bit 28): SLPC then treats the context like compute work (frequency held up).
-		static const uint32_t kGucPrio[3] = {3, 2, 1};
-		const uint32_t prio = q->kernel ? 0u : kGucPrio[q->prio < 3 ? q->prio : 1];
-		uint32_t pol[10] = {0x100b, q->gucId, 0x2003u << 16 | 1, prio, 0x2001u << 16 | 1, q->timesliceUs ? q->timesliceUs : 1000,
+		// rb7j: the queue's priority, its timeslice, and for DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT the SLPM_GT_FREQUENCY
+		// KLV's SLPC_CTX_FREQ_REQ_IS_COMPUTE (bit 28): SLPC then treats the context like compute work (frequency held up).
+		uint32_t pol[10] = {0x100b, q->gucId, 0x2003u << 16 | 1, gucPrio, 0x2001u << 16 | 1, q->timesliceUs ? q->timesliceUs : 1000,
 			0x2002u << 16 | 1, 640000, 0x2005u << 16 | 1, q->lowLatency ? 1u << 28 : 0u};
 		gDev->guc(pol, 10, eng->gt);
 	}
@@ -3953,6 +3970,28 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	} else {
 		lrcSetOffsets(regs, lrcOffsetsFor(eng->drmClass, gXePlat->graphicsVerx100), eng->base);
 		regs[CTX_CONTEXT_CONTROL] = gCtxRestore ? 0x00090008u : kXeCtxCtrlEmpty;
+	}
+	// debug.intelxe.rpcs: raw R_PWR_CLK_STATE for VF render contexts (0 = untouched, the 0.1.88 behavior; i915's
+	// intel_sseu_make_rpcs also computes 0 for Xe_HP because xehp_sseu_info_init sets no power-gating flags).
+	if (gIsVf && gVfRpcs && eng->drmClass == 0) regs[CTX_R_PWR_CLK_STATE] = (uint32_t)gVfRpcs;
+	// debug.intelxe.memirq: the VF's memory-based interrupt LRC block (xe_lrc.c set_memory_based_intr / i915
+	// init_vf_irq_reg_state): load RING_INT_MASK (base+0xa8) from the memirq enable dword, point RING_INT_STATUS_RPT_PTR
+	// (0xac) and RING_INT_SRC_RPT_PTR (0xa4) at this engine instance's memirq page, and (MSI-X) CS_INT_VEC (0x1b8) at
+	// the vector installed by irqInit. The engine writes its status/source bytes into that page instead of MMIO.
+	if (gIsVf && eng->gt == 0 && gDev->vfMemirqReady()) {
+		const uint32_t mInst = eng->phys < kMemirqPages ? eng->phys : 0;
+		const uint32_t page = gGgttBase + gDev->vfMemirqGgtt() + mInst * 0x1000;
+		const uint32_t vec = gDev->irqVector();
+		regs[CTX_LRM_INT_MASK_ENABLE] = MI_LOAD_REGISTER_MEM | MI_LRI_LRM_CS_MMIO | MI_LRM_USE_GGTT;
+		regs[CTX_INT_MASK_ENABLE_REG] = 0xa8;
+		regs[CTX_INT_MASK_ENABLE_PTR] = gGgttBase + gDev->vfMemirqGgtt() + 0x440;
+		regs[CTX_LRI_INT_REPORT_PTR] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(3) | MI_LRI_LRM_CS_MMIO | MI_LRI_FORCE_POSTED;
+		regs[CTX_INT_STATUS_REPORT_REG] = 0xac;
+		regs[CTX_INT_STATUS_REPORT_PTR] = page;
+		regs[CTX_INT_SRC_REPORT_REG] = 0xa4;
+		regs[CTX_INT_SRC_REPORT_PTR] = page + 0x400;
+		regs[CTX_CS_INT_VEC_REG] = 0x1b8;
+		regs[CTX_CS_INT_VEC_DATA] = vec << 16 | vec;
 	}
 	regs[CTX_RING_START] = q->lrcGgtt + gGgttBase;   // absolute: the GuC reads it in the PF's GGTT space
 	regs[CTX_RING_CTL] = (ringSize - 0x1000) | 1;

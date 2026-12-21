@@ -341,6 +341,8 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, pte_ae, CTLFLAG_RW, &gPteAe, 0, "A/B: 1 = e
 SYSCTL_INT(_debug_intelxe, OID_AUTO, bo_map, CTLFLAG_RW, &gBoMapMode, 0, "system BO CPU mappings: 0 = WB for all (old), 1 = honour cpu_caching (WC BOs write-combined, default), 2 = WC for all, 3 = uncached for all; new mappings take it");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_batch, CTLFLAG_RW, &gVfGgttBatch, 0, "A/B: the golden recording's job executes a tiny batch through the GGTT instead of a ring-only job (is the batch or the PPGTT walk what CATs?)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_engregs, CTLFLAG_RW, &gVfEngRegs, 0, "VF engine register writes: 0 = skipped as Linux xe does (default), 1 = written as before (RING_CMD_CCTL/HWSTAM/GFX_MODE/CSFE_CHICKEN1/PSMI_CTL/NONPRIV/HWS_PGA/RCU_MODE)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, rpcs, CTLFLAG_RW, &gVfRpcs, 0, "VF render context RPCS (CTX_R_PWR_CLK_STATE slot 0x43): 0 = unchanged (default; i915 intel_sseu_make_rpcs also computes 0 on Xe_HP), else the raw 32-bit value written to new render contexts");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, ctx_prio, CTLFLAG_RW, &gVfCtxPrio, 0, "VF context descriptor priority bits 10:9 (GEN12_CTX_PRIORITY): 0 = none (default), 1 = i915 mapping from the queue priority for render/compute queues");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pdp_raw, CTLFLAG_RW, &gPdpRaw, 0, "A/B: the context's PDP0 is the raw PML4 address (as i915 writes it) instead of address|PRESENT|RW|PAT (as xe and we do)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, ctx_mode, CTLFLAG_RW, &gCtxMode, 0, "A/B: the context descriptor's addressing mode (i915: 3 = legacy 64-bit for a 4-level VM; 0 = advanced context)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pdp_mode, CTLFLAG_RW, &gPdpMode, 0, "A/B: 0 = PDP0 is the root table's address (xe, i915 4-level); 1 = PDP0..3 are the root's entries 0..3 (i915 non-4-level, with ctx_mode 1)");
@@ -1507,6 +1509,9 @@ void IntelXe::stop(IOService *provider) {
 	vfScratchDma.unmap();
 	OSSafeReleaseNULL(vfScratchMem);
 	vfScratchPte = 0;
+	OSSafeReleaseNULL(vfMemirqMem);
+	vfMemirqLen = 0;
+	vfMemirqMapped = false;
 	vfCtUp = false;
 	OSSafeReleaseNULL(sysPage);
 	OSSafeReleaseNULL(lrc1Mem);
@@ -3181,6 +3186,15 @@ int IntelXe::ctSetup(uint32_t gt) {
 			return EPROTO;
 		}
 	}
+	// VF memory-based interrupts (debug.intelxe.memirq): allocate/map the page and register its GuC source/status
+	// addresses with SELF_CFG KLVs before CTB enable, as xe_guc_enable_communication -> xe_memirq_init_guc does.
+	if (gIsVf && !gt && gVfMemirq) {
+		const int merr = vfMemirqPrepare();
+		if (merr) {
+			say("VF memirq setup failed (%d)\n", merr);
+			return merr;
+		}
+	}
 	uint32_t ctl[2] = {0x4509, 1};
 	if ((err = mmioSend(ctl, 2, nullptr, gt))) return err;
 	say("%sCT enabled: H2G 0x%x (+0x1000), G2H 0x%x (+0x2000)\n", gt ? "media " : "", cG + gBase, cG + gBase + 0x800);
@@ -4349,18 +4363,28 @@ bool IntelXe::irqInit() {
 		return false;
 	}
 	irqOn = true;
+	irqVec = (uint32_t)index;
 	gIrqFilterOn = filter;
 	if (gIrqWake && !filter) say("irq_wake 1 has no effect: the interrupt has the plain source\n");
 	irqSource->enable();
-	wr(DG1_MSTR_TILE_INTR, 1u << 31);
-	(void)rd(DG1_MSTR_TILE_INTR);
-	say("MSI interrupt index %d enabled\n", index);
+	if (vfMemirqActive()) {
+		say("MSI interrupt index %d enabled (VF memirq: DG1_MSTR_TILE_INTR left to the PF)\n", index);
+	} else {
+		wr(DG1_MSTR_TILE_INTR, 1u << 31);
+		(void)rd(DG1_MSTR_TILE_INTR);
+		say("MSI interrupt index %d enabled\n", index);
+	}
 	return true;
 }
 
 // xe_irq_enable_hwe (GT_MI_USER_INTERRUPT | GT_FLUSH_COMPLETE_INTERRUPT per engine class, unmasked per instance) and
 // guc_enable_irq (GUC2HOST: the shared enable, the primary GuC's mask bit in ENGINE1).
 void IntelXe::irqGtEnable() {
+	if (vfMemirqActive()) {
+		// xe/i915 on a VF: no GT-level MMIO interrupt programming; GuC and engines report through the memirq page.
+		LOG("VF memirq: GT interrupt enables skipped (memory-based interrupts)");
+		return;
+	}
 	const uint32_t common = 1u << 0 | 1u << 4;
 	wr(RENDER_COPY_INTR_ENABLE, common << 16 | common);
 	wr(CCS_RSVD_INTR_ENABLE, common << 16);
@@ -4373,7 +4397,7 @@ void IntelXe::irqGtEnable() {
 }
 
 void IntelXe::irqTeardown() {
-	if (bar0 && irqOn) wr(DG1_MSTR_TILE_INTR, 0);
+	if (bar0 && irqOn && !vfMemirqActive()) wr(DG1_MSTR_TILE_INTR, 0);
 	irqOn = false;
 	if (irqSource) {
 		irqSource->disable();
@@ -4392,6 +4416,10 @@ bool IntelXe::irqPending() { return bar0 && irqOn && (rd(DG1_MSTR_TILE_INTR) & 0
 
 void IntelXe::irqHandle() {
 	if (!bar0 || !irqOn) return;
+	if (vfMemirqActive()) {
+		irqMemirq();
+		return;
+	}
 	irqActive = 1;
 	wr(DG1_MSTR_TILE_INTR, 0);
 	const uint32_t tile = rd(DG1_MSTR_TILE_INTR);
@@ -4450,6 +4478,60 @@ void IntelXe::irqHandle() {
 	if (gtEvent || g2h[0] || g2h[1]) gStats.gtIrqs++;
 	if (g2h[0]) gucPollGt(0);
 	if (g2h[1] && mCtOn) gucPollGt(MEDIA_GT_GSI_OFFSET);
+	xeIrqEvent(gtEvent);
+	irqActive = 0;
+}
+
+// VF memory-based interrupts (xe_memirq_handler): the engine/GuC write 0xff into the source byte and 16 status bytes
+// per vector in the memirq page. With MSI-X each engine instance has its own page and all engines of a class use the
+// class's instance-0 interrupt offset (xe_hw_engine.c get_msix_irq_offset): RCS0=0, BCS0=15, CCS=4, VCS=32, VECS=63.
+// The page is PAT 2 (UC on Xe_LPG): clflush before reading and after clearing the bytes.
+static uint32_t memirqClassOffset(uint16_t drmClass) {
+	switch (drmClass) {
+		case 0: return 0;    // INTR_RCS0 (bit 0)
+		case 1: return 15;   // INTR_BCS(0) (bit 15)
+		case 4: return 4;    // INTR_CCS(0) (bit 4)
+		case 2: return 32;   // INTR_VCS(0) (bit 0 of GT_INTR_DW1)
+		case 3: return 63;   // INTR_VECS(0) (bit 31 of GT_INTR_DW1)
+		default: return 0;
+	}
+}
+
+void IntelXe::irqMemirq() {
+	if (!vfMemirqMem) return;
+	uint8_t *base = static_cast<uint8_t *>(vfMemirqMem->getBytesNoCopy());
+	if (!base) return;
+	irqActive = 1;
+	flushRange(base, vfMemirqLen);
+	bool gtEvent = false, g2h = false;
+	auto take = [](uint8_t *p) {
+		const uint8_t v = *p;
+		if (v) *p = 0;
+		return v != 0;
+	};
+	for (uint32_t i = 0; i < gNumEngines; i++) {
+		const XeEngine &e = gEngines[i];
+		if (e.gt) continue;
+		const uint32_t inst = e.phys < kMemirqPages ? e.phys : 0;
+		const uint32_t off = memirqClassOffset(e.drmClass);
+		uint8_t *page = base + inst * 0x1000;
+		uint8_t *src = page + 0x400 + off;
+		uint8_t *st = page + off * 16;
+		if (take(src)) {
+			if (take(st)) gtEvent = true;   // GT_RENDER_USER_INTERRUPT = bit 0 -> status byte 0
+		}
+	}
+	// GuC: source at +0x400 + ilog2(INTR_GUC=25), status at +25*16; GUC_INTR_GUC2HOST is bit 15 -> status byte 15.
+	uint8_t *gsrc = base + 0x400 + 25;
+	uint8_t *gst = base + 25 * 16;
+	if (take(gsrc)) {
+		if (take(gst + 15)) g2h = true;
+	}
+	flushRange(base, vfMemirqLen);
+	irqCount++;
+	gStats.irqs++;
+	if (gtEvent || g2h) gStats.gtIrqs++;
+	if (g2h) gucPollGt(0);
 	xeIrqEvent(gtEvent);
 	irqActive = 0;
 }

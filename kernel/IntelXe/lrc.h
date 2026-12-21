@@ -156,6 +156,9 @@ static inline const uint8_t *lrcOffsetsFor(uint16_t drmClass, uint32_t gfxVer) {
 #define   MI_LRI_LRM_CS_MMIO (1u << 19)
 #define   MI_LRI_FORCE_POSTED (1u << 12)
 #define   MI_LRI_NUM_REGS(x) (2 * (x) + 1 - 2)
+// MI_LOAD_REGISTER_MEM (4 dwords: opcode | length 2, register, GGTT address lo/hi); MI_LRM_USE_GGTT selects GGTT.
+#define MI_LOAD_REGISTER_MEM (MI_INSTR(0x29) | 2u)
+#define   MI_LRM_USE_GGTT (1u << 22)
 
 // Context image dword indices (regs/xe_lrc_layout.h)
 #define CTX_CONTEXT_CONTROL (0x02 + 1)
@@ -170,6 +173,18 @@ static inline const uint8_t *lrcOffsetsFor(uint16_t drmClass, uint32_t gfxVer) {
 #define CTX_BB_ADDR_UDW (0x0c + 1)   // slots 0x0c/0x0d: reg 0x168, then its value
 #define CTX_BB_ADDR (0x0e + 1)       // slots 0x0e/0x0f: reg 0x140
 #define CTX_BB_STATE (0x10 + 1)      // slots 0x10/0x11: reg 0x110
+#define CTX_R_PWR_CLK_STATE (0x42 + 1)   // 0x43: the R_PWR_CLK_STATE value in the LRI pair at 0x42/0x43
+// VF memory-based interrupts (xe_lrc.c set_memory_based_intr / i915 init_vf_irq_reg_state): LRC slots 0x50..0x5b.
+#define CTX_LRM_INT_MASK_ENABLE 0x50
+#define CTX_INT_MASK_ENABLE_REG (CTX_LRM_INT_MASK_ENABLE + 1)
+#define CTX_INT_MASK_ENABLE_PTR (CTX_LRM_INT_MASK_ENABLE + 2)
+#define CTX_LRI_INT_REPORT_PTR 0x55
+#define CTX_INT_STATUS_REPORT_REG (CTX_LRI_INT_REPORT_PTR + 1)
+#define CTX_INT_STATUS_REPORT_PTR (CTX_LRI_INT_REPORT_PTR + 2)
+#define CTX_INT_SRC_REPORT_REG (CTX_LRI_INT_REPORT_PTR + 3)
+#define CTX_INT_SRC_REPORT_PTR (CTX_LRI_INT_REPORT_PTR + 4)
+#define CTX_CS_INT_VEC_REG 0x5a
+#define CTX_CS_INT_VEC_DATA (CTX_CS_INT_VEC_REG + 1)
 
 static inline void lrcSetOffsets(uint32_t *regs, const uint8_t *data, uint32_t base) {
 	while (*data) {
