@@ -54,6 +54,7 @@ SYSCTL_PROC(_debug_intelxe, OID_AUTO, vf_relay, CTLTYPE_INT | CTLFLAG_RW, nullpt
 // memory-based interrupt page, registers its GuC source/status KLVs, puts the LRC block (0x50..0x5b) into new
 // contexts and switches irqHandle to the memirq page (xe_memirq.c / i915 init_vf_irq_reg_state).
 int gVfSemIntr = 0, gVfMemirq = 1;   // memirq default 1 on the VF path (0.1.91 WS soak); 0 = old DG1 MMIO path
+int gVfMedia = 0;                    // media GT VF bring-up knob: 0 = off (old behavior), 1 = bootstrap + CT relay on enable
 static int vfSemIntrHandler SYSCTL_HANDLER_ARGS {
 	int v = gVfSemIntr;
 	const int err = sysctl_handle_int(oidp, &v, 0, req);
@@ -87,6 +88,22 @@ static int vfMemirqHandler SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, memirq, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfMemirqHandler, "I",
 	"VF memory-based interrupts: 1 = memirq page + GuC KLVs + LRC slots 0x50..0x5b (VF default), 0 = DG1 MMIO path");
+static int vfMediaHandler SYSCTL_HANDLER_ARGS {
+	int v = gVfMedia;
+	const int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr) return err;
+	if (v != 0 && v != 1) return EINVAL;
+	gVfMedia = v;
+	if (v && gVfDev) {
+		const bool ok = gVfDev->mediaUp();
+		LOG("VF media: debug.intelxe.vf_media=1 -> %s", ok ? "media GT up" : "media bring-up failed");
+		if (!ok) return EIO;
+	}
+	LOG("VF media: debug.intelxe.vf_media=%d", v);
+	return 0;
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, vf_media, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfMediaHandler, "I",
+	"VF media GT bring-up: 0 = off (default), 1 = bootstrap the media GuC and its CT relay (video queues)");
 static bool vfOidRegistered = false;
 
 // ─── ABI (Linux xe / i915 headers, named per exchange below) ─────────────────────────────────────────────────────
@@ -136,21 +153,24 @@ int gVfUpRenderOnly = 0;
 // state on the host survives it) it may answer RETRY forever while the rest of the relay is still usable. 1 skips
 // VF2GUC_VF_RESET and goes straight to the version match - try it before asking for a host reboot.
 int gVfSkipReset = 0;
-int IntelXe::vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4]) {
+int IntelXe::vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4], uint32_t gt) {
 	if (!bar0) return ENXIO;
 	if (len < 1 || len > 4) return EINVAL;
+	const uint32_t flag0 = gt ? MED_VF_SW_FLAG0 : VF_SW_FLAG0;
+	const uint32_t hostInt = gt ? MED_GUC_HOST_INTERRUPT : GUC_HOST_INTERRUPT;
+	const char *who = gt ? "VF media" : "VF";
 	uint32_t h = 0;
 	for (uint32_t tries = 0;; tries++) {
-		for (uint32_t i = 0; i < len; i++) wr(VF_SW_FLAG0 + 4 * i, req[i]);
-		(void)rd(VF_SW_FLAG0 + 12);   // post the request before notifying
-		wr(GUC_HOST_INTERRUPT, 0);
+		for (uint32_t i = 0; i < len; i++) wr(flag0 + 4 * i, req[i]);
+		(void)rd(flag0 + 12);   // post the request before notifying
+		wr(hostInt, 0);
 		h = 0;
-		if (!waitFor(VF_SW_FLAG0, HXG_ORIGIN, HXG_ORIGIN, (uint32_t)gVfGucWaitMs * 1000, &h)) {
-			LOG("VF: MMIO 0x%04x: no reply from the GuC (VF_SW_FLAG0 0x%08x, sent 0x%08x 0x%08x)", req[0] & 0xffff, h,
+		if (!waitFor(flag0, HXG_ORIGIN, HXG_ORIGIN, (uint32_t)gVfGucWaitMs * 1000, &h)) {
+			LOG("%s: MMIO 0x%04x: no reply from the GuC (VF_SW_FLAG0 0x%08x, sent 0x%08x 0x%08x)", who, req[0] & 0xffff, h,
 				req[0], len > 1 ? req[1] : 0);
 			return ETIMEDOUT;
 		}
-		if (((h >> 28) & 7) == 3) waitFor(VF_SW_FLAG0, 6u << 28, 6u << 28, (uint32_t)gVfGucBusyMs * 1000, &h);   // BUSY, then the result
+		if (((h >> 28) & 7) == 3) waitFor(flag0, 6u << 28, 6u << 28, (uint32_t)gVfGucBusyMs * 1000, &h);   // BUSY, then the result
 		// HXG RETRY asks for the request to be sent again (i915 re-posts it, the Windows driver gives up): re-post,
 		// bounded by debug.intelxe.vf_guc_retries.
 		if (((h >> 28) & 7) == HXG_TYPE_RETRY && tries < (uint32_t)gVfGucRetries) {
@@ -160,20 +180,21 @@ int IntelXe::vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4]) {
 		break;
 	}
 	if (reply)
-		for (uint32_t i = 0; i < 4; i++) reply[i] = i ? rd(VF_SW_FLAG0 + 4 * i) : h;
+		for (uint32_t i = 0; i < 4; i++) reply[i] = i ? rd(flag0 + 4 * i) : h;
 	const uint32_t type = (h >> 28) & 7;
 	if (type == HXG_TYPE_SUCCESS) return 0;
-	LOG("VF: MMIO 0x%04x: GuC %s 0x%08x (payload 0x%08x 0x%08x 0x%08x)", req[0] & 0xffff,
+	LOG("%s: MMIO 0x%04x: GuC %s 0x%08x (payload 0x%08x 0x%08x 0x%08x)", who, req[0] & 0xffff,
 		type == HXG_TYPE_FAILURE ? "failure" : type == HXG_TYPE_RETRY ? "retry" : "unexpected reply", h,
-		rd(VF_SW_FLAG0 + 4), rd(VF_SW_FLAG0 + 8), rd(VF_SW_FLAG0 + 12));
+		rd(flag0 + 4), rd(flag0 + 8), rd(flag0 + 12));
 	return EIO;
 }
 
 // xe vf_reset_guc_state: VF2GUC_VF_RESET, retried only on timeout (10 tries). Resets the GuC's per-VF state before any
 // other VF message; the reply is a bare success.
-int IntelXe::vfGucReset() {
+int IntelXe::vfGucReset(uint32_t gt) {
+	const char *who = gt ? "VF media" : "VF";
 	if (gVfSkipReset) {
-		LOG("VF: GuC VF reset skipped (debug.intelxe.vf_skip_reset)");
+		LOG("%s: GuC VF reset skipped (debug.intelxe.vf_skip_reset)", who);
 		return 0;
 	}
 	const uint32_t req[1] = {VF2GUC_VF_RESET};
@@ -183,56 +204,58 @@ int IntelXe::vfGucReset() {
 	for (uint32_t i = 0; i < (uint32_t)gVfResetTries; i++) {
 		if (i && gVfResetDelayMs > 0) IOSleep(gVfResetDelayMs);
 		uint32_t r[4] = {};
-		err = vfGucMmio(req, 1, r);
+		err = vfGucMmio(req, 1, r, gt);
 		if (!err) {
-			LOG("VF: GuC VF reset done (reply 0x%08x)", r[0]);
+			LOG("%s: GuC VF reset done (reply 0x%08x)", who, r[0]);
 			return 0;
 		}
-		LOG("VF: GuC VF reset not accepted (%d), retry %u/%d", err, i + 1, gVfResetTries);
+		LOG("%s: GuC VF reset not accepted (%d), retry %u/%d", who, err, i + 1, gVfResetTries);
 	}
 	return err;
 }
 
 // xe vf_handshake_with_guc: VF2GUC_MATCH_VERSION proposes the VF interface version (BRANCH/MAJOR/MINOR, ANY = 0) and
 // the GuC answers (response[1]) with branch 31:24, major 23:16, minor 15:8, patch 7:0.
-int IntelXe::vfGucMatchVersion(uint32_t *found) {
+int IntelXe::vfGucMatchVersion(uint32_t *found, uint32_t gt) {
+	const char *who = gt ? "VF media" : "VF";
 	uint32_t req[2] = {VF2GUC_MATCH_VERSION, kGucVerWanted};
 	uint32_t r[4] = {};
-	const int err = vfGucMmio(req, 2, r);
+	const int err = vfGucMmio(req, 2, r, gt);
 	if (err) {
-		LOG("VF: GuC version match 1.2 failed (%d); asking which VF interface version exists", err);
+		LOG("%s: GuC version match 1.2 failed (%d); asking which VF interface version exists", who, err);
 		req[1] = 0;   // BRANCH_ANY | MAJOR_ANY | MINOR_ANY
 		uint32_t any[4] = {};
-		if (!vfGucMmio(req, 2, any))
-			LOG("VF: the GuC reports VF interface version %u.%u.%u.%u", any[1] >> 24, (any[1] >> 16) & 0xff,
+		if (!vfGucMmio(req, 2, any, gt))
+			LOG("%s: the GuC reports VF interface version %u.%u.%u.%u", who, any[1] >> 24, (any[1] >> 16) & 0xff,
 				(any[1] >> 8) & 0xff, any[1] & 0xff);
 		return err;
 	}
-	if (r[0] & 0x0fff0000) LOG("VF: version match reply has MBZ bits set: 0x%08x", r[0]);
+	if (r[0] & 0x0fff0000) LOG("%s: version match reply has MBZ bits set: 0x%08x", who, r[0]);
 	*found = r[1];
-	LOG("VF: GuC VF interface version %u.%u.%u.%u (asked 1.2)", r[1] >> 24, (r[1] >> 16) & 0xff, (r[1] >> 8) & 0xff,
+	LOG("%s: GuC VF interface version %u.%u.%u.%u (asked 1.2)", who, r[1] >> 24, (r[1] >> 16) & 0xff, (r[1] >> 8) & 0xff,
 		r[1] & 0xff);
 	return 0;
 }
 
 // xe guc_action_query_single_klv: VF2GUC_QUERY_SINGLE_KLV by key; the reply header's LENGTH (15:0) is the value size
 // in dwords, the value itself follows in flags 1..3 (at most 3 dwords).
-int IntelXe::vfQueryKLV(uint32_t key, uint32_t *value, uint32_t len) {
+int IntelXe::vfQueryKLV(uint32_t key, uint32_t *value, uint32_t len, uint32_t gt) {
 	const uint32_t req[2] = {VF2GUC_QUERY_SINGLE_KLV, key};
 	uint32_t r[4] = {};
-	const int err = vfGucMmio(req, 2, r);
+	const int err = vfGucMmio(req, 2, r, gt);
 	if (err) return err;
+	const char *who = gt ? "VF media" : "VF";
 	if (r[0] & 0x0fff0000) {
-		LOG("VF: KLV 0x%04x: MBZ bits set in the reply: 0x%08x", key, r[0]);
+		LOG("%s: KLV 0x%04x: MBZ bits set in the reply: 0x%08x", who, key, r[0]);
 		return EPROTO;
 	}
 	const uint32_t got = r[0] & 0xffff;
 	if (got > len) {
-		LOG("VF: KLV 0x%04x: %u dwords, room for %u", key, got, len);
+		LOG("%s: KLV 0x%04x: %u dwords, room for %u", who, key, got, len);
 		return EOVERFLOW;
 	}
 	if (got < len) {
-		LOG("VF: KLV 0x%04x: only %u of %u dwords: 0x%08x", key, got, len, r[1]);
+		LOG("%s: KLV 0x%04x: only %u of %u dwords: 0x%08x", who, key, got, len, r[1]);
 		return ENODATA;
 	}
 	for (uint32_t i = 0; i < len && i < 3; i++) value[i] = r[1 + i];
@@ -278,7 +301,10 @@ static constexpr uint32_t RPM_CONFIG0 = 0xd00, MIRROR_FUSE3 = 0x9118, PAVP_FUSE1
 
 // i915 vf_get_runtime_info_mmio: the PF owns the allow-list of registers a VF may not read, so ask it for the fuse
 // set it exposes to a VF (intel_iov_query.c mtl_early_regs - the engine topology the PF bring-up reads directly).
-// Up to 3 offsets per exchange (OFFSET1 can't be zero), the reply's DATA1..3 are the values.
+// The i915 PF's mtl_runtime_regs also carries the standalone media GT's fuse and HuC status at their absolute
+// offsets (0x389140, 0x38c1dc), which is how the media GT's VDBOX/VEBOX enable mask is read on a VF.
+// Up to 3 offsets per exchange (OFFSET1 can't be zero), the reply's DATA1..3 are the values; a chunk the PF refuses
+// is retried one offset at a time so one missing entry does not hide the rest.
 int IntelXe::vfQueryRuntimeMmio() {
 	static const struct { uint32_t off; const char *name; } ask[] = {
 		{RPM_CONFIG0, "RPM_CONFIG0"}, {kXeFuse4, "FUSE4"}, {MIRROR_FUSE3, "MIRROR_FUSE3"},
@@ -286,20 +312,29 @@ int IntelXe::vfQueryRuntimeMmio() {
 		{GT_VEBOX_VDBOX_DISABLE, "VEBOX_VDBOX_DISABLE"}, {XEHP_GT_COMPUTE_DSS_ENABLE, "COMPUTE_DSS"},
 		{XEHPC_GT_COMPUTE_DSS_ENABLE_EXT, "COMPUTE_DSS_EXT"}, {CTC_MODE, "CTC_MODE"},
 		{HUC_KERNEL_LOAD_INFO, "HUC_LOAD_INFO"}, {GSC_HECI1_FWSTS5, "GSC_HECI1_FWSTS5"},
+		{MEDIA_GT_GSI_OFFSET + GT_VEBOX_VDBOX_DISABLE, "MEDIA_VEBOX_VDBOX_DISABLE"},
+		{MEDIA_GT_GSI_OFFSET + HUC_KERNEL_LOAD_INFO, "MEDIA_HUC_LOAD_INFO"},
 	};
 	const uint32_t n = sizeof(ask) / sizeof(ask[0]);
 	int err = 0;
 	vfRuntimeRegN = 0;
+	auto store = [&](uint32_t off, uint32_t val) {
+		if (vfRuntimeRegN < 16) vfRuntimeRegs[vfRuntimeRegN++] = {off, val};
+	};
 	for (uint32_t i = 0; i < n; i += 3) {
 		const uint32_t data[3] = {ask[i].off, i + 1 < n ? ask[i + 1].off : 0, i + 2 < n ? ask[i + 2].off : 0};
 		uint32_t r[4] = {};
 		const int e = vfMmioRelay(IOV_OP_GET_RUNTIME, kRelayMagic, data, r);
-		if (e) {
-			err = e;
+		if (!e) {
+			for (uint32_t k = 0; k < 3 && data[k]; k++) store(data[k], r[1 + k]);
 			continue;
 		}
-		for (uint32_t k = 0; k < 3 && data[k]; k++)
-			if (vfRuntimeRegN < 16) vfRuntimeRegs[vfRuntimeRegN++] = {data[k], r[1 + k]};
+		err = e;
+		for (uint32_t k = 0; k < 3 && data[k]; k++) {
+			const uint32_t one[3] = {data[k], 0, 0};
+			uint32_t rr[4] = {};
+			if (!vfMmioRelay(IOV_OP_GET_RUNTIME, kRelayMagic, one, rr)) store(data[k], rr[1]);
+		}
 	}
 	vfPrintRuntime();
 	return err;
@@ -380,34 +415,86 @@ int IntelXe::ctRecv(uint32_t *buf, uint32_t bufLen, uint32_t *got, uint32_t want
 // xe relay_action_handshake over the CT: an HXG REQUEST VF2GUC_RELAY_TO_PF carrying the relay id and the inner VF/PF
 // message (HXG request 0x0001, MAJOR:MINOR). The PF's reply arrives as the GUC2VF_RELAY_FROM_PF event with the same
 // id: event[1] relay id, event[2] inner response header, event[3] agreed MAJOR:MINOR. Requires a working CT.
-int IntelXe::vfCtRelayHandshake() {
+int IntelXe::vfCtRelayHandshake(uint32_t gt) {
+	const char *who = gt ? "VF media CT relay" : "VF CT relay";
 	const uint32_t rid = ++vfRelayId;
 	const uint32_t outer[4] = {VF2GUC_RELAY_TO_PF, rid, 0x0001, kIovAbiMajor << 16 | kIovAbiMinor};
-	LOG("VF CT relay: sending handshake relay id %u (ABI %u.%u)", rid, kIovAbiMajor, kIovAbiMinor);
-	const int serr = ctSend(outer, 4, 0, true);
+	LOG("%s: sending handshake relay id %u (ABI %u.%u)", who, rid, kIovAbiMajor, kIovAbiMinor);
+	const int serr = ctSend(outer, 4, gt, true);
 	if (serr) {
-		LOG("VF CT relay: send failed (%d)", serr);
+		LOG("%s: send failed (%d)", who, serr);
 		return serr;
 	}
 	uint32_t msg[64] = {}, n = 0;
-	const int err = ctRecv(msg, 64, &n, GUC2VF_RELAY_FROM_PF, kRelayTimeoutMs, 0);
+	const int err = ctRecv(msg, 64, &n, GUC2VF_RELAY_FROM_PF, kRelayTimeoutMs, gt);
 	if (err) return err;
 	if (n < 3) {
-		LOG("VF CT relay: reply too short (%u dwords)", n);
+		LOG("%s: reply too short (%u dwords)", who, n);
 		return EPROTO;
 	}
 	if (msg[1] != rid) {
-		LOG("VF CT relay: reply for relay id %u, not %u", msg[1], rid);
+		LOG("%s: reply for relay id %u, not %u", who, msg[1], rid);
 		return EPROTO;
 	}
 	const uint32_t type = (msg[2] >> 28) & 7;
-	LOG("VF CT relay: handshake reply type %u: 0x%08x 0x%08x", type, msg[2], n > 3 ? msg[3] : 0);
+	LOG("%s: handshake reply type %u: 0x%08x 0x%08x", who, type, msg[2], n > 3 ? msg[3] : 0);
 	if (type != HXG_TYPE_SUCCESS) return EIO;
 	const uint32_t major = msg[3] >> 16, minor = msg[3] & 0xffff;
-	vfPfVersion = msg[3];
-	LOG("VF CT relay: VF/PF ABI %u.%u agreed", major, minor);
+	if (!gt) vfPfVersion = msg[3];
+	LOG("%s: VF/PF ABI %u.%u agreed", who, major, minor);
 	if (!major) return ENODATA;
-	vfCtUp = true;   // xe vf_uc_load_hw: submission_state.enabled before the golden LRCs; gates VF GGTT invalidations
+	if (!gt) vfCtUp = true;   // xe vf_uc_load_hw: submission_state.enabled before the golden LRCs; gates VF GGTT invalidations
+	return 0;
+}
+
+// VF media GT bootstrap (debug.intelxe.vf_media): the media GuC's MMIO channel (MED_VF_SW_FLAG0 /
+// MED_GUC_HOST_INTERRUPT, xe_guc_comm_init_early) runs its own VF reset, version match and GMD_ID KLV; the media CT
+// is then configured with the same SELF_CFG KLVs and enabled over that channel (xe_guc_enable_communication ->
+// xe_guc_ct_enable, per GT), and its VF/PF relay handshake (xe_gt_sriov_vf_connect) runs over the media CT. The
+// media fuses themselves come from the primary runtime query (i915 PF's mtl_runtime_regs carries 0x389140 and
+// 0x38c1dc), so rd(MEDIA_GT_GSI_OFFSET + GT_VEBOX_VDBOX_DISABLE) already sees the PF's media value.
+int IntelXe::vfMediaBootstrap() {
+	constexpr uint32_t M = MEDIA_GT_GSI_OFFSET;
+	if (!gIsVf) return EPERM;
+	if (!vfGgttSize) {
+		LOG("VF media: no GGTT window from the PF");
+		return ENODEV;
+	}
+	LOG("VF media: bootstrap (media GuC MMIO channel + CT relay)");
+	int err = vfGucReset(M);
+	if (err) {
+		LOG("VF media: GuC VF reset failed (%d)", err);
+		return err;
+	}
+	err = vfGucMatchVersion(&vfMediaGucVersion, M);
+	if (err) {
+		LOG("VF media: GuC version match failed (%d)", err);
+		return err;
+	}
+	uint32_t mg = 0;
+	if (!vfQueryKLV(KLV_GLOBAL_GMD_ID, &mg, 1, M) && mg) {
+		vfMediaGmdid = mg;
+		LOG("VF media: GMD_ID 0x%08x (media %u.%02u rev %u)", mg, mg >> 22, (mg >> 14) & 0xff, mg & 0x3f);
+	} else {
+		const uint32_t mv = gXePlat ? gXePlat->mediaVerx100 : 1300;
+		vfMediaGmdid = (mv / 100) << 22 | (mv % 100) << 14;
+		LOG("VF media: GMD_ID KLV unavailable, platform media %u.%02u -> 0x%08x", mv / 100, mv % 100, vfMediaGmdid);
+	}
+	err = ctSetup(M);
+	if (err) {
+		LOG("VF media: CT setup failed (%d)", err);
+		return err;
+	}
+	err = vfCtRelayHandshake(M);
+	if (err) {
+		LOG("VF media: CT relay handshake failed (%d)", err);
+		return err;
+	}
+	mTlbDone = tlbSeqno;
+	mCtOn = true;
+	xeTlbWordPublish();
+	LOG("VF media: CT up (GuC %u.%u.%u.%u, mTlbDone %u)", vfMediaGucVersion >> 24, (vfMediaGucVersion >> 16) & 0xff,
+		(vfMediaGucVersion >> 8) & 0xff, vfMediaGucVersion & 0xff, mTlbDone);
 	return 0;
 }
 
@@ -425,6 +512,7 @@ uint32_t IntelXe::vfRegRead(uint32_t off) {
 	for (uint32_t i = 0; i < vfRuntimeRegN; i++)
 		if (vfRuntimeRegs[i].offset == off) return vfRuntimeRegs[i].value;
 	if (off == GMD_ID && vfGmdid) return vfGmdid;
+	if (off == MEDIA_GT_GSI_OFFSET + GMD_ID && vfMediaGmdid) return vfMediaGmdid;
 	return *reinterpret_cast<volatile uint32_t *>(bar0->getVirtualAddress() + off);
 }
 
@@ -727,6 +815,7 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_ctx_prio);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_sem_intr);
 		sysctl_register_oid(&sysctl__debug_intelxe_memirq);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_media);
 		sysctl_register_oid(&sysctl__debug_intelxe_pdp_raw);
 		sysctl_register_oid(&sysctl__debug_intelxe_ctx_mode);
 		sysctl_register_oid(&sysctl__debug_intelxe_pdp_mode);
@@ -844,6 +933,7 @@ void vfSysctlUnregister() {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_rpcs);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ctx_prio);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_memirq);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_media);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_sem_intr);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pte_ae);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_bo_map);

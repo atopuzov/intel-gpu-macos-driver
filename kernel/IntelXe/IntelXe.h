@@ -134,6 +134,7 @@ private:
 	uint32_t vfNumCtxs {0}, vfNumDbs {0}, vfBeginCtx {0}, vfBeginDb {0}, vfTileMask {0};
 	uint32_t vfExecQuantum {0}, vfPreemptTimeout {0}, vfSchedPriority {0};
 	uint32_t vfGucVersion {0}, vfPfVersion {0}, vfGmdid {0}, vfPagingEngines {0};
+	uint32_t vfMediaGmdid {0}, vfMediaGucVersion {0};   // media GT (gt1): GMD_ID KLV and GuC ABI version on its own MMIO channel
 	int32_t vfSchedGroups {-1};
 	uint32_t vfRelayId {0};
 	// The primary GuC's CT relay is up (vfCtRelayHandshake succeeded, cleared by every ctSetup/vfGtReset): what
@@ -165,13 +166,14 @@ private:
 	void vfSurvey();   // the read-only VF register survey, then vfBringup when the boot-arg asks for it (xe_vf.cpp)
 	// xe_vf.cpp: the VF bring-up (docs/design/DESIGN-vf-port.md milestone B), every step logged.
 	int vfBringup(int level);
+	int vfMediaBootstrap();   // xe_vf.cpp: media GuC VF reset/match/KLV + CT setup/relay (gVfMedia knob)
 	int vfGtReset();      // xe_vf.cpp: the VF's GT reset (GuC VF reset + CT + engines), gtReset/gpuResume on a VF
 	int vfDeviceInit();   // xe_core.cpp: the VF's share of bringUp (memory, GGTT, interrupts)
 	uint32_t vfRegRead(uint32_t off);   // rd() on a VF: the PF's runtime value, else MMIO (xe_gt_sriov_vf_read32)
-	int vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4]);
-	int vfGucReset();
-	int vfGucMatchVersion(uint32_t *found);
-	int vfQueryKLV(uint32_t key, uint32_t *value, uint32_t len);
+	int vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4], uint32_t gt = 0);
+	int vfGucReset(uint32_t gt = 0);
+	int vfGucMatchVersion(uint32_t *found, uint32_t gt = 0);
+	int vfQueryKLV(uint32_t key, uint32_t *value, uint32_t len, uint32_t gt = 0);
 	int vfMmioRelay(uint32_t opcode, uint32_t magic, const uint32_t data[3], uint32_t reply[4]);
 	int vfRelayHandshake();
 	int vfQueryRuntimeMmio();
@@ -180,7 +182,7 @@ private:
 	void vfGgttPlan();         // our fixed GGTT slots against the PF's window (read-only)
 	void vfSubmissionPlan();   // the PF's context/doorbell ranges against what the driver numbers
 	int ctRecv(uint32_t *buf, uint32_t bufLen, uint32_t *got, uint32_t wantAction, uint32_t timeoutMs, uint32_t gt = 0);
-	int vfCtRelayHandshake();
+	int vfCtRelayHandshake(uint32_t gt = 0);
 	int pcodeInitStatus();         // takes gPcodeLock
 	int pcodeInitStatusLocked();   // caller holds gPcodeLock
 	int pcodeReadLocked(uint32_t mbox, uint32_t *val0, uint32_t *val1);   // caller holds gPcodeLock
@@ -429,6 +431,7 @@ extern int gVfRpcs;          // debug.intelxe.rpcs: raw CTX_R_PWR_CLK_STATE for 
 extern int gVfCtxPrio;       // debug.intelxe.ctx_prio: 1 = i915 GEN12_CTX_PRIORITY bits in VF render/compute descriptors
 extern int gVfSemIntr;       // debug.intelxe.vf_sem_intr: 1 = GEN12_GUC_SEM_INTR_ENABLES = 0x800000ff
 extern int gVfMemirq;        // debug.intelxe.memirq: 1 = VF memory-based interrupts (page, GuC KLVs, LRC slots, handler)
+extern int gVfMedia;         // debug.intelxe.vf_media: 1 = media GT VF bring-up (GuC MMIO + CT relay, video queues)
 extern int gVfHwconfig;      // debug.intelxe.vf_hwconfig: 1 = fetch GET_HWCONFIG on a VF (default), 0 = skip/return 0 bytes
 extern int gVfLrcWa;         // debug.intelxe.vf_lrc_wa: 1 = Xe_LPG LRC workarounds + SVG golden state (default), 0 = skip
 extern int gVfRingWa;        // debug.intelxe.vf_ring_wa: 1 = Xe_LPG ring WAs (Wa_14016712196, CCS_AUX_INV), 0 = skip

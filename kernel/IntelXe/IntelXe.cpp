@@ -4019,6 +4019,7 @@ int IntelXe::ppgttTest() {
 // Per-engine forcewake of the media GT (xe_force_wake_init_engines): FORCEWAKE_MEDIA_VDBOX(n) 0xa540 + 4n / ack 0xd50 + 4n,
 // FORCEWAKE_MEDIA_VEBOX(n) 0xa560 + 4n / ack 0xd70 + 4n, at +0x380000, for the fused-in instances.
 bool IntelXe::mediaEngineWake(bool on) {
+	if (gIsVf) return true;   // VF forcewake writes are dropped and their acks read zero; the PF owns media power
 	constexpr uint32_t M = MEDIA_GT_GSI_OFFSET;
 	bool ok = true;
 	for (uint32_t i = 0; i < 8; i++) {
@@ -4046,8 +4047,15 @@ int IntelXe::mediaGucLoad() {
 	if (!mapBar0()) return ENXIO;
 	if (!mMiscMem) mMiscMem = alloc(mMiscSize, false);
 	if (!mMiscMem) return ENOMEM;
-	mCtOn = false;
-	if (!forcewake(true, M)) return ETIMEDOUT;
+	if (gIsVf) {
+		if (!gVfMedia) return ENODEV;
+		if (mCtOn) return 0;
+		const int berr = vfMediaBootstrap();
+		if (berr) return berr;
+	} else {
+		mCtOn = false;
+		if (!forcewake(true, M)) return ETIMEDOUT;
+	}
 	uint32_t g = rd(M + GMD_ID), fuse = rd(M + GT_VEBOX_VDBOX_DISABLE);   // Xe_HP+: enable bits, VDBOX 7:0, VEBOX 19:16
 	mVdbox = fuse & 0xff & xePlatformEngines(gXePlat, XE_HW_ENGINE_VCS0, 8);     // read_media_fuses: of the engine mask
 	mVebox = (fuse >> 16) & 0xf & xePlatformEngines(gXePlat, XE_HW_ENGINE_VECS0, 4);
@@ -4055,12 +4063,14 @@ int IntelXe::mediaGucLoad() {
 		(g >> 14) & 0xff, g & 0x3f, mVdbox, mVebox, rd(M + GUC_STATUS), rd(M + 0xa210));
 	if (!mVdbox || __builtin_popcount(mVdbox) + __builtin_popcount(mVebox) > 4) {
 		say("unexpected media engine set\n");
+		if (gIsVf) { mCtOn = false; return ENODEV; }
 		forcewake(false, M);
 		return ENODEV;
 	}
 	int err = ggttMap(mMiscMem, mMiscG, M);
 	if (err || !mediaEngineWake(true)) {
 		mediaEngineWake(false);
+		if (gIsVf) { mCtOn = false; return err ? err : ETIMEDOUT; }
 		forcewake(false, M);
 		return err ? err : ETIMEDOUT;
 	}
@@ -4082,9 +4092,10 @@ int IntelXe::mediaGucLoad() {
 			wr(b + 0x3f08, rd(b + 0x3f08) | 1u << 5);        // VDBOX_CGCTL3F08 CG3DDISHRS_CLKGATE_DIS (Wa_14019449301)
 		}
 		engineExtras(b, vcs ? 2 : 3);                        // rb7p: NONPRIV slots (OAM, DENY)
-		wr(b + 0x80, mMiscG + hwsp);                         // RING_HWS_PGA
+		const uint32_t hwspG = mMiscG + hwsp + (gIsVf ? (uint32_t)vfGgttStart : 0);
+		wr(b + 0x80, hwspG);                                 // RING_HWS_PGA
 		say("  %s%u base 0x%x HWSP 0x%x CCTL 0x%08x GFX_MODE 0x%08x\n", vcs ? "VCS" : "VECS", vcs ? i : i - 8, b,
-			mMiscG + hwsp, rd(b + 0xc4), rd(b + 0x29c));
+			hwspG, rd(b + 0xc4), rd(b + 0x29c));
 		if (vcs) {   // DRM_XE_ENGINE_CLASS_VIDEO_DECODE, logical ids in instance order, GUC_VIDEO_CLASS, PPHWSP + 1 page
 			gMediaEngines[gNumMediaEngines] = {2, (uint16_t)gNumMediaEngines, (uint16_t)i, 1, b, 0x2000, hwsp, M};
 			gNumMediaEngines++;
@@ -4100,9 +4111,19 @@ int IntelXe::mediaGucLoad() {
 		adjustIdledlyAll(M, true);
 		gIdledlyDone[1] = true;
 	}
-	wr(M + 0xc50c, rd(M + 0xc50c) | 1u << 1);    // GUC_INTR_CHICKEN DISABLE_SIGNALING_ENGINES (Wa_16028005424)
-	wr(M + 0x4148, rd(M + 0x4148) & ~0xfu);      // STATELESS_COMPRESSION_CTRL format 0 (tuning, media >= 13.01)
+	if (!gIsVf) {
+		wr(M + 0xc50c, rd(M + 0xc50c) | 1u << 1);    // GUC_INTR_CHICKEN DISABLE_SIGNALING_ENGINES (Wa_16028005424)
+		wr(M + 0x4148, rd(M + 0x4148) & ~0xfu);      // STATELESS_COMPRESSION_CTRL format 0 (tuning, media >= 13.01)
+	}
 	mediaEngineWake(false);
+	if (gIsVf) {
+		// The media GuC was preloaded by the PF; vfMediaBootstrap brought its VF MMIO channel and CT relay up. A VF
+		// does not load firmware, SLPC/GuC RC or HuC authentication (i915 intel_guc.c disables SLPC/GUCRC for VFs).
+		mHucOn = (rd(M + HUC_KERNEL_LOAD_INFO) & 1) != 0;
+		say("media GT (VF): %u engine(s), HuC load info 0x%08x (%s)\n", gNumMediaEngines, rd(M + HUC_KERNEL_LOAD_INFO),
+			mHucOn ? "running" : "not authenticated");
+		return 0;
+	}
 	forcewake(false, M);
 
 	if ((err = loadGuc(true, M))) return err;
