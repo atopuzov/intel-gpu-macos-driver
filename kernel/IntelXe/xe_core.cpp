@@ -2225,6 +2225,10 @@ int IntelXe::vfDeviceInit() {
 		return gerr;
 	}
 	if (gerr) say("VF device init: golden contexts failed (%d) but the render class recorded: up anyway (debug.intelxe.vf_up_render_only)\n", gerr);
+	if (gVfMedia) {
+		const int merr = mediaGucLoad();
+		say("VF media at bring-up: %s (%d)\n", merr ? "FAILED" : "up", merr);
+	}
 	// The VF is functionally up: its GuC runs our contexts (the golden records above), its page tables are system
 	// memory and its GGTT is the PF's window with relayed PTEs. The first client ioctl is the next thing to test.
 	up = true;

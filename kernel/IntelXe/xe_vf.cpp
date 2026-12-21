@@ -54,7 +54,7 @@ SYSCTL_PROC(_debug_intelxe, OID_AUTO, vf_relay, CTLTYPE_INT | CTLFLAG_RW, nullpt
 // memory-based interrupt page, registers its GuC source/status KLVs, puts the LRC block (0x50..0x5b) into new
 // contexts and switches irqHandle to the memirq page (xe_memirq.c / i915 init_vf_irq_reg_state).
 int gVfSemIntr = 0, gVfMemirq = 1;   // memirq default 1 on the VF path (0.1.91 WS soak); 0 = old DG1 MMIO path
-int gVfMedia = 0;                    // media GT VF bring-up knob: 0 = off (old behavior), 1 = bootstrap + CT relay on enable
+int gVfMedia = 1;                    // media GT VF bring-up knob: 1 = default on the VF (0.1.94), 0 = off (old behavior)
 static int vfSemIntrHandler SYSCTL_HANDLER_ARGS {
 	int v = gVfSemIntr;
 	const int err = sysctl_handle_int(oidp, &v, 0, req);
@@ -103,7 +103,7 @@ static int vfMediaHandler SYSCTL_HANDLER_ARGS {
 	return 0;
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, vf_media, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfMediaHandler, "I",
-	"VF media GT bring-up: 0 = off (default), 1 = bootstrap the media GuC and its CT relay (video queues)");
+	"VF media GT bring-up: 1 = bootstrap the media GuC and its CT relay (video queues; VF default), 0 = off");
 static bool vfOidRegistered = false;
 
 // ─── ABI (Linux xe / i915 headers, named per exchange below) ─────────────────────────────────────────────────────
