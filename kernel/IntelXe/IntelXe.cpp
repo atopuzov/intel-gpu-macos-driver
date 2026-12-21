@@ -980,7 +980,7 @@ uint32_t gFuse4;
 SYSCTL_INT(_debug_intelxe, OID_AUTO, wa_skip, CTLFLAG_RW, &gWaSkip, 0,
 	"waaudit: workarounds to leave out, bit 0 = Wa_14019789679 SVG state in the golden render context (next bring-up), bit 1 = CS_CHICKEN1 WMTP-fuse LRI (next queue), bit 2 = Wa_16023588340 CG_DIS_CNTLBUS clear at suspend; 0 = all on (Linux, default)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, default_lrc, CTLFLAG_RW, &gDefaultLrc, 0,
-	"waaudit: 1 = new render contexts are copies of the golden render context (Linux's default LRC: restored at the first switch-in); 0 = empty image, engine state not restored at the first switch-in (default)");
+	"waaudit: 1 = new render contexts are copies of the golden render context (Linux's default LRC: restored at the first switch-in; VF default); 0 = empty image, engine state not restored at the first switch-in");
 static int waitLatStatsHandler SYSCTL_HANDLER_ARGS {
 	char buf[320];
 	const int n = xeWaitLatString(buf, sizeof buf);
@@ -1219,6 +1219,9 @@ bool IntelXe::start(IOService *provider) {
 		gXePlatId = id;
 		gTlbOp = 4;   // VF: Linux xe/i915 always use MODE_HEAVY for PPGTT TLB invalidations
 		gPteAe = gXePlat->hasAtomicPteBit ? 1 : 0;   // Xe_LPG (ARL) has_atomic_enable_pte_bit = 0
+		// VF defaults proven on 0.1.91 (2026-12-21 WS soak): render contexts start as a copy of the golden render
+		// context (Linux's default LRC). The live debug.intelxe.default_lrc sysctl still turns it off for A/B tests.
+		gDefaultLrc = 1;
 		vfSurvey();
 	}
 	// A VF uses the PF's preloaded GuC (and has no HuC of its own): the built-in firmware images are not needed.

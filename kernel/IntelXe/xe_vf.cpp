@@ -53,7 +53,7 @@ SYSCTL_PROC(_debug_intelxe, OID_AUTO, vf_relay, CTLTYPE_INT | CTLFLAG_RW, nullpt
 // i915's guc_route_semaphores does on a VF (0x800000ff = ROUTE_TO_GUC | ENABLE_ALL). memirq sets up the VF
 // memory-based interrupt page, registers its GuC source/status KLVs, puts the LRC block (0x50..0x5b) into new
 // contexts and switches irqHandle to the memirq page (xe_memirq.c / i915 init_vf_irq_reg_state).
-int gVfSemIntr = 0, gVfMemirq = 0;
+int gVfSemIntr = 0, gVfMemirq = 1;   // memirq default 1 on the VF path (0.1.91 WS soak); 0 = old DG1 MMIO path
 static int vfSemIntrHandler SYSCTL_HANDLER_ARGS {
 	int v = gVfSemIntr;
 	const int err = sysctl_handle_int(oidp, &v, 0, req);
@@ -86,7 +86,7 @@ static int vfMemirqHandler SYSCTL_HANDLER_ARGS {
 	return 0;
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, memirq, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfMemirqHandler, "I",
-	"VF memory-based interrupts: 0 = DG1 MMIO path (default), 1 = memirq page + GuC KLVs + LRC slots 0x50..0x5b");
+	"VF memory-based interrupts: 1 = memirq page + GuC KLVs + LRC slots 0x50..0x5b (VF default), 0 = DG1 MMIO path");
 static bool vfOidRegistered = false;
 
 // ─── ABI (Linux xe / i915 headers, named per exchange below) ─────────────────────────────────────────────────────
