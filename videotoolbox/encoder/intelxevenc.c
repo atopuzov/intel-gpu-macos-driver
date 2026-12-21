@@ -64,6 +64,8 @@ typedef struct {
 	int copy_family, copy_family_listed, has_host_import;
 	VkDeviceSize host_align;
 	const char *create_exts[40]; int n_create_exts;
+	PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR VideoCaps;
+	uint32_t device_id;
 } VkShared;
 static VkShared g_vk;
 
@@ -96,11 +98,12 @@ static void vk_shared_init(void) {
 	VKF(v->inst, vkGetPhysicalDeviceQueueFamilyProperties2);
 	VKF(v->inst, vkEnumerateDeviceExtensionProperties);
 	VKF(v->inst, vkCreateDevice);
+	v->VideoCaps = (PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)v->gipa(v->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
 	VkPhysicalDevice pd[8]; uint32_t n = 8;
 	if (vkEnumeratePhysicalDevices(v->inst, &n, pd) < 0 || !n) { os_log_error(lg(), "intelxevenc: no Vulkan device"); return; }
 	for (uint32_t i = 0; i < n && !v->phys; i++) {
 		VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(pd[i], &p);
-		if (p.vendorID == 0x8086) { v->phys = pd[i]; strlcpy(v->name, p.deviceName, sizeof v->name); }
+		if (p.vendorID == 0x8086) { v->phys = pd[i]; v->device_id = p.deviceID; strlcpy(v->name, p.deviceName, sizeof v->name); }
 	}
 	if (!v->phys) { os_log_error(lg(), "intelxevenc: no Intel Vulkan device"); return; }
 
@@ -516,6 +519,26 @@ static OSStatus CopySupportedPropertyDictionary(VTVideoEncoderRef e, CFDictionar
 	return 0;
 }
 
+// AV1 encode needs the Xe2 HuC BRC path (Mesa 0015 exposes VBR/CBR only for ver >= 20). On Xe_LPG (ARL) FFmpeg's
+// av1_vulkan rejects VBR/CBR and its CQP path wedges the media queue (VK_ERROR_DEVICE_LOST + a GuC context reset), so
+// refuse an AV1 session cleanly instead of letting VideoToolbox pick us and lose the device.
+static int av1_encode_supported(void) {
+	if (g_vk.err || !g_vk.VideoCaps || !g_vk.phys) return 0;
+	VkVideoEncodeAV1ProfileInfoKHR av1p = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR,
+		.pNext = NULL, .stdProfile = STD_VIDEO_AV1_PROFILE_MAIN };
+	VkVideoEncodeUsageInfoKHR usage = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_USAGE_INFO_KHR, .pNext = &av1p,
+		.videoUsageHints = VK_VIDEO_ENCODE_USAGE_DEFAULT_KHR, .videoContentHints = 0, .tuningMode = VK_VIDEO_ENCODE_TUNING_MODE_DEFAULT_KHR };
+	VkVideoProfileInfoKHR prof = { .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, .pNext = &usage,
+		.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR,
+		.chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
+		.lumaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR, .chromaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR };
+	VkVideoEncodeAV1CapabilitiesKHR av1c = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR };
+	VkVideoEncodeCapabilitiesKHR ec = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR, .pNext = &av1c };
+	VkVideoCapabilitiesKHR vc = { .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, .pNext = &ec };
+	if (g_vk.VideoCaps(g_vk.phys, &prof, &vc) != VK_SUCCESS) return 0;
+	return (ec.rateControlModes & (VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR | VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR)) != 0;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Session start: tells VideoToolbox which pixel formats to hand over
 
@@ -526,6 +549,17 @@ static OSStatus StartSession(VTVideoEncoderRef e, VTEncoderSessionRef session, C
 	pthread_mutex_lock(&s->lock);
 	if (s->session) release_held(s, 0);
 	close_codec(s);
+	if (s->codec == 'av01') {
+		if (!vk_acquire()) { pthread_mutex_unlock(&s->lock); return kVTCouldNotFindVideoEncoderErr; }
+		if (!av1_encode_supported()) {
+			os_log_error(lg(), "intelxevenc: AV1 encode is not supported on %{public}s (Xe_LPG: no VBR/CBR BRC) - refusing the session so VideoToolbox can fall back",
+			             g_vk.name);
+			vk_release();
+			pthread_mutex_unlock(&s->lock);
+			return kVTCouldNotFindVideoEncoderErr;
+		}
+		s->vk_held = 1;
+	}
 	s->session = session; s->dim = dim; s->est_fps = 0;
 	pthread_mutex_unlock(&s->lock);
 	// NV12 (video and full range) and P010; VideoToolbox converts other sources to these
