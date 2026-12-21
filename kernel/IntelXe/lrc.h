@@ -154,6 +154,7 @@ static inline const uint8_t *lrcOffsetsFor(uint16_t drmClass, uint32_t gfxVer) {
 #define   MI_SDI_NUM_QW(x) ((2 * (x) + 3 - 2) | 1u << 21)   // bit 21: the store is a qword
 #define MI_LOAD_REGISTER_IMM MI_INSTR(0x22)
 #define   MI_LRI_LRM_CS_MMIO (1u << 19)
+#define   MI_LRI_MMIO_REMAP_EN (1u << 17)
 #define   MI_LRI_FORCE_POSTED (1u << 12)
 #define   MI_LRI_NUM_REGS(x) (2 * (x) + 1 - 2)
 // MI_LOAD_REGISTER_MEM (4 dwords: opcode | length 2, register, GGTT address lo/hi); MI_LRM_USE_GGTT selects GGTT.

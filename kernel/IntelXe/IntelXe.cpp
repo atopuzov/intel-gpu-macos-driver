@@ -90,6 +90,8 @@ OSDefineMetaClassAndStructors(IntelXe, IOService)
 
 IntelXe *gDev;
 const XePlatformDesc *gXePlat;
+XePlatformDesc gXePlatRuntime;
+uint32_t gXeGfxRev;
 bool gIsVf = false;   // SR-IOV VF detected at probe (VF_CAP): the VF bring-up path, never the PF-only one
 uint16_t gXePlatId;
 IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock;
@@ -271,6 +273,7 @@ static void guardPublish(IntelXe *d) {
 
 int gIrqWanted = 1;
 SYSCTL_INT(_debug_intelxe, OID_AUTO, irq, CTLFLAG_RW, &gIrqWanted, 0, "use MSI interrupts (set before the first client)");
+int gJobPostArbDis = 0, gVfHwconfig = 1, gVfLrcWa = 1, gVfRingWa = 1, gVfGgttPat = 3;
 int gDeferAsync = 1;
 SYSCTL_INT(_debug_intelxe, OID_AUTO, unbind_async, CTLFLAG_RW, &gDeferAsync, 0, "VM_BIND: unbinds free their pages after an asynchronous TLB invalidation; 0 = wait in the ioctl");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, hugepages, CTLFLAG_RW, &gHugePages, 0, "new binds: 2 MB / 1 GB leaves and PS64 (0 = 4 KB only; boot-arg -intelxe_nohugepages)");
@@ -339,6 +342,12 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, job_timeout_ms, CTLFLAG_RW, &gJobTimeoutMs,
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pt_pat, CTLFLAG_RW, &gPtPat, 0, "A/B: PAT index of page-table entries (3 = uncached as i915, 0 = WB as Linux xe); new binds and contexts take it");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pte_ae, CTLFLAG_RW, &gPteAe, 0, "A/B: 1 = every leaf PTE gets AE (device atomics) as before; 0 = without it (Linux sets it only for atomics-capable VMAs)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, bo_map, CTLFLAG_RW, &gBoMapMode, 0, "system BO CPU mappings: 0 = WB for all (old), 1 = honour cpu_caching (WC BOs write-combined, default), 2 = WC for all, 3 = uncached for all; new mappings take it");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, jobpost_arbdis, CTLFLAG_RW, &gJobPostArbDis, 0, "VF/ring jobPost: 1 = MI_ARB_DISABLE around the end-of-job flush (old), 0 = Linux xe_ring_ops.c (default)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_hwconfig, CTLFLAG_RW, &gVfHwconfig, 0, "VF: 1 = fetch GET_HWCONFIG (0x4100) from the GuC and answer DEVICE_QUERY_HWCONFIG (default); 0 = skip and return 0 bytes");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_lrc_wa, CTLFLAG_RW, &gVfLrcWa, 0, "VF: 1 = Xe_LPG LRC workarounds/tunings and SVG golden state (default), 0 = skip for A/B");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ring_wa, CTLFLAG_RW, &gVfRingWa, 0, "VF: 1 = Xe_LPG ring workarounds (Wa_14016712196, CCS_AUX_INV) (default), 0 = skip for A/B");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_pat, CTLFLAG_RW, &gVfGgttPat, 0, "VF GGTT PAT index for WB system pages: 3 = XE_CACHE_WB on Xe_LPG (default), 2 = old UC; memirq pages stay PAT 2");
+
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_batch, CTLFLAG_RW, &gVfGgttBatch, 0, "A/B: the golden recording's job executes a tiny batch through the GGTT instead of a ring-only job (is the batch or the PPGTT walk what CATs?)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_engregs, CTLFLAG_RW, &gVfEngRegs, 0, "VF engine register writes: 0 = skipped as Linux xe does (default), 1 = written as before (RING_CMD_CCTL/HWSTAM/GFX_MODE/CSFE_CHICKEN1/PSMI_CTL/NONPRIV/HWS_PGA/RCU_MODE)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, rpcs, CTLFLAG_RW, &gVfRpcs, 0, "VF render context RPCS (CTX_R_PWR_CLK_STATE slot 0x43): 0 = unchanged (default; i915 intel_sseu_make_rpcs also computes 0 on Xe_HP), else the raw 32-bit value written to new render contexts");
@@ -1203,8 +1212,13 @@ bool IntelXe::start(IOService *provider) {
 		// but the GPU is not claimed for Metal and IntelXeReady is not set until that bring-up starts the driver.
 		LOG("8086:%04x (%s): SR-IOV VF - PF-only bring-up skipped, debug.intelxe.vf_relay drives the VF path", id, plat->name);
 		setProperty("IntelXeVfDetected", kOSBooleanTrue);
-		gXePlat = plat;   // before vfSurvey: the boot-arg bring-up runs inside it and reads gXePlat (ctSetup faulted at 0x2c(%rax) with rax NULL, 3 boots 2026-12-20)
+		// The descriptor is the PF's placeholder for GMD_ID platforms (ARL: graphics 0.00): keep a mutable copy that
+		// vfBringup fills from the GMD_ID KLV before any platform-version rule runs.
+		gXePlatRuntime = *plat;
+		gXePlat = &gXePlatRuntime;   // before vfSurvey: the boot-arg bring-up runs inside it and reads gXePlat
 		gXePlatId = id;
+		gTlbOp = 4;   // VF: Linux xe/i915 always use MODE_HEAVY for PPGTT TLB invalidations
+		gPteAe = gXePlat->hasAtomicPteBit ? 1 : 0;   // Xe_LPG (ARL) has_atomic_enable_pte_bit = 0
 		vfSurvey();
 	}
 	// A VF uses the PF's preloaded GuC (and has no HuC of its own): the built-in firmware images are not needed.
@@ -1213,7 +1227,10 @@ bool IntelXe::start(IOService *provider) {
 			plat->gucFw ? plat->gucFw : "none", plat->hucFw ? plat->hucFw : "none");
 		return false;
 	}
-	gXePlat = plat;
+	if (!gIsVf) {
+		gXePlat = plat;
+		gPteAe = gXePlat->hasAtomicPteBit ? 1 : 0;
+	}
 	gXePlatId = id;
 	{
 		// The same line as a registry property ("IntelXePlatform"): the log of a boot does not keep a message this early
@@ -2101,9 +2118,18 @@ int xeGgttWaString(char *out, size_t len) {
 		(unsigned long long)fb, (unsigned long long)c.dummies, c.count);
 }
 
-// GGTT PTEs live at BAR0 + 8 MB (xe_ggtt_init_early), 8 bytes per 4 KB page: device address | PRESENT, PAT index 2 (Xe2
-// WB, 2-way coherent: XE_CACHE_WB) in bits 52/53 (xelpg_ggtt_pte_flags). Then the MMIO GGTT TLB invalidation that
-// send_tlb_inval_ggtt uses on graphics 20 while GuC is not running (on the given GT's registers).
+// xe_pat.c / xelpg_ggtt_pte_flags: GGTT PAT index in bits 52 (PAT0) and 53 (PAT1). On Xe2 index 2 is XE_CACHE_WB
+// (2-way coherent); on Xe_LPG (ARL 12.70) index 2 is XE_CACHE_NONE (UC) and index 3 is XE_CACHE_WB (1-way coherent).
+// The memirq page must stay PAT 2 on Xe_LPG because the hardware writes it while the CPU polls it uncached.
+static uint32_t ggttPatIndex(uint32_t ggtt) {
+	if (!gIsVf) return 2;
+	return ggtt == memirqG ? 2u : (uint32_t)(gVfGgttPat & 3);
+}
+static uint64_t ggttPatBits(uint32_t pat) { return (uint64_t)(pat & 3) << 52; }
+
+// GGTT PTEs live at BAR0 + 8 MB (xe_ggtt_init_early), 8 bytes per 4 KB page: device address | PRESENT, PAT index in
+// bits 52/53 (xelpg_ggtt_pte_flags). Then the MMIO GGTT TLB invalidation that send_tlb_inval_ggtt uses on graphics 20
+// while GuC is not running (on the given GT's registers).
 int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, uint32_t *inval) {
 	if (!gGgttLock || !mem) return EINVAL;
 	IOLockLock(gGgttLock);
@@ -2136,6 +2162,7 @@ int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, 
 	int err = rec.dma.n || rec.dma.map(mem) ? 0 : EFAULT;
 	volatile uint8_t *regs = reinterpret_cast<volatile uint8_t *>(bar0->getVirtualAddress());
 	volatile uint64_t *gsm = reinterpret_cast<volatile uint64_t *>(regs + 0x800000);
+	const uint64_t ggttPat = ggttPatBits(ggttPatIndex(ggtt));
 	for (IOByteCount off = 0; off < mem->getLength() && !err; off += 4096) {
 		uint64_t pa = 0, run = 0;
 		if (!rec.dma.lookup(off, &pa, &run) || (pa & 0xfff) || pa >= xePlatformDmaLimit(gXePlat)) {
@@ -2151,9 +2178,9 @@ int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, 
 				err = ENODEV;
 				break;
 			}
-			if ((err = vfRelayGgttUpdate((uint32_t)(ggtt + off), pa | 1 | (1ull << 53)))) break;
+			if ((err = vfRelayGgttUpdate((uint32_t)(ggtt + off), pa | 1 | ggttPat))) break;
 		} else {
-			ggttPteWrite(regs, (uint32_t)(ggtt + off), pa | 1 | (1ull << 53));
+			ggttPteWrite(regs, (uint32_t)(ggtt + off), pa | 1 | ggttPat);
 		}
 	}
 	if (err) {
@@ -2275,7 +2302,7 @@ void IntelXe::ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt) {
 			if (!vfScratchMem) vfScratchMem = alloc(0x1000, false);
 			uint64_t pa = 0, run = 0;
 			if (vfScratchMem && (vfScratchDma.n || vfScratchDma.map(vfScratchMem)) && vfScratchDma.lookup(0, &pa, &run) && run >= 4096)
-				vfScratchPte = pa | 1 | (1ull << 53);   // PRESENT | PAT 2 (WB), as ggttMap's system pages
+				vfScratchPte = pa | 1 | ggttPatBits((uint32_t)(gVfGgttPat & 3));   // PRESENT | same WB PAT as ggttMap
 			else
 				say("VF ggttClear: no scratch page, PTEs at 0x%x left as they are\n", ggtt);
 		}
@@ -2308,6 +2335,15 @@ void IntelXe::ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt) {
 IOBufferMemoryDescriptor *IntelXe::alloc(size_t len, bool contiguous) {
 	auto *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 		kIODirectionInOut | (contiguous ? kIOMemoryPhysicallyContiguous : 0), round_page(len), xePlatformPhysMask(gXePlat));
+	if (m) bzero(m->getBytesNoCopy(), m->getLength());
+	return m;
+}
+
+// A system buffer whose kernel mapping is uncached (kIOMapInhibitCache): for pages the device writes and the CPU
+// polls, where a write-back mapping with clflush can write back a whole stale cacheline over concurrent DMA writes.
+IOBufferMemoryDescriptor *IntelXe::allocUC(size_t len) {
+	auto *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		kIODirectionInOut | kIOMapInhibitCache, round_page(len), xePlatformPhysMask(gXePlat));
 	if (m) bzero(m->getBytesNoCopy(), m->getLength());
 	return m;
 }
@@ -3558,6 +3594,56 @@ int IntelXe::idledlyStep() {
 	return 0;
 }
 
+// GET_HWCONFIG (0x4100) size and copy, as xe_guc_hwconfig.c / i915 intel_guc_hwconfig.c do on PF and VF alike.
+// The copy destination is the last 4 KB of misc (after the golden compute context); using the golden area borrowed by
+// an earlier PF implementation would overwrite the recorded default copy/render contexts on every VF GT reset.
+// On a VF the GGTT address is absolute (miscG + offset + gGgttBase); the Query returns 0 when vf_hwconfig is off.
+int IntelXe::fetchHwconfig() {
+	if (gIsVf && !gVfHwconfig) {
+		gHwconfigLen = 0;
+		say("VF hwconfig: skipped (debug.intelxe.vf_hwconfig=0)\n");
+		return 0;
+	}
+	if (!miscMem) return ENODEV;
+	uint32_t hwcfg = 0, q[4] = {0x4100, 0, 0, 0};
+	const int qerr = mmioSend(q, 4, &hwcfg);
+	if (qerr) {
+		gHwconfigLen = 0;
+		say("hwconfig query failed (%d)\n", qerr);
+		return 0;
+	}
+	say("hwconfig table: %u bytes\n", hwcfg);
+	if (!hwcfg) {
+		gHwconfigLen = 0;
+		return 0;
+	}
+	if (hwcfg > sizeof(gHwconfig) || hwcfg > 0x1000) {
+		gHwconfigLen = 0;
+		say("hwconfig: size %u exceeds the %zu-byte buffer, skipped\n", hwcfg, sizeof(gHwconfig));
+		return 0;
+	}
+	static_assert(miscSize >= goldenCcsOff + 0xE000 + 0x1000, "hwconfig scratch fits after the golden contexts");
+	const uint32_t bufOff = miscSize - 0x1000;
+	uint8_t *buf = static_cast<uint8_t *>(miscMem->getBytesNoCopy()) + bufOff;
+	bzero(buf, 0x1000);
+	flushRange(buf, 0x1000);
+	uint32_t c[4] = {0x4100, miscG + bufOff + gGgttBase, 0, hwcfg}, got = 0;
+	const int cerr = mmioSend(c, 4, &got);
+	if (!cerr) {
+		flushRange(buf, hwcfg);
+		memcpy(gHwconfig, buf, hwcfg);
+		gHwconfigLen = hwcfg;
+		say("hwconfig copied (%u), first KLVs %08x %08x %08x %08x\n", got, ((uint32_t *)buf)[0], ((uint32_t *)buf)[1],
+			((uint32_t *)buf)[2], ((uint32_t *)buf)[3]);
+	} else {
+		gHwconfigLen = 0;
+		say("hwconfig copy failed (%d)\n", cerr);
+	}
+	bzero(buf, 0x1000);
+	flushRange(buf, 0x1000);
+	return 0;
+}
+
 // Everything up to a usable GuC submission path: BCS0 state, GuC with the copy class, hwconfig, CT. Leaves forcewake held.
 int IntelXe::firstBatchSetupOnly() {
 	if (!mapBar0()) return ENXIO;
@@ -3574,7 +3660,10 @@ int IntelXe::firstBatchSetupOnly() {
 	// the platform's engine mask has (read_compute_fuses_from_reg), then hw_engine_setup_default_state +
 	// xe_hw_engine_enable_ring for each, before the GuC load as in xe_gt_init.
 	gFuse4 = rd(0x9114);   // XEHP_FUSE4: CCS_EN_MASK 19:16, CFEG_WMTP_DISABLE 20 (waaudit: lrc_setup, xe_waaudit.h)
-	uint32_t ccs = (gFuse4 >> 16) & 0xf & xePlatformEngines(gXePlat, XE_HW_ENGINE_CCS0, 4);
+	const uint32_t platCcs = xePlatformEngines(gXePlat, XE_HW_ENGINE_CCS0, 4);
+	// Xe_LPG (graphics < 20) uses read_compute_fuses_from_dss: with only one CCS in the platform engine mask (ARL:
+	// CCS0) it returns without masking, so all of platCcs stays enabled. The XEHP_FUSE4 CCS_EN_MASK field is Xe2's.
+	uint32_t ccs = gXePlat->graphicsVerx100 >= 2000 ? (((gFuse4 >> 16) & 0xf) & platCcs) : platCcs;
 	gNumEngines = 0;
 	// The context image size per class from xe_gt_lrc_size: Xe2 render 4 pages, Xe_LPG 14 (PPHWSP + 13).
 	const uint32_t rcsLrc = gXePlat->graphicsVerx100 >= 2000 ? 0x4000 : 0xE000;
@@ -3610,6 +3699,7 @@ int IntelXe::firstBatchSetupOnly() {
 		// (with WOPCM, ADS and its load) belong to the PF: xe_wa's rules exclude a VF, xe_pat.c and xe_mocs.c
 		// return early for one, and xe_guc_init returns right after CT init (the GuC is preloaded; the CT is up
 		// from the VF bring-up). The engine registers themselves are skipped by default too (vf_engregs).
+		(void)fetchHwconfig();   // VF GET_HWCONFIG via the GuC MMIO channel, before the golden contexts are recorded
 		say("VF: engine registers %s; GT workarounds, PAT/MOCS and the GuC load skipped (the PF's)\n",
 			gVfEngRegs ? "set (debug.intelxe.vf_engregs)" : "skipped (debug.intelxe.vf_engregs=0)");
 		forcewake(false);   // a no-op on a VF
@@ -3650,25 +3740,7 @@ int IntelXe::firstBatchSetupOnly() {
 
 	if ((err = loadGuc(true))) return err;
 	if (!forcewake(true)) return ETIMEDOUT;
-	uint32_t hwcfg = 0, q[4] = {0x4100, 0, 0, 0};
-	if (!mmioSend(q, 4, &hwcfg)) say("hwconfig table: %u bytes\n", hwcfg);
-	// guc_hwconfig_copy: the same action with a GGTT buffer and its size; GuC fills it. Misc page 3 (golden context
-	// area, unused by GuC until a context of the class is reset) is borrowed only while copying.
-	if (hwcfg && hwcfg <= sizeof(gHwconfig) && hwcfg <= 0x1000) {
-		uint8_t *buf = static_cast<uint8_t *>(miscMem->getBytesNoCopy()) + goldenOff + 0x1000;
-		bzero(buf, 0x1000);
-		flushRange(buf, 0x1000);
-		uint32_t c[4] = {0x4100, miscG + goldenOff + 0x1000, 0, hwcfg}, got = 0;
-		if (!mmioSend(c, 4, &got)) {
-			flushRange(buf, hwcfg);
-			memcpy(gHwconfig, buf, hwcfg);
-			gHwconfigLen = hwcfg;
-			say("hwconfig copied (%u), first KLVs %08x %08x %08x %08x\n", got, ((uint32_t *)buf)[0], ((uint32_t *)buf)[1],
-				((uint32_t *)buf)[2], ((uint32_t *)buf)[3]);
-		}
-		bzero(buf, 0x1000);
-		flushRange(buf, 0x1000);
-	}
+	(void)fetchHwconfig();
 	if ((err = ctSetup())) {
 		forcewake(false);
 		return err;
@@ -4412,7 +4484,19 @@ void IntelXe::irqTeardown() {
 // (GFX_MSTR_IRQ DISPLAY_IRQ, bit 16) go to IntelXeFB's handler, which owns every display interrupt register; re-enable.
 // Then G2H of each GuC that raised GUC2HOST (class OTHER, instance 0 primary / 16 media: gt_other_irq_handler) is read,
 // and engine interrupts wake the waiters and the submit worker. Runs on our work loop thread.
-bool IntelXe::irqPending() { return bar0 && irqOn && (rd(DG1_MSTR_TILE_INTR) & 0xf); }
+bool IntelXe::irqPending() {
+	if (!bar0 || !irqOn) return false;
+	if (vfMemirqActive()) {
+		// Memory-based interrupts have no DG1_MSTR_TILE_INTR bit to read on a VF: a set source byte in the
+		// uncached memirq source page means an interrupt is waiting for the handler.
+		const volatile uint8_t *base = static_cast<const volatile uint8_t *>(vfMemirqMem->getBytesNoCopy());
+		if (!base) return false;
+		for (uint32_t i = 0; i < 0x40; i++)
+			if (base[0x400 + i]) return true;
+		return false;
+	}
+	return rd(DG1_MSTR_TILE_INTR) & 0xf;
+}
 
 void IntelXe::irqHandle() {
 	if (!bar0 || !irqOn) return;
@@ -4483,9 +4567,9 @@ void IntelXe::irqHandle() {
 }
 
 // VF memory-based interrupts (xe_memirq_handler): the engine/GuC write 0xff into the source byte and 16 status bytes
-// per vector in the memirq page. With MSI-X each engine instance has its own page and all engines of a class use the
-// class's instance-0 interrupt offset (xe_hw_engine.c get_msix_irq_offset): RCS0=0, BCS0=15, CCS=4, VCS=32, VECS=63.
-// The page is PAT 2 (UC on Xe_LPG): clflush before reading and after clearing the bytes.
+// per vector in the memirq page. This VF has MSI only, so Linux uses one 4 KB page shared by all engines and
+// distinguishes them by each engine's irq_offset (RCS0=0, BCS0=15, CCS=4, VCS=32, VECS=63). The page is CPU-mapped
+// uncached (allocUC) and GPU PAT 2 (UC on Xe_LPG), so no cacheline flush is needed or allowed to write back stale bytes.
 static uint32_t memirqClassOffset(uint16_t drmClass) {
 	switch (drmClass) {
 		case 0: return 0;    // INTR_RCS0 (bit 0)
@@ -4499,12 +4583,12 @@ static uint32_t memirqClassOffset(uint16_t drmClass) {
 
 void IntelXe::irqMemirq() {
 	if (!vfMemirqMem) return;
-	uint8_t *base = static_cast<uint8_t *>(vfMemirqMem->getBytesNoCopy());
+	volatile uint8_t *base = static_cast<volatile uint8_t *>(vfMemirqMem->getBytesNoCopy());
 	if (!base) return;
 	irqActive = 1;
-	flushRange(base, vfMemirqLen);
+	__asm__ __volatile__("mfence" : : : "memory");
 	bool gtEvent = false, g2h = false;
-	auto take = [](uint8_t *p) {
+	auto take = [](volatile uint8_t *p) {
 		const uint8_t v = *p;
 		if (v) *p = 0;
 		return v != 0;
@@ -4512,22 +4596,20 @@ void IntelXe::irqMemirq() {
 	for (uint32_t i = 0; i < gNumEngines; i++) {
 		const XeEngine &e = gEngines[i];
 		if (e.gt) continue;
-		const uint32_t inst = e.phys < kMemirqPages ? e.phys : 0;
 		const uint32_t off = memirqClassOffset(e.drmClass);
-		uint8_t *page = base + inst * 0x1000;
-		uint8_t *src = page + 0x400 + off;
-		uint8_t *st = page + off * 16;
+		volatile uint8_t *src = base + 0x400 + off;
+		volatile uint8_t *st = base + off * 16;
 		if (take(src)) {
 			if (take(st)) gtEvent = true;   // GT_RENDER_USER_INTERRUPT = bit 0 -> status byte 0
 		}
 	}
 	// GuC: source at +0x400 + ilog2(INTR_GUC=25), status at +25*16; GUC_INTR_GUC2HOST is bit 15 -> status byte 15.
-	uint8_t *gsrc = base + 0x400 + 25;
-	uint8_t *gst = base + 25 * 16;
+	volatile uint8_t *gsrc = base + 0x400 + 25;
+	volatile uint8_t *gst = base + 25 * 16;
 	if (take(gsrc)) {
 		if (take(gst + 15)) g2h = true;
 	}
-	flushRange(base, vfMemirqLen);
+	__asm__ __volatile__("mfence" : : : "memory");
 	irqCount++;
 	gStats.irqs++;
 	if (gtEvent || g2h) gStats.gtIrqs++;

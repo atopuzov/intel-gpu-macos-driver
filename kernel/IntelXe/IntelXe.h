@@ -77,9 +77,10 @@ extern bool gIsVf;             // SR-IOV VF detected at probe (VF_CAP): the PF-o
 // relay's OFFSET field is relative - but every address programmed into hardware (context ring start, HWS_PGA, CTB
 // KLVs, seqno/scratch stores) is absolute, so those add gGgttBase. Set once the GGTT start KLV is known.
 extern uint32_t gGgttBase;
-// VF memory-based interrupt page (debug.intelxe.memirq): 9 pages (XE_HW_ENGINE_MAX_INSTANCE) in free space before
-// the seqno slots at 0x1f00000.
-static constexpr uint32_t memirqG = 0x1700000, kMemirqPages = 9, kMemirqBytes = kMemirqPages * 0x1000;
+// VF memory-based interrupt page (debug.intelxe.memirq): one 4 KB page in free space before the seqno slots at
+// 0x1f00000. This VF has MSI only (no MSI-X): Linux xe_memirq.c uses one page with per-engine source/status offsets
+// (status at +0x0, source at +0x400, enable mask at +0x440), not the 9-page MSI-X layout.
+static constexpr uint32_t memirqG = 0x1700000, kMemirqBytes = 0x1000;
 struct DmaMap {
 	IODMACommand *cmd {nullptr};
 	IODMACommand::Segment64 *seg {nullptr};
@@ -144,8 +145,9 @@ private:
 	IOBufferMemoryDescriptor *vfScratchMem {nullptr};
 	DmaMap vfScratchDma;
 	uint64_t vfScratchPte {0};
-	// debug.intelxe.memirq: the VF's memory-based interrupt page (xe_memirq.c layout: 9 x 4 KB when MSI-X, one
-	// per engine instance; status at +0x0, source at +0x400, enable mask at +0x440), mapped in the GGTT at memirqG.
+	// debug.intelxe.memirq: the VF's memory-based interrupt page (xe_memirq.c non-MSI-X layout: one 4 KB page,
+	// all engines report through their irq_offset into the same status/source pages; status at +0x0, source at
+	// +0x400, enable mask at +0x440), mapped in the GGTT at memirqG and CPU-mapped uncached.
 	IOBufferMemoryDescriptor *vfMemirqMem {nullptr};
 	uint32_t vfMemirqLen {0};
 	bool vfMemirqMapped {false};
@@ -201,6 +203,8 @@ private:
 	int ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt = 0, uint32_t *inval = nullptr);
 	int ggttMapVram(uint64_t dpa, uint32_t len, uint32_t ggtt, uint32_t gt = 0, bool uc = false, uint32_t *inval = nullptr);
 	IOBufferMemoryDescriptor *alloc(size_t len, bool contiguous);
+	IOBufferMemoryDescriptor *allocUC(size_t len);
+	int fetchHwconfig();
 	bool gucReset(uint32_t gt = 0);
 	int loadGuc(bool full, uint32_t gt = 0);
 	int mmioSend(const uint32_t *req, uint32_t len, uint32_t *reply, uint32_t gt = 0);
@@ -348,7 +352,9 @@ extern IntelXe *gDev;
 // The platform descriptor of the device IntelXe started on (xe_platform.h; xe->info as xe_pci_probe fills it), and that
 // device's id. Set once in IntelXe::start before anything else runs, never cleared: only supported entries get here.
 extern const XePlatformDesc *gXePlat;
+extern XePlatformDesc gXePlatRuntime;   // mutable copy for a VF whose GMD_ID differs from the descriptor placeholder
 extern uint16_t gXePlatId;
+extern uint32_t gXeGfxRev;              // runtime graphics revision from GMD_ID (0 when unknown)
 static inline IOMemoryMap *gDevVram() { return gDev->vramMap(); }
 
 
@@ -423,6 +429,11 @@ extern int gVfRpcs;          // debug.intelxe.rpcs: raw CTX_R_PWR_CLK_STATE for 
 extern int gVfCtxPrio;       // debug.intelxe.ctx_prio: 1 = i915 GEN12_CTX_PRIORITY bits in VF render/compute descriptors
 extern int gVfSemIntr;       // debug.intelxe.vf_sem_intr: 1 = GEN12_GUC_SEM_INTR_ENABLES = 0x800000ff
 extern int gVfMemirq;        // debug.intelxe.memirq: 1 = VF memory-based interrupts (page, GuC KLVs, LRC slots, handler)
+extern int gVfHwconfig;      // debug.intelxe.vf_hwconfig: 1 = fetch GET_HWCONFIG on a VF (default), 0 = skip/return 0 bytes
+extern int gVfLrcWa;         // debug.intelxe.vf_lrc_wa: 1 = Xe_LPG LRC workarounds + SVG golden state (default), 0 = skip
+extern int gVfRingWa;        // debug.intelxe.vf_ring_wa: 1 = Xe_LPG ring WAs (Wa_14016712196, CCS_AUX_INV), 0 = skip
+extern int gVfGgttPat;       // debug.intelxe.vf_ggtt_pat: VF GGTT PAT index for WB system pages (default 3 on Xe_LPG, 2 = old UC)
+extern int gJobPostArbDis;   // debug.intelxe.jobpost_arbdis: 1 = MI_ARB_DISABLE around jobPost flush (old), 0 = Linux (default)
 extern int gPdpRaw, gCtxMode, gPdpMode;   // context conventions to A/B: raw PDP0, addressing mode, PDP entries (xe_core.cpp)
 extern int gCtxRestore, gAsidWrite, gForceRestore, gPtRootLevel;   // more of them (xe_core.cpp)
 extern int gBatchGgtt, gPtFlush, gGoldenWaitMs, gVfRetry, gVfRetryMs;   // live levers (xe_core.cpp)

@@ -155,11 +155,11 @@ static constexpr uint32_t kXeCtxCtrlRestoreInhibit = 1u << 0, kXeCtxCtrlInhibitS
 static constexpr uint32_t kXeCtxCtrlFromDefault = (kXeCtxCtrlInhibitSyn | kXeCtxCtrlRestoreInhibit) << 16 | kXeCtxCtrlInhibitSyn;
 // set_context_control for an empty image (both enabled)
 static constexpr uint32_t kXeCtxCtrlEmpty = (1u << 3 | 1u) << 16 | (1u << 3 | 1u);
-static inline void xeLrcFromDefault(uint32_t *regs) {
+static inline void xeLrcFromDefault(uint32_t *regs, bool has64bitTimestamp = true) {
 	regs[kXeCtxContextControl] = kXeCtxCtrlFromDefault;
 	regs[kXeCtxRingHead] = 0;
 	regs[kXeCtxBbPerCtxPtr] = 0;
 	regs[kXeCtxCsIndirectCtx] = 0;
 	regs[kXeCtxTimestamp] = 0;
-	regs[kXeCtxTimestampUdw] = 0;
+	if (has64bitTimestamp) regs[kXeCtxTimestampUdw] = 0;   // xe has_64bit_timestamp is Xe2-only
 }

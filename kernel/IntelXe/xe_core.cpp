@@ -208,14 +208,16 @@ static uint64_t gVramUsed, gVisibleUsed;
 static volatile int64_t gSysUsed;   // system-memory BOs (DRM_XE_MEM_REGION_CLASS_SYSMEM used, as TTM's TT manager counts)
 
 static uint64_t gSysTotal;
-static uint32_t gRefClock, gGeomDss, gCompDss, gEuMask, gFfMode;
-static uint64_t gL3Mask;
-// kSlots 16-byte slots at GGTT seqnoG: dword 0 the completed seqno, 1 the seqno of the job that started last, 2 the
+static uint32_t gRefClock, gGeomDss, gCompDss, gFfMode;
+static uint64_t gEuMask, gL3Mask;
+// kSlots 64-byte slots at GGTT seqnoG: dword 0 the completed seqno, 1 the seqno of the job that started last, 2 the
 // context's CTX_TIMESTAMP when it started (Linux keeps these in the LRC: seqno, start_seqno, ctx_job_timestamp),
 // rb7o: 3 on the media GT the ENGINE_ID register of the engine the last job started on (xe's utilization WA BB stores
 // it in the PPHWSP: "we do not know which instance the context is running on until it is scheduled"), 0 before any.
+// One 64-byte slot per queue keeps two queues' GPU-written dwords off the same CPU cacheline (the old 16-byte stride
+// packed four queues into one WB line; seqnoSet/slotClearEngine's clflush could write back stale bytes over a neighbor).
 static IOBufferMemoryDescriptor *gSeqnoMem;
-static constexpr uint32_t kSlotBytes = 16;
+static constexpr uint32_t kSlotBytes = 64;
 static volatile uint32_t gTlbSeq;
 // catdiag: 64 KB (was 4 KB, wrapped at 3500): one CAT dump with its timeline (diagTimeline) is 5-10 KB, and the first
 // one of a burst is the one that matters
@@ -2067,11 +2069,33 @@ static void fuseInfoInit() {
 	gWmtpFused = gDev->mmio(kXeFuse4) & kXeCfegWmtpDisable;   // catpatch (xe_gt.c has_wmtp_disabled)
 	gGeomDss = gDev->mmio(XELP_GT_GEOMETRY_DSS_ENABLE);
 	gCompDss = gDev->mmio(XEHP_GT_COMPUTE_DSS_ENABLE);
-	gEuMask = gDev->mmio(XELP_EU_ENABLE);
-	uint32_t fuse3 = gDev->mmio(0x9118);   // MIRROR_FUSE3: node enable 31:16, L3 mode pattern 7:4
+	const uint32_t euRaw = gDev->mmio(XELP_EU_ENABLE);
+	// xe_gt_topology.c load_eu_mask: Xe_LPG (>=12.50, except Xe_HPC 12.60 and Xe2+) uses SIMD8 fuse bits, each
+	// bit standing for two EUs (0xff -> 0xffff = 16 EUs/DSS). The topology query must expose the expanded mask.
+	if (gXePlat->graphicsVerx100 >= 1250 && gXePlat->graphicsVerx100 != 1260 && gXePlat->graphicsVerx100 < 2000) {
+		gEuMask = 0;
+		for (uint32_t i = 0; i < 32; i++)
+			if (euRaw & (1u << i)) gEuMask |= 0x3ull << (2 * i);
+	} else {
+		gEuMask = euRaw;
+	}
+	uint32_t fuse3 = gDev->mmio(0x9118);   // MIRROR_FUSE3
+	uint32_t fuse4 = gDev->mmio(0x9114);   // XEHP_FUSE4
 	gL3Mask = 0;
-	for (uint32_t b = 0; b < 16; b++)
-		if (fuse3 >> 16 & 1u << b) gL3Mask |= (uint64_t)((fuse3 >> 4) & 0xf) << (b * 4);
+	if (gXePlat->graphicsVerx100 >= 2000) {
+		// Xe2: node enable 31:16, L3 mode pattern 7:4
+		for (uint32_t b = 0; b < 16; b++)
+			if (fuse3 >> 16 & 1u << b) gL3Mask |= (uint64_t)((fuse3 >> 4) & 0xf) << (b * 4);
+	} else if (gXePlat->graphicsVerx100 >= 1270) {
+		// xe_gt_topology.c load_l3_bank_mask, Xe_LPG: MEML3_EN_MASK (MIRROR_FUSE3 3:0), GT_L3_EXC_MASK
+		// (XEHP_FUSE4 6:4), pattern 0x3 per bank then per node: ARL 0x1/0x3 -> 0xf (4 banks).
+		const uint32_t meml3 = fuse3 & 0xf, bankVal = (fuse4 >> 4) & 0x7;
+		uint64_t perNode = 0;
+		for (uint32_t b = 0; b < 4; b++)
+			if (bankVal & (1u << b)) perNode |= 0x3ull << (b * 2);
+		for (uint32_t b = 0; b < 4; b++)
+			if (meml3 & (1u << b)) gL3Mask |= perNode << (b * 4);
+	}
 	// FF_MODE is not masked: keep the power-on value, set DIS_MESH_PARTIAL_AUTOSTRIP | DIS_MESH_AUTOSTRIP and
 	// VS_HIT_MAX_VALUE 25:20 = 0x3f (Wa_14021490052, lrc tuning)
 	gFfMode = (gDev->mmio(0x6210) & ~(0x3fu << 20)) | 1u << 16 | 1u << 15 | 0x3fu << 20;
@@ -2137,8 +2161,8 @@ int IntelXe::bringUp() {
 	if (scratchInit()) return ENOMEM;
 	if (!gSeqnoMem) gSeqnoMem = alloc(kSlots * kSlotBytes, false);
 	if (!gSeqnoMem || ggttMap(gSeqnoMem, seqnoG)) return ENOMEM;
-	say("up: DSS 0x%x/0x%x EU 0x%x L3 0x%llx refclk %u, %llu MB RAM\n", gGeomDss, gCompDss, gEuMask, gL3Mask, gRefClock,
-		gSysTotal >> 20);
+	say("up: DSS 0x%x/0x%x EU 0x%llx L3 0x%llx refclk %u, %llu MB RAM\n", gGeomDss, gCompDss,
+		(unsigned long long)gEuMask, (unsigned long long)gL3Mask, gRefClock, gSysTotal >> 20);
 	if (gIrqWanted && !irqOn) irqInit();
 	if (irqOn) irqGtEnable();   // also when IntelXeFB's display handler set the MSI up first
 	recordGolden();
@@ -2162,10 +2186,15 @@ int IntelXe::vfDeviceInit() {
 	// Defensive: this path reads the device through gDev/bar0 (fuseInfoInit, ggttMap, ...).
 	// The deferred boot bring-up guarantees start() assigned them; a future caller must too.
 	if (!gDev || !bar0) { say("VF device init: gDev/bar0 not set yet\n"); return ENXIO; }
-	const int qerr = vfBringup(4);   // the protocol layer, always fresh: queries, CT, relay handshake
-	if (qerr || !vfGgttSize) {
-		say("VF device init: no GGTT window from the PF (%d)\n", qerr);
-		return ENODEV;
+	// vfBringup(6) already ran level 4 (queries, CT relay handshake) right before calling vfDeviceInit; only a
+	// direct bringUp() without that path needs the protocol layer set up here. A second vfBringup(4) duplicated the
+	// GuC VF reset and re-bzeroed the memirq page while the interrupt source enabled at level 5 was live.
+	if (!vfCtUp || !vfGgttSize) {
+		const int qerr = vfBringup(4);
+		if (qerr || !vfGgttSize) {
+			say("VF device init: no GGTT window from the PF (%d)\n", qerr);
+			return ENODEV;
+		}
 	}
 	// The values the PF's bring-up reads from the GT (fuses, reference clock, PCI identity, RAM size): the VF reads
 	// the registers through its relay, so the device query and the BO accounting answer with real values here too.
@@ -2204,7 +2233,7 @@ int IntelXe::vfDeviceInit() {
 	// docs/design/DESIGN-nmxaccel-vf.md.
 	if (pci) { pci->setProperty("nmxgpu-claimed", kOSBooleanTrue); pci->registerService(); }
 	say("VF device init done: GGTT window 0x%llx+0x%llx, page tables in system memory, %s; device up\n",
-		(unsigned long long)vfGgttStart, (unsigned long long)vfGgttSize, irqOn ? "MSI-X on" : "no MSI");
+		(unsigned long long)vfGgttStart, (unsigned long long)vfGgttSize, irqOn ? "MSI on" : "no MSI");
 	return 0;
 }
 
@@ -3151,7 +3180,12 @@ static uint64_t patBits(uint16_t pat, int level = 0) {
 	return b;
 }
 
-static uint64_t pdeOf(uint64_t dpa) { return dpa | 1 | 2 | patBits((uint16_t)gPtPat, 1); }   // page-table PAT: debug.intelxe.pt_pat
+static uint64_t pdeOf(uint64_t dpa) {
+	return dpa | 1 | 2 | patBits((uint16_t)(gPtPat & 3), 1);   // page-table PAT: debug.intelxe.pt_pat (2-bit index)
+}
+
+// XE_CACHE_WB PAT index of the platform: 2 on Xe2, 3 on Xe_LPG (xe_pat.c). Used for scratch/null leaves.
+static uint16_t wbPatIndex() { return gXePlat->graphicsVerx100 >= 2000 ? 2 : 3; }
 
 // Scratch (xe_vm_create_scratch, __xe_pt_empty_pte): an empty entry at levels 0-2 is a NULL PTE (reads 0, writes
 // dropped; 2 MB / 1 GB huge at levels 1 / 2, DM and PAT WB as pte_encode_addr builds it), at levels 3 and 4 a PDE to a
@@ -3161,14 +3195,18 @@ static uint64_t pdeOf(uint64_t dpa) { return dpa | 1 | 2 | patBits((uint16_t)gPt
 // Metal plugin's and the codecs' VMs keep it.
 static uint64_t gScratchL2, gScratchL3;
 
-// A NULL leaf (XE_PTE_NULL, as DRM_XE_VM_BIND_FLAG_NULL binds write): huge (PS) at levels 1 and 2.
-static uint64_t nullLeaf(int level) { return 1ull << 9 | 1ull << 11 | 1ull << 4 | 2 | 1 | (level ? 1ull << 7 : 0); }
+// A NULL leaf (XE_PTE_NULL, as DRM_XE_VM_BIND_FLAG_NULL binds write): huge (PS) at levels 1 and 2. DM is 1 only for
+// scratch leaves on a discrete part (pte_encode_addr's devmem = IS_DGFX); explicit NULL binds have no device memory
+// (xe_pt.c pte_encode_vma of a null VMA). PAT is the caller's PAT index / XE_CACHE_WB, not the old hardcoded PAT 2.
+static uint64_t nullLeaf(int level, uint16_t pat, bool dm) {
+	return 1ull << 9 | (dm ? 1ull << 11 : 0) | patBits(pat, level) | 2 | 1 | (level ? 1ull << 7 : 0);
+}
 
 static uint64_t emptyEntry(int level, bool scratch) {
 	if (!scratch) return 0;
 	if (level == 4) return pdeOf(gScratchL3);
 	if (level == 3) return pdeOf(gScratchL2);
-	return nullLeaf(level);
+	return nullLeaf(level, wbPatIndex(), gXePlat->isDgfx);
 }
 
 static int scratchInit() {
@@ -3373,7 +3411,7 @@ static int ptRange(MapReq &r, PtNode *n, uint64_t va, uint64_t end) {
 				if (!c->used) ptReplace(n, i, empty, base, span, r.ctx);
 			}
 		} else if (nullMap && (!lvl || (full && lvl <= 2))) {   // NULL leaf (huge where a whole entry is covered)
-			ptReplace(n, i, nullLeaf(lvl), base, span, r.ctx);
+			ptReplace(n, i, nullLeaf(lvl, r.pat, false), base, span, r.ctx);
 		} else if (nullMap) {
 			if (!c && !(c = ptSplit(n, i, base, r.ctx))) return ENOMEM;
 			int err = ptRange(r, c, va, eEnd);
@@ -3965,7 +4003,7 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 		q->lrcLen >= ringSize + eng->lrcSize;
 	if (fromDefault) {
 		memcpy(l + ringSize + 0x1000, gDev->miscBytes() + goldenRcsOff + 0x1000, eng->lrcSize - 0x1000);
-		xeLrcFromDefault(regs);
+		xeLrcFromDefault(regs, gXePlat->graphicsVerx100 >= 2000);
 		gStats.lrcFromDefault++;
 	} else {
 		lrcSetOffsets(regs, lrcOffsetsFor(eng->drmClass, gXePlat->graphicsVerx100), eng->base);
@@ -3975,23 +4013,21 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	// intel_sseu_make_rpcs also computes 0 for Xe_HP because xehp_sseu_info_init sets no power-gating flags).
 	if (gIsVf && gVfRpcs && eng->drmClass == 0) regs[CTX_R_PWR_CLK_STATE] = (uint32_t)gVfRpcs;
 	// debug.intelxe.memirq: the VF's memory-based interrupt LRC block (xe_lrc.c set_memory_based_intr / i915
-	// init_vf_irq_reg_state): load RING_INT_MASK (base+0xa8) from the memirq enable dword, point RING_INT_STATUS_RPT_PTR
-	// (0xac) and RING_INT_SRC_RPT_PTR (0xa4) at this engine instance's memirq page, and (MSI-X) CS_INT_VEC (0x1b8) at
-	// the vector installed by irqInit. The engine writes its status/source bytes into that page instead of MMIO.
-	if (gIsVf && eng->gt == 0 && gDev->vfMemirqReady()) {
-		const uint32_t mInst = eng->phys < kMemirqPages ? eng->phys : 0;
-		const uint32_t page = gGgttBase + gDev->vfMemirqGgtt() + mInst * 0x1000;
-		const uint32_t vec = gDev->irqVector();
+	// init_vf_irq_reg_state). This VF has MSI only (no MSI-X capability), so Linux uses one 4 KB page shared by all
+	// engines and emits the two-register status/source LRI (no CS_INT_VEC 0x1b8; per-engine source/status offsets
+	// come from the engine's irq_offset in the handler).
+	if (gIsVf && eng->gt == 0 && gDev->vfMemirqActive()) {
+		const uint32_t page = gGgttBase + gDev->vfMemirqGgtt();
 		regs[CTX_LRM_INT_MASK_ENABLE] = MI_LOAD_REGISTER_MEM | MI_LRI_LRM_CS_MMIO | MI_LRM_USE_GGTT;
 		regs[CTX_INT_MASK_ENABLE_REG] = 0xa8;
-		regs[CTX_INT_MASK_ENABLE_PTR] = gGgttBase + gDev->vfMemirqGgtt() + 0x440;
-		regs[CTX_LRI_INT_REPORT_PTR] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(3) | MI_LRI_LRM_CS_MMIO | MI_LRI_FORCE_POSTED;
+		regs[CTX_INT_MASK_ENABLE_PTR] = page + 0x440;
+		regs[CTX_LRI_INT_REPORT_PTR] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(2) | MI_LRI_LRM_CS_MMIO | MI_LRI_FORCE_POSTED;
 		regs[CTX_INT_STATUS_REPORT_REG] = 0xac;
 		regs[CTX_INT_STATUS_REPORT_PTR] = page;
 		regs[CTX_INT_SRC_REPORT_REG] = 0xa4;
 		regs[CTX_INT_SRC_REPORT_PTR] = page + 0x400;
-		regs[CTX_CS_INT_VEC_REG] = 0x1b8;
-		regs[CTX_CS_INT_VEC_DATA] = vec << 16 | vec;
+		regs[CTX_CS_INT_VEC_REG] = 0;
+		regs[CTX_CS_INT_VEC_DATA] = 0;
 	}
 	regs[CTX_RING_START] = q->lrcGgtt + gGgttBase;   // absolute: the GuC reads it in the PF's GGTT space
 	regs[CTX_RING_CTL] = (ringSize - 0x1000) | 1;
@@ -4034,17 +4070,33 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 			ring[n++] = 0x7304;                  // COMMON_SLICE_CHICKEN3
 			ring[n++] = (1u << 13) * 0x10001;    // DISABLE_STATE_CACHE_PERF_FIX (masked)
 		}
-	} else if (gXePlat->graphicsVerx100 >= 1270 && gXePlat->graphicsVerx100 < 2000) {
-		// Xe_LPG (ARL/MTL, graphics 12.70-12.74) LRC workarounds, Linux xe_wa.c lrc_was:
+	} else if ((!gIsVf || gVfLrcWa) && gXePlat->graphicsVerx100 >= 1270 && gXePlat->graphicsVerx100 < 2000) {
+		// Xe_LPG (ARL/MTL, graphics 12.70-12.74) LRC workarounds and tunings, Linux xe_wa.c lrc_was + xe_tuning.c
+		// lrc_tunings (all apply on a VF; xe_wa_oob.rules has no VF exclusion for these):
 		//   18019271663 GRAPHICS_VERSION_RANGE(1270,1274): CACHE_MODE_1 (0x7004) MSAA_OPTIMIZATION_REDUC_DISABLE bit 11,
 		//     masked - no engine-class rule, so every engine's LRC carries it;
 		//   14019877138 GRAPHICS_VERSION_RANGE(1270,1274), ENGINE_CLASS(RENDER): XEHP_PSS_CHICKEN (0x7044)
-		//     FD_END_COLLECT bit 5, masked (no FLSH_IGNORES_PSD: that is Xe2 2004's WA 14019988906).
-		const bool rcs = eng->drmClass == 0;
-		const uint32_t nl = rcs ? 2 : 1;
+		//     FD_END_COLLECT bit 5, masked (no FLSH_IGNORES_PSD: that is Xe2 2004's WA 14019988906);
+		//   lrc_tuning RENDER: XEHP_L3SQCREG5 (0xb158) L3_PWM_TIMER_INIT_VAL bits 9:0 = 0x7f;
+		//   hw_engine lrc_setup COPY: BLIT_CCTL(base+0x204) dst/src MOCS = Xe_LPG uc_index 9 (xe_hw_engine.c:371).
+		const bool rcs = eng->drmClass == 0, bcs = eng->drmClass == 1;
+		uint32_t lri[4][2];
+		uint32_t nl = 0;
+		lri[nl][0] = 0x7004; lri[nl++][1] = (1u << 11) * 0x10001u;
+		if (rcs) {
+			lri[nl][0] = 0x7044; lri[nl++][1] = (1u << 5) * 0x10001u;
+			lri[nl][0] = 0xb158; lri[nl++][1] = (0x3ffu << 16) | 0x7fu;
+		}
+		if (bcs) {
+			const uint32_t mocs = gXePlat->mocsUcIndex;
+			lri[nl][0] = eng->base + 0x204;
+			lri[nl++][1] = (0x3fu << 9 | 0x3fu << 1) << 16 | (mocs << 9) | (mocs << 1);
+		}
 		ring[n++] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(nl);
-		ring[n++] = 0x7004; ring[n++] = (1u << 11) * 0x10001u;
-		if (rcs) { ring[n++] = 0x7044; ring[n++] = (1u << 5) * 0x10001u; }
+		for (uint32_t i = 0; i < nl; i++) {
+			ring[n++] = lri[i][0];
+			ring[n++] = lri[i][1];
+		}
 	}
 	// waaudit: lrc_setup DISABLE_WMTP_ON_UNSUPPORTED_HW (xe_hw_engine.c:361-367, in the default LRC of render and
 	// compute when XEHP_FUSE4 CFEG_WMTP_DISABLE is set): CS_CHICKEN1(base) GPGPU preemption at thread-group level. Here in
@@ -4222,6 +4274,15 @@ static uint32_t jobPre(const XeQueue *q, uint64_t batch, uint32_t seq, bool flus
 	if (jt) jtSrm(dw, n, jt);
 	if (rc) {
 		dw[n++] = MI_INSTR(0x5) | 1u << 8 | 1;   // preparser disable
+		if ((!gIsVf || gVfRingWa) && gXePlat->graphicsVerx100 >= 1270 && gXePlat->graphicsVerx100 < 2000 &&
+		    !gXePlat->hasFlatCcs) {
+			// xe_ring_ops.c emit_aux_table_inv(CCS_AUX_INV 0x4208 = 1): Xe_LPG has AuxCCS (no FlatCCS), so render
+			// and compute jobs clear the aux table at batch start inside the preparser-disabled region.
+			dw[n++] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(1) | MI_LRI_MMIO_REMAP_EN;
+			dw[n++] = 0x4208;
+			dw[n++] = 1;             // AUX_INV
+			dw[n++] = MI_NOOP;
+		}
 		if (tlbWait) n = xeSemWaitGte(dw, n, dsTlbWordG(), tlbWait);   // tlbinring
 		uint32_t f1 = PC_CMD_INV | PC_INSTR_INV | PC_TEX_INV | PC_VF_INV | PC_CONST_INV | PC_STATE_INV | PC_QW_WRITE |
 			PC_STORE_INDEX | PC_CS_STALL | (flush ? PC_TLB_INV : 0);
@@ -4299,8 +4360,12 @@ static uint32_t jobPost(const XeQueue *q, const uint32_t *inl, uint32_t nInl, ui
 	const bool rc = q->eng->drmClass == 0 || q->eng->drmClass == 4, compute = q->eng->drmClass == 4;
 	for (uint32_t i = 0; i < nInl; i++) dw[n++] = inl[i];   // kernel commands in the ring itself (VRAM clears)
 	if (jt) jtSrm(dw, n, jt + 8);
-	dw[n++] = MI_ARB_ON_OFF;                   // MI_ARB_DISABLE
+	if (gJobPostArbDis) dw[n++] = MI_ARB_ON_OFF;   // MI_ARB_DISABLE (old; Linux does not wrap the flush)
 	if (rc) {
+		// Wa_14016712196 (graphics 12.70-12.74): dummy depth-cache-flush PIPE_CONTROL to the PPHWSP scratch before
+		// the render cache flush (xe_ring_ops.c emit_render_cache_flush, i915 mtl_dummy_pipe_control).
+		if ((!gIsVf || gVfRingWa) && gXePlat->graphicsVerx100 >= 1270 && gXePlat->graphicsVerx100 <= 1274)
+			n = pipeControl(dw, n, 0, PC_DEPTH_FLUSH, 0x34 * 4, 0);
 		// emit_render_cache_flush: on Xe2 also the untyped dataport (LSC) flush, which HDC_PIPELINE_FLUSH no longer
 		// implies from MTL on; CS_STALL holds the command streamer until the flush has completed
 		uint32_t f1 = PC_TILE_FLUSH | PC_RT_FLUSH | PC_DEPTH_FLUSH | PC_DC_FLUSH | PC_FLUSH_EN | PC_CS_STALL;
@@ -6293,6 +6358,7 @@ static void xeGtReset(const char *why) {
 		// enables it (lrVmOn), and the GuC then runs what its ring holds (xe: submit_exec_queue returns early for a
 		// suspended queue, the resume's enable_scheduling runs it)
 		const bool held = !off && q->lrOff;
+		lrcReadPrep(q, regs, 0x100);   // discard stale CPU lines before updating GPU-saved LRC fields
 		regs[CTX_RING_HEAD] = replay ? q->ringPos[done % 256] : q->tail;
 		regs[CTX_RING_TAIL] = q->tail;
 		lrcSync(q, regs, 0x100);
@@ -8406,7 +8472,8 @@ static int recordGolden() {
 		// after its invalidating PIPE_CONTROL, where Linux's WA batch runs. debug.intelxe.wa_skip bit 0 leaves them out.
 		static uint32_t svg[xeSvgStateDwords()];   // once per class at bring-up, under gDevLock
 		uint32_t nSvg = 0;
-		if (!((uint32_t)gWaSkip & kXeWaSkipSvgState) && xeWa14019789679({gXePlat->graphicsVerx100, 0, false}, e.drmClass))
+		if ((!gIsVf || gVfLrcWa) && !((uint32_t)gWaSkip & kXeWaSkipSvgState) &&
+		    xeWa14019789679({gXePlat->graphicsVerx100, 0, false}, e.drmClass))
 			nSvg = xeSvgStateEmit(svg, xeSvgStateDwords(), gXePlat->graphicsVerx100);
 		err = goldenClass(vm, e, svg, nSvg);
 		// On a VF the first context on an engine after boot can miss its scheduling once and run afterwards (the
@@ -8497,8 +8564,9 @@ static int deviceQuery(drm_xe_device_query *q) {
 			r.g[0].reference_clock = gRefClock;
 			r.g[0].near_mem_regions = xePlatformNearMemRegions(gXePlat);   // VRAM (bit 1) on BMG, system memory on an iGPU
 			r.g[0].far_mem_regions = xePlatformFarMemRegions(gXePlat);
-			r.g[0].ip_ver_major = gXePlat->graphicsVerx100 / 100;   // xe reads GMD_ID; the descriptor's IP (20.01)
+			r.g[0].ip_ver_major = gXePlat->graphicsVerx100 / 100;   // xe reads GMD_ID; descriptor/runtime IP (20.01 / 12.70)
 			r.g[0].ip_ver_minor = gXePlat->graphicsVerx100 % 100;
+			r.g[0].ip_ver_rev = (uint16_t)gXeGfxRev;
 			if (gVideoWanted && gDev->mediaUp()) {   // the standalone media GT (xe_query.c query_gt_list), 13.01
 				r.g[1] = r.g[0];
 				r.g[1].type = DRM_XE_QUERY_GT_TYPE_MEDIA;
@@ -8511,6 +8579,7 @@ static int deviceQuery(drm_xe_device_query *q) {
 			return answer(q, &r, (uint32_t)(sizeof(r.h) + r.h.num_gt * sizeof(drm_xe_gt)));
 		}
 		case DRM_XE_DEVICE_QUERY_HWCONFIG:
+			if (gIsVf && !gVfHwconfig) return answer(q, gHwconfig, 0);
 			return answer(q, gHwconfig, gHwconfigLen);
 		case DRM_XE_DEVICE_QUERY_GT_TOPOLOGY: {
 			// calc_topo_query_size: geometry and compute DSS bitmaps (128 bits), L3 banks (64), EU per DSS (32 bits in
@@ -8527,8 +8596,9 @@ static int deviceQuery(drm_xe_device_query *q) {
 			memcpy(r.cm, &gCompDss, 4);
 			r.l = {0, DRM_XE_TOPO_L3_BANK, 8};
 			memcpy(r.lm, &gL3Mask, 8);
-			r.e = {0, DRM_XE_TOPO_SIMD16_EU_PER_DSS, 8};
-			memcpy(r.em, &gEuMask, 4);
+			const bool simd16 = gXePlat->graphicsVerx100 >= 2000 || gXePlat->graphicsVerx100 == 1260;
+			r.e = {0, (uint16_t)(simd16 ? DRM_XE_TOPO_SIMD16_EU_PER_DSS : DRM_XE_TOPO_EU_PER_DSS), 8};
+			memcpy(r.em, &gEuMask, 8);
 			return answer(q, &r, sizeof(r));
 		}
 		case DRM_XE_DEVICE_QUERY_ENGINE_CYCLES: {
@@ -8557,7 +8627,7 @@ static int deviceQuery(drm_xe_device_query *q) {
 			r.engine_cycles = (uint64_t)hi << 32 | lo;
 			r.cpu_timestamp = t0;
 			r.cpu_delta = t1 - t0;
-			r.width = 64;
+			r.width = gXePlat->graphicsVerx100 >= 2000 ? 64 : 36;   // xe_query.c query_engine_cycles
 			return putUser(q->data, &r, sizeof(r));
 		}
 		case DRM_XE_DEVICE_QUERY_UC_FW_VERSION: {

@@ -26,7 +26,10 @@ extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte
 	sysctl__debug_intelxe_batch_ggtt, sysctl__debug_intelxe_pt_flush, sysctl__debug_intelxe_golden_wait_ms,
 	sysctl__debug_intelxe_vf_retry, sysctl__debug_intelxe_vf_retry_ms, sysctl__debug_intelxe_vf_guc_wait_ms,
 	sysctl__debug_intelxe_vf_guc_busy_ms, sysctl__debug_intelxe_vf_reset_tries, sysctl__debug_intelxe_vf_guc_retries,
-	sysctl__debug_intelxe_vf_reset_delay_ms, sysctl__debug_intelxe_vf_skip_reset, sysctl__debug_intelxe_vf_up_render_only;
+	sysctl__debug_intelxe_vf_reset_delay_ms, sysctl__debug_intelxe_vf_skip_reset, sysctl__debug_intelxe_vf_up_render_only,
+	sysctl__debug_intelxe_range_inval, sysctl__debug_intelxe_tlb_op, sysctl__debug_intelxe_jobpost_arbdis,
+	sysctl__debug_intelxe_vf_hwconfig, sysctl__debug_intelxe_vf_lrc_wa, sysctl__debug_intelxe_vf_ring_wa,
+	sysctl__debug_intelxe_vf_ggtt_pat;
 static int gVfRelayLevel = 0;          // the level last asked for (read back by the sysctl)
 static IntelXe *gVfDev = nullptr;      // the VF instance the sysctl runs on (set by vfSurvey)
 static bool gVfLive = false;           // intelxe_vf_relay boot-arg present: the bring-up sysctls are registered
@@ -474,51 +477,87 @@ void IntelXe::vfSemIntrApply() {
 	LOG("VF semaphore interrupts: GEN12_GUC_SEM_INTR_ENABLES 0xc71c = 0x%08x", val);
 }
 
-// xe_memirq_init + xe_memirq_init_guc / i915 intel_iov_memirq_init + prepare_guc: one 9-page system allocation
-// (XE_HW_ENGINE_MAX_INSTANCE pages, MSI-X layout), mapped in the GGTT (PAT 2 = UC on Xe_LPG), enable mask 0xffff at
-// +0x440, GuC source at base+0x400+ilog2(INTR_GUC=25) and status at base+25*16 registered with SELF_CFG KLVs 0x0901
-// and 0x0900 over MMIO. Called from ctSetup before CTB enable, and live from debug.intelxe.memirq.
+// vfGmdid is the KLV_GLOBAL_GMD_ID value (0x03118004 = graphics 12.70 rev 4). The ARL descriptor is mtl(0) because
+// SKUs are 12.70 or 12.74 and only GMD_ID tells which; fill the mutable copy before any platform-version rule runs.
+static void vfApplyIpVersion(uint32_t gmdid) {
+	if (!gmdid || !gXePlat) return;
+	const uint32_t g = gmdid;
+	const uint16_t gfx = (uint16_t)(((g >> 22) & 0x3ff) * 100 + ((g >> 14) & 0xff));
+	if (!gfx) return;
+	gXePlatRuntime.graphicsVerx100 = gfx;
+	if (gfx >= 1270 && gfx <= 1274) gXePlatRuntime.mediaVerx100 = 1300;   // xe GMDID_CASE(METEORLAKE, ..., 1300)
+	gXeGfxRev = g & 0x3f;
+	LOG("VF IP: graphics %u.%02u rev %u, media %u.%02u", gXePlatRuntime.graphicsVerx100 / 100,
+		gXePlatRuntime.graphicsVerx100 % 100, gXeGfxRev, gXePlatRuntime.mediaVerx100 / 100,
+		gXePlatRuntime.mediaVerx100 % 100);
+	if (gVfDev) {
+		char line[160];
+		const char *sub = gXePlatRuntime.subplatform;
+		snprintf(line, sizeof(line), "8086:%04x: %s%s%s, graphics %u.%02u, media %u.%02u, %s", gXePlatId,
+			gXePlatRuntime.name, sub ? "-" : "", sub ? sub : "", gXePlatRuntime.graphicsVerx100 / 100,
+			gXePlatRuntime.graphicsVerx100 % 100, gXePlatRuntime.mediaVerx100 / 100,
+			gXePlatRuntime.mediaVerx100 % 100, gXePlatRuntime.isDgfx ? "discrete" : "integrated");
+		gVfDev->setProperty("IntelXePlatform", line);
+	}
+}
+
+// xe_memirq_init + xe_memirq_init_guc / i915 intel_iov_memirq_init + prepare_guc: one 4 KB page for this MSI-only VF
+// (xe_memirq.c non-MSI-X layout: status at +0x0, source at +0x400, enable mask at +0x440; per-engine source/status
+// offsets come from irq_offset), mapped in the GGTT with PAT 2 (UC on Xe_LPG) and CPU-mapped uncached
+// (kIOMapInhibitCache) so polling/clearing cannot clobber concurrent device writes. GuC source at base+0x400+25 and
+// status at base+25*16 registered with SELF_CFG KLVs 0x0901/0x0900 over MMIO. Called from ctSetup before CTB enable,
+// and live from debug.intelxe.memirq with the interrupt source disabled while the page is reinitialized.
 int IntelXe::vfMemirqPrepare() {
 	if (!gIsVf || !gVfMemirq) return 0;
 	if (!bar0) return ENXIO;
+	const bool gateIrq = irqOn && irqSource;
+	if (gateIrq) irqSource->disable();   // no handler may read/clear the page while it is reinitialized
+	int ret = 0;
 	if (!vfMemirqMem) {
-		vfMemirqMem = alloc(kMemirqBytes, false);
+		vfMemirqMem = allocUC(kMemirqBytes);
 		if (!vfMemirqMem) {
 			LOG("VF memirq: allocation of %u bytes failed", kMemirqBytes);
-			return ENOMEM;
-		}
-		vfMemirqLen = kMemirqBytes;
-	}
-	uint8_t *base = static_cast<uint8_t *>(vfMemirqMem->getBytesNoCopy());
-	if (!base) return ENOMEM;
-	bzero(base, vfMemirqLen);
-	*reinterpret_cast<volatile uint32_t *>(base + 0x440) = 0xffffu;   // all 16 interrupt vectors enabled (xe memirq_set_enable)
-	flushRange(base, vfMemirqLen);
-	const int gerr = ggttMap(vfMemirqMem, memirqG);
-	if (gerr) {
-		LOG("VF memirq: GGTT map at 0x%x failed (%d)", memirqG, gerr);
-		if (!vfMemirqMapped) {
-			OSSafeReleaseNULL(vfMemirqMem);
-			vfMemirqLen = 0;
-		}
-		return gerr;
-	}
-	vfMemirqMapped = true;
-	const uint32_t gBase = (uint32_t)vfGgttStart;
-	const uint32_t source = gBase + memirqG + 0x400 + 25;   // I915_VF_IRQ_SOURCE + GEN11_GUC
-	const uint32_t status = gBase + memirqG + 25 * 16;      // I915_VF_IRQ_STATUS + GEN11_GUC * 16
-	const struct { uint16_t key; uint32_t val; } kl[] = {{0x0901, source}, {0x0900, status}};
-	for (auto &k : kl) {
-		uint32_t req[4] = {0x0508, (uint32_t)k.key << 16 | 2u, k.val, 0}, n = 0;   // HOST2GUC_SELF_CFG, len 2
-		const int err = mmioSend(req, 4, &n, 0);
-		if (err || n != 1) {
-			LOG("VF memirq: GuC self-config KLV 0x%04x at 0x%08x failed (%d, reply %u)", k.key, k.val, err, n);
-			return err ? err : EPROTO;
+			ret = ENOMEM;
+		} else {
+			vfMemirqLen = kMemirqBytes;
 		}
 	}
-	LOG("VF memirq: GGTT 0x%x (+0x%x absolute, %u bytes), enable 0xffff at 0x%x, GuC source 0x%08x status 0x%08x",
-		memirqG, gBase, vfMemirqLen, memirqG + 0x440, source, status);
-	return 0;
+	uint8_t *base = ret ? nullptr : static_cast<uint8_t *>(vfMemirqMem->getBytesNoCopy());
+	if (!ret && !base) ret = ENOMEM;
+	if (!ret) {
+		bzero(base, vfMemirqLen);
+		*reinterpret_cast<volatile uint32_t *>(base + 0x440) = 0xffffu;   // all 16 vectors enabled (memirq_set_enable)
+		__asm__ __volatile__("mfence" : : : "memory");
+		const int gerr = ggttMap(vfMemirqMem, memirqG);
+		if (gerr) {
+			LOG("VF memirq: GGTT map at 0x%x failed (%d)", memirqG, gerr);
+			if (!vfMemirqMapped) {
+				OSSafeReleaseNULL(vfMemirqMem);
+				vfMemirqLen = 0;
+			}
+			ret = gerr;
+		} else {
+			vfMemirqMapped = true;
+			const uint32_t gBase = (uint32_t)vfGgttStart;
+			const uint32_t source = gBase + memirqG + 0x400 + 25;   // I915_VF_IRQ_SOURCE + GEN11_GUC
+			const uint32_t status = gBase + memirqG + 25 * 16;      // I915_VF_IRQ_STATUS + GEN11_GUC * 16
+			const struct { uint16_t key; uint32_t val; } kl[] = {{0x0901, source}, {0x0900, status}};
+			for (auto &k : kl) {
+				uint32_t req[4] = {0x0508, (uint32_t)k.key << 16 | 2u, k.val, 0}, n = 0;   // HOST2GUC_SELF_CFG, len 2
+				const int err = mmioSend(req, 4, &n, 0);
+				if (err || n != 1) {
+					LOG("VF memirq: GuC self-config KLV 0x%04x at 0x%08x failed (%d, reply %u)", k.key, k.val, err, n);
+					ret = err ? err : EPROTO;
+					break;
+				}
+			}
+			if (!ret)
+				LOG("VF memirq: GGTT 0x%x (+0x%x absolute, %u bytes), enable 0xffff at 0x%x, GuC source 0x%08x status 0x%08x",
+					memirqG, gBase, vfMemirqLen, memirqG + 0x440, source, status);
+		}
+	}
+	if (gateIrq) irqSource->enable();
+	return ret;
 }
 
 // ─── The bring-up sequence ────────────────────────────────────────────────────────────────────────────────────// Milestone B, every step logged and the first blocking failure returned: GuC MMIO VF reset and interface version,
@@ -585,6 +624,7 @@ int IntelXe::vfBringup(int level) {
 		} else {
 			LOG("VF self-config: sched groups -> %d", se);
 		}
+		if (vfGmdid) vfApplyIpVersion(vfGmdid);
 		vfGgttPlan();
 		vfSubmissionPlan();
 	}
@@ -709,6 +749,13 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_retries);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_skip_reset);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_up_render_only);
+		sysctl_register_oid(&sysctl__debug_intelxe_range_inval);
+		sysctl_register_oid(&sysctl__debug_intelxe_tlb_op);
+		sysctl_register_oid(&sysctl__debug_intelxe_jobpost_arbdis);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_hwconfig);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_lrc_wa);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_ring_wa);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_pat);
 		vfOidRegistered = true;
 	}
 	if (relay) {
@@ -785,6 +832,13 @@ void vfSysctlUnregister() {
 	if (!vfOidRegistered) return;
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_skip_reset);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_up_render_only);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_range_inval);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_tlb_op);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_jobpost_arbdis);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_hwconfig);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_lrc_wa);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ring_wa);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ggtt_pat);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_delay_ms);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_guc_retries);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_tries);
