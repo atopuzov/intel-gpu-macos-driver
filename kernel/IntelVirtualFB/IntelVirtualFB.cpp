@@ -140,6 +140,10 @@ class IntelVirtualFB;
 class IntelVirtualFBAccelShim;
 static bool nmintelfbAttachAccelShim(IntelVirtualFB *fb);
 static void nmintelfbDetachAccelShim(IntelVirtualFB *fb);
+#ifdef NMINTELFB_VIRTUAL
+static int gNmifbBuiltin = 0;   // kConnectionFlags: 0 = external (1x default), 1 = built-in (HiDPI default)
+static int gNmifbModes = 5;     // modes exposed to WindowServer (1..5 of kVfModes; nmintelfb_modes boot-arg)
+#endif
 
 class IntelVirtualFB : public IOFramebuffer {
     OSDeclareDefaultStructors(IntelVirtualFB)
@@ -171,6 +175,7 @@ class IntelVirtualFB : public IOFramebuffer {
 #ifdef NMINTELFB_VIRTUAL
     IOBufferMemoryDescriptor *fVBuf = nullptr;
     bool fContiguous = false; /* vf190 */
+    OSData *fEDID = nullptr;   // synthesized EDID (IODisplayEDID property + getDDCBlock)
     IOTimerEventSource *fTimer = nullptr;
     unsigned fSamples = 0;
     bool fPmRegistered = false; /* review vf184 */
@@ -294,24 +299,30 @@ public:
         { 2560, 1440, 2720, 1481, 2648, 2680, 1443, 1448, 241500000ull, 60 },
         { 3840, 2160, 4400, 2250, 4136, 4176, 2165, 2170, 297000000ull, 30 },
     };
+    static constexpr unsigned kVfModeMax = 5;
+    static unsigned vfModeCount() {
 #ifdef NMINTELFB_SINGLEMODE
-    static constexpr unsigned kVfModeCount = 1;  // vf211-equivalent: default 1920x1080 mode only (panel frame delivery proven in vf211-213 boots)
+        return 1;  // vf211-equivalent: default 1920x1080 mode only (panel frame delivery proven in vf211-213 boots)
 #else
-    static constexpr unsigned kVfModeCount = 5;
+        int n = gNmifbModes;
+        if (n < 1) n = 1;
+        if (n > (int)kVfModeMax) n = (int)kVfModeMax;
+        return (unsigned)n;
 #endif
+    }
     uint32_t fMode = 1;  ///< Current virtual display mode ID.
-    static const VfModeInfo *vfMode(unsigned id) { return (id >= 1 && id <= kVfModeCount) ? &kVfModes[id] : nullptr; }
+    static const VfModeInfo *vfMode(unsigned id) { return (id >= 1 && id <= vfModeCount()) ? &kVfModes[id] : nullptr; }
 #endif
     IOItemCount getDisplayModeCount() override {
 #ifdef NMINTELFB_VIRTUAL
-        return kVfModeCount;
+        return vfModeCount();
 #else
         return 1;
 #endif
     }
     IOReturn getDisplayModes(IODisplayModeID *modes) override {
 #ifdef NMINTELFB_VIRTUAL
-        for (unsigned i = 0; i < kVfModeCount; i++) modes[i] = i + 1;
+        for (unsigned i = 0; i < vfModeCount(); i++) modes[i] = i + 1;
         return kIOReturnSuccess;
 #else
         modes[0] = 1; return kIOReturnSuccess;
@@ -385,6 +396,11 @@ public:
 #endif
     }
     IOItemCount getConnectionCount() override { return 1; }
+#ifdef NMINTELFB_VIRTUAL
+    bool hasDDCConnect(IOIndex connectIndex) override;
+    IOReturn getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits options,
+                         UInt8 *data, IOByteCount *length) override;
+#endif
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **iref) override {
         if (type == kIOFBVBLInterruptType) { fVbl = { proc, target, ref }; if (iref) *iref = &fVbl; return kIOReturnSuccess; }
@@ -428,8 +444,14 @@ public:
         default: return IOFramebuffer::setAttributeForConnection(idx, attribute, value);
         }
     }
-    IOReturn connectFlags(IOIndex, IODisplayModeID, IOOptionBits *flags) override {
-        if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    IOReturn connectFlags(IOIndex, IODisplayModeID mode, IOOptionBits *flags) override {
+        if (flags) {
+#ifdef NMINTELFB_VIRTUAL
+            *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | ((mode == 1 || mode == 0) ? kDisplayModeDefaultFlag : 0);
+#else
+            *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+#endif
+        }
         return kIOReturnSuccess;
     }
     IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
@@ -465,9 +487,12 @@ static IntelVirtualFB *gVirt;
 // normal UI size, System Settings lists the IOFB modes), 1 = built-in (macOS treats the panel as a Retina internal
 // display and defaults to the 2x HiDPI variant of the current mode: 1920x1080 -> "looks like" 960x540). Boot-arg
 // nmintelfb_builtin=1 restores the old built-in behavior; debug.nmintelfb_builtin toggles it for later queries.
-static int gNmifbBuiltin = 0;
 SYSCTL_INT(_debug, OID_AUTO, nmintelfb_builtin, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNmifbBuiltin, 0,
            "1 = report the virtual panel as built-in (HiDPI/Retina default), 0 = external (1x default)");
+// Number of virtual panel modes exposed (1..5: 1920x1080@60, 1280x720@60, 1600x900@60, 2560x1440@60, 3840x2160@30).
+// Boot-arg nmintelfb_modes=N; debug.nmintelfb_modes changes the count for subsequent mode-list queries.
+SYSCTL_INT(_debug, OID_AUTO, nmintelfb_modes, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNmifbModes, 5,
+           "virtual panel modes exposed (1..5)");
 static int nmintelfb_sample_sysctl SYSCTL_HANDLER_ARGS
 {
     char b[128] = "no panel";
@@ -566,24 +591,27 @@ bool IntelVirtualFB::adoptFirmwareMode()
  * display with the advertised mode list.
  */
 static void edid_detailed_timing(uint8_t *p, uint64_t pclk_hz, uint32_t ha, uint32_t hb, uint32_t hso, uint32_t hsw,
-                                 uint32_t va, uint32_t vb, uint32_t vso, uint32_t vsw)
+                                 uint32_t va, uint32_t vb, uint32_t vso, uint32_t vsw, uint32_t hmm, uint32_t vmm)
 {
     const uint32_t pc10 = (uint32_t)(pclk_hz / 10000);
     p[0] = (uint8_t)(pc10 & 0xFF);
     p[1] = (uint8_t)((pc10 >> 8) & 0xFF);
     p[2] = (uint8_t)(ha & 0xFF);
     p[3] = (uint8_t)(hb & 0xFF);
-    p[4] = (uint8_t)(((ha >> 4) & 0xF0) | ((hb >> 4) & 0x0F));
+    p[4] = (uint8_t)((((ha >> 8) & 0xF) << 4) | ((hb >> 8) & 0xF));
     p[5] = (uint8_t)(va & 0xFF);
     p[6] = (uint8_t)(vb & 0xFF);
-    p[7] = (uint8_t)(((va >> 4) & 0xF0) | ((vb >> 4) & 0x0F));
+    p[7] = (uint8_t)((((va >> 8) & 0xF) << 4) | ((vb >> 8) & 0xF));
     p[8] = (uint8_t)(hso & 0xFF);
     p[9] = (uint8_t)(hsw & 0xFF);
-    p[10] = (uint8_t)(((hso >> 8) & 0x3) << 6 | ((hsw >> 8) & 0x3) << 4 | (vso & 0xF));
-    p[11] = (uint8_t)(((vso >> 4) & 0x3) << 4 | (vsw & 0xF));
-    p[12] = 0; p[13] = 0;  // image size: unspecified
-    p[14] = 0;             // border
-    p[15] = 0x18;          // digital separate sync, +hsync/+vsync
+    p[10] = (uint8_t)(((vso & 0xF) << 4) | (vsw & 0xF));
+    p[11] = (uint8_t)((((hso >> 8) & 0x3) << 6) | (((hsw >> 8) & 0x3) << 4) |
+                      (((vso >> 4) & 0x3) << 2) | ((vsw >> 4) & 0x3));
+    p[12] = (uint8_t)(hmm & 0xFF);                          // width_mm_lo
+    p[13] = (uint8_t)(vmm & 0xFF);                          // height_mm_lo
+    p[14] = (uint8_t)((((hmm >> 8) & 0xF) << 4) | ((vmm >> 8) & 0xF));  // width/height_mm_hi
+    p[15] = 0; p[16] = 0;   // horizontal/vertical border
+    p[17] = 0x1E;           // separate sync, +hsync/+vsync
 }
 
 static OSData *make_virtual_edid()
@@ -596,19 +624,21 @@ static OSData *make_virtual_edid()
     e[16] = 24;                                     // week
     e[17] = 36;                                     // year 2026 - 1990
     e[18] = 1; e[19] = 4;                           // EDID 1.4
-    e[20] = 0x91;                                   // digital input
+    e[20] = 0xA5;                                   // digital input, 8 bits/color, DisplayPort
     e[21] = 54; e[22] = 30;                         // max image size cm (24" 16:9)
     e[23] = 0x78;                                   // gamma 2.20
-    e[24] = 0x06;                                   // DPMS standby/suspend
-    // e[25..34] chromaticity: zero = unspecified
+    e[24] = 0x0A;                                   // RGB color, preferred timing mode
+    // chromaticity: standard sRGB primaries/white point
+    const uint8_t srgb[10] = { 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54 };
+    memcpy(e + 25, srgb, 10);
     // e[35..37] established timings: none
     e[35] = 0x00; e[36] = 0x00; e[37] = 0x00;
-    // standard timings: 1920x1080@60, 1280x720@60 (16:9 aspect bits 10), rest unused
-    e[38] = 0xD1; e[39] = 0x80;
-    e[40] = 0x81; e[41] = 0x80;
+    // standard timings: 1920x1080@60, 1280x720@60 (16:9 aspect bits 11), rest unused
+    e[38] = 0xD1; e[39] = 0xC0;
+    e[40] = 0x81; e[41] = 0xC0;
     for (int i = 42; i < 54; i += 2) { e[i] = 0x01; e[i + 1] = 0x01; }
-    edid_detailed_timing(e + 54, 148500000ull, 1920, 280, 88, 44, 1080, 45, 4, 5);
-    edid_detailed_timing(e + 72, 74250000ull, 1280, 370, 110, 40, 720, 30, 5, 5);
+    edid_detailed_timing(e + 54, 148500000ull, 1920, 280, 88, 44, 1080, 45, 4, 5, 527, 296);
+    edid_detailed_timing(e + 72, 74250000ull, 1280, 370, 110, 40, 720, 30, 5, 5, 527, 296);
     // monitor name descriptor (0xFC): "WTL Intel VF\n" in 13 bytes
     uint8_t *nm = e + 90;
     nm[0] = 0x00; nm[1] = 0x00; nm[2] = 0x00; nm[3] = 0xFC; nm[4] = 0x00;
@@ -621,6 +651,7 @@ static OSData *make_virtual_edid()
     rl[7] = 30;   // min horizontal kHz
     rl[8] = 140;  // max horizontal kHz
     rl[9] = 30;   // max pixel clock 10MHz units (300 MHz)
+    rl[10] = 0x01; // range limits only (EDID 1.4)
     e[126] = 0;   // no extensions
     unsigned sum = 0;
     for (int i = 0; i < 127; i++) sum += e[i];
@@ -634,7 +665,8 @@ bool IntelVirtualFB::start(IOService *provider)
     if (nmifbOff()) { IFBLOG("off by boot-arg (-nmintelfboff/-intelgpuoff): not starting"); return false; }
 #ifdef NMINTELFB_VIRTUAL
     { int b = 0; if (PE_parse_boot_argn("nmintelfb_builtin", &b, sizeof b)) gNmifbBuiltin = b ? 1 : 0;
-      IFBLOG("virtual: connection %s (nmintelfb_builtin=%d)", gNmifbBuiltin ? "built-in (HiDPI)" : "external (1x)", gNmifbBuiltin); }
+      int nm = 5; if (PE_parse_boot_argn("nmintelfb_modes", &nm, sizeof nm)) { if (nm < 1) nm = 1; if (nm > (int)kVfModeMax) nm = (int)kVfModeMax; gNmifbModes = nm; }
+      IFBLOG("virtual: connection %s (nmintelfb_builtin=%d), %u modes", gNmifbBuiltin ? "built-in (HiDPI)" : "external (1x)", gNmifbBuiltin, vfModeCount()); }
     fWidth = 1920; fHeight = 1080; fRowBytes = 7680; fSurf = 0; fPipe = 0;
     fHT = 2200; fVT = 1125; fHSS = 2008; fHSE = 2052; fVSS = 1084; fVSE = 1089; fPclk = 148500000ull;   // CEA 1080p60
     /* vf190: prefer physically-contiguous panel (original design; postOpen
@@ -663,10 +695,13 @@ bool IntelVirtualFB::start(IOService *provider)
     publishTiming();
     setProperty("IOFBDependentID", provider->getRegistryEntryID(), 64);
     setProperty("IOFBDependentIndex", 0ull, 32);
-    if (!IOFramebuffer::start(provider)) { fVBuf->complete(); OSSafeReleaseNULL(fVBuf); return false; }
 #ifndef NMINTELFB_SINGLEMODE
-    if (OSData *edid = make_virtual_edid()) { setProperty("IODisplayEDID", edid); edid->release(); }
+    // Publish the EDID before IOFramebuffer::start(): IODisplayConnect/AppleDisplay are created inside the base start
+    // and read the display identity then. getDDCBlock() answers the same EDID for AppleDisplay's DDC path.
+    if (!fEDID) fEDID = make_virtual_edid();
+    if (fEDID) setProperty(kIODisplayEDIDKey, fEDID);
 #endif
+    if (!IOFramebuffer::start(provider)) { fVBuf->complete(); OSSafeReleaseNULL(fVBuf); return false; }
     fSurfMap = fVBuf->map();
     if (IOWorkLoop *wl = getWorkLoop()) {
         fTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *t) {
@@ -676,7 +711,7 @@ bool IntelVirtualFB::start(IOService *provider)
     armVbl();
     /* vf184: registerPowerDriver moved to enableController() */
     gVirt = this; sysctl_register_oid(&sysctl__debug_nmintelfb_sample); sysctl_register_oid(&sysctl__debug_nmintelfb_flips);
-    sysctl_register_oid(&sysctl__debug_nmintelfb_builtin);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_builtin); sysctl_register_oid(&sysctl__debug_nmintelfb_modes);
     /* vf192 (review #2): do NOT set AAPL,boot-display on the provider - all
      * three postOpen panics had it set; it may gate the boot-image copy. */
 #ifndef NMINTELFB_NOSHIM
@@ -771,7 +806,7 @@ void IntelVirtualFB::stop(IOService *provider)
     fStopping = true;
 #ifdef NMINTELFB_VIRTUAL
     nmintelfbDetachAccelShim(this); /* vf185 */
-    if (gVirt == this) { sysctl_unregister_oid(&sysctl__debug_nmintelfb_builtin); sysctl_unregister_oid(&sysctl__debug_nmintelfb_flips); sysctl_unregister_oid(&sysctl__debug_nmintelfb_sample); gVirt = nullptr; }
+    if (gVirt == this) { sysctl_unregister_oid(&sysctl__debug_nmintelfb_modes); sysctl_unregister_oid(&sysctl__debug_nmintelfb_builtin); sysctl_unregister_oid(&sysctl__debug_nmintelfb_flips); sysctl_unregister_oid(&sysctl__debug_nmintelfb_sample); gVirt = nullptr; }
     if (fTimer) {
         fTimer->cancelTimeout();
         if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fTimer);
@@ -782,6 +817,7 @@ void IntelVirtualFB::stop(IOService *provider)
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
     OSSafeReleaseNULL(fSurfMap); OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
 #ifdef NMINTELFB_VIRTUAL
+    if (fEDID) { fEDID->release(); fEDID = nullptr; }
     if (fVBuf) { fVBuf->complete(); OSSafeReleaseNULL(fVBuf); }
 #endif
     IOFramebuffer::stop(provider);
@@ -853,9 +889,30 @@ IOReturn IntelVirtualFB::getPixelInformation(IODisplayModeID mode, IOIndex depth
 #endif
 }
 
+#ifdef NMINTELFB_VIRTUAL
+bool IntelVirtualFB::hasDDCConnect(IOIndex connectIndex) { return connectIndex == 0; }
+IOReturn IntelVirtualFB::getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits options,
+                                     UInt8 *data, IOByteCount *length) {
+    if (connectIndex != 0 || !data || !length) return kIOReturnBadArgument;
+    if (blockType != kIODDCBlockTypeEDID || blockNumber != 1) return kIOReturnUnsupported;
+    if (!fEDID) fEDID = make_virtual_edid();
+    if (!fEDID) return kIOReturnNoMemory;
+    IOByteCount n = fEDID->getLength();
+    if (n > *length) n = *length;
+    memcpy(data, fEDID->getBytesNoCopy(), n);
+    *length = n;
+    return kIOReturnSuccess;
+}
+#endif
+
 IOReturn IntelVirtualFB::getAttributeForConnection(IOIndex idx, IOSelect attr, uintptr_t *value)
 {
-    if (idx != 0 || !value) return kIOReturnBadArgument;
+    if (idx != 0) return kIOReturnBadArgument;
+#ifdef NMINTELFB_VIRTUAL
+    // capability question, asked without a value pointer: the EDID is there to read (see NMXVGAFB)
+    if (attr == kConnectionSupportsHLDDCSense) return fEDID ? kIOReturnSuccess : kIOReturnUnsupported;
+#endif
+    if (!value) return kIOReturnBadArgument;
     switch (attr) {
     case kConnectionEnable: *value = 1; return kIOReturnSuccess;
     case kConnectionCheckEnable: *value = 1; return kIOReturnSuccess;
