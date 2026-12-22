@@ -461,6 +461,13 @@ public:
 OSDefineMetaClassAndStructors(XeGfxAppleIntelFramebuffer, IntelVirtualFB)
 #ifdef NMINTELFB_VIRTUAL
 static IntelVirtualFB *gVirt;
+// Connection type reported to WindowServer via kConnectionFlags: 0 = external display (macOS default mode is 1x,
+// normal UI size, System Settings lists the IOFB modes), 1 = built-in (macOS treats the panel as a Retina internal
+// display and defaults to the 2x HiDPI variant of the current mode: 1920x1080 -> "looks like" 960x540). Boot-arg
+// nmintelfb_builtin=1 restores the old built-in behavior; debug.nmintelfb_builtin toggles it for later queries.
+static int gNmifbBuiltin = 0;
+SYSCTL_INT(_debug, OID_AUTO, nmintelfb_builtin, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNmifbBuiltin, 0,
+           "1 = report the virtual panel as built-in (HiDPI/Retina default), 0 = external (1x default)");
 static int nmintelfb_sample_sysctl SYSCTL_HANDLER_ARGS
 {
     char b[128] = "no panel";
@@ -626,6 +633,8 @@ bool IntelVirtualFB::start(IOService *provider)
 {
     if (nmifbOff()) { IFBLOG("off by boot-arg (-nmintelfboff/-intelgpuoff): not starting"); return false; }
 #ifdef NMINTELFB_VIRTUAL
+    { int b = 0; if (PE_parse_boot_argn("nmintelfb_builtin", &b, sizeof b)) gNmifbBuiltin = b ? 1 : 0;
+      IFBLOG("virtual: connection %s (nmintelfb_builtin=%d)", gNmifbBuiltin ? "built-in (HiDPI)" : "external (1x)", gNmifbBuiltin); }
     fWidth = 1920; fHeight = 1080; fRowBytes = 7680; fSurf = 0; fPipe = 0;
     fHT = 2200; fVT = 1125; fHSS = 2008; fHSE = 2052; fVSS = 1084; fVSE = 1089; fPclk = 148500000ull;   // CEA 1080p60
     /* vf190: prefer physically-contiguous panel (original design; postOpen
@@ -667,6 +676,7 @@ bool IntelVirtualFB::start(IOService *provider)
     armVbl();
     /* vf184: registerPowerDriver moved to enableController() */
     gVirt = this; sysctl_register_oid(&sysctl__debug_nmintelfb_sample); sysctl_register_oid(&sysctl__debug_nmintelfb_flips);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_builtin);
     /* vf192 (review #2): do NOT set AAPL,boot-display on the provider - all
      * three postOpen panics had it set; it may gate the boot-image copy. */
 #ifndef NMINTELFB_NOSHIM
@@ -761,7 +771,7 @@ void IntelVirtualFB::stop(IOService *provider)
     fStopping = true;
 #ifdef NMINTELFB_VIRTUAL
     nmintelfbDetachAccelShim(this); /* vf185 */
-    if (gVirt == this) { sysctl_unregister_oid(&sysctl__debug_nmintelfb_flips); sysctl_unregister_oid(&sysctl__debug_nmintelfb_sample); gVirt = nullptr; }
+    if (gVirt == this) { sysctl_unregister_oid(&sysctl__debug_nmintelfb_builtin); sysctl_unregister_oid(&sysctl__debug_nmintelfb_flips); sysctl_unregister_oid(&sysctl__debug_nmintelfb_sample); gVirt = nullptr; }
     if (fTimer) {
         fTimer->cancelTimeout();
         if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fTimer);
@@ -849,7 +859,13 @@ IOReturn IntelVirtualFB::getAttributeForConnection(IOIndex idx, IOSelect attr, u
     switch (attr) {
     case kConnectionEnable: *value = 1; return kIOReturnSuccess;
     case kConnectionCheckEnable: *value = 1; return kIOReturnSuccess;
-    case kConnectionFlags: *value = kIOConnectionBuiltIn; return kIOReturnSuccess;
+    case kConnectionFlags:
+#ifdef NMINTELFB_VIRTUAL
+        *value = gNmifbBuiltin ? kIOConnectionBuiltIn : 0;
+#else
+        *value = kIOConnectionBuiltIn;
+#endif
+        return kIOReturnSuccess;
     // the colour answers NVRMFB gives (RGB, 8 bits per component), which WindowServer asks before compositing
     case kConnectionColorModesSupported: case kConnectionColorMode: *value = 0x00000001; return kIOReturnSuccess;
     case kConnectionColorDepthsSupported: case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported:

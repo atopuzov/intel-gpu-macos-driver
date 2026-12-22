@@ -11,6 +11,7 @@ the VM misbehaves. Written 2026-12-19.
 | **Everything of ours inert** (IntelXe, IntelVirtualFB, GpuProbe) | `-intelgpuoff` |
 | IntelXe completely inert (the display stays up) | `-intelxe_off` |
 | IntelVirtualFB completely inert | `-nmintelfboff` |
+| IntelVirtualFB virtual panel reported as built-in Retina (old default) | `nmintelfb_builtin=1` |
 | The VF bring-up impossible (the default) | no `intelxe_vf_relay` |
 | The VF bring-up available for live work, nothing at boot | `intelxe_vf_relay=0` |
 | Run a bring-up level at boot | `intelxe_vf_relay=1..6` |
@@ -70,6 +71,12 @@ image (`qemu-nbd`) - see `HOST-AGENT-OPENCORE.md` in the project.
 - **`-nmintelfboff`** - IntelVirtualFB's loader does not attach the panel nub and
   the framebuffer never starts (honored on every path since 0.2; before that it
   was only checked on the real-PCI path, so the virtual build attached anyway).
+- **`nmintelfb_builtin=1`** (boot-arg, default 0; runtime `debug.nmintelfb_builtin`)
+  - how the virtual panel reports `kConnectionFlags` to WindowServer. 0 =
+  external display: macOS picks the 1x mode (1920x1080 points/pixels, normal UI
+  size) and System Settings lists the driver's modes. 1 = built-in Retina: macOS
+  applies 2x HiDPI to the current mode (1920x1080 -> UI looks like 960x540), the
+  behavior before IntelVirtualFB 0.8.
 - **`intelxe_vf_relay`** - presence gates the VF bring-up sysctls (since 0.1.46).
   - absent (default): the VF is surveyed read-only; `debug.intelxe.vf_relay`
     and the A/B levers do not exist, so nothing can start the bring-up.
