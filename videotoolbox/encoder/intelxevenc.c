@@ -327,6 +327,7 @@ typedef struct {
 	int32_t timescale;               // of the presentation timestamps coming in
 	Pending pend[MAX_PENDING]; unsigned npend;
 	int64_t frames_in, frames_out, bytes_out, errors;
+	int64_t forced_in, key_out;      // ForceKeyFrame requests, packets with AV_PKT_FLAG_KEY (diagnostics)
 	uint64_t t_upload_ns, t_encode_ns, t_start_ns;
 	Upload up; UpStats ust;
 	int async_depth;                 // libavcodec's async_depth this open (INTELXEVENC_ASYNC)
@@ -350,11 +351,11 @@ static void close_codec(Enc *s) {
 	if (s->frames_in) {
 		char line[512];
 		snprintf(line, sizeof line, "%s %dx%d upload=%s async=%d frames=%lld out=%lld bytes=%lld errors=%lld fps=%.1f upload_ms=%.3f encode_ms=%.3f "
-		         "imported=%lld fallback=%lld imports=%lld evictions=%lld ring_waits=%lld",
+		         "imported=%lld fallback=%lld imports=%lld evictions=%lld ring_waits=%lld forced=%lld keys=%lld",
 		         codec_name(s->codec), s->dim.width, s->dim.height, s->up.mode ? "import" : "copy", s->async_depth, s->frames_in, s->frames_out, s->bytes_out, s->errors,
 		         s->t_start_ns ? s->frames_out / ((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - s->t_start_ns) / 1e9) : 0.0,
 		         s->t_upload_ns / 1e6 / s->frames_in, s->t_encode_ns / 1e6 / s->frames_in,
-		         s->ust.imported, s->ust.fallback, s->ust.imports, s->ust.evictions, s->ust.waits);
+		         s->ust.imported, s->ust.fallback, s->ust.imports, s->ust.evictions, s->ust.waits, s->forced_in, s->key_out);
 		os_log(lg(), "intelxevenc: close in %{public}s: %{public}s", proc(), line);
 		pthread_mutex_lock(&g_stats_lock); strlcpy(g_stats, line, sizeof g_stats); pthread_mutex_unlock(&g_stats_lock);
 	}
@@ -364,6 +365,7 @@ static void close_codec(Enc *s) {
 	av_frame_free(&s->sw); av_frame_free(&s->hw); av_packet_free(&s->pkt);
 	if (s->fd) { CFRelease(s->fd); s->fd = NULL; }
 	s->frames_in = s->frames_out = s->bytes_out = s->errors = 0;
+	s->forced_in = s->key_out = 0;
 	s->t_upload_ns = s->t_encode_ns = s->t_start_ns = 0;
 	memset(&s->ust, 0, sizeof s->ust);
 	s->open_failed = 0;
@@ -1132,6 +1134,10 @@ static void emit_packet(Enc *s, AVPacket *pkt) {
 
 	OSStatus r = 0;
 	const int key = !!(pkt->flags & AV_PKT_FLAG_KEY);
+	if (key) s->key_out++;
+	if (pf.force_key && !key)
+		os_log_error(lg(), "intelxevenc: key mismatch in %{public}s: frame %lld forced=%d packet_key=%d",
+		             proc(), (long long)pf.pts.value, pf.force_key, key);
 	if (!s->fd) r = make_format_description(s, pkt->data, pkt->size);
 
 	// payload: NAL units with 4-byte big endian lengths, parameter sets and AUDs dropped (they live in the format
@@ -1259,6 +1265,7 @@ static OSStatus encode_frame(Enc *s, VTEncoderFrameRef frame, CVImageBufferRef i
 		int64_t k = CMTimeConvertScale(pts, s->timescale, kCMTimeRoundingMethod_Default).value;
 		if (s->npend && k <= s->pend[s->npend - 1].key) k = s->pend[s->npend - 1].key + 1;
 		int force_key = props && CFDictionaryGetValue(props, kVTEncodeFrameOptionKey_ForceKeyFrame) == kCFBooleanTrue;
+		if (force_key) s->forced_in++;
 		s->pend[s->npend++] = (Pending){ k, frame, pts, dur, force_key };
 		s->hw->pts = k;
 		s->hw->duration = CMTIME_IS_NUMERIC(dur) ? CMTimeConvertScale(dur, s->timescale, kCMTimeRoundingMethod_Default).value : 0;
@@ -1338,11 +1345,13 @@ static OSStatus CompleteFrames(VTVideoEncoderRef e, CMTime until) {
 		drop_pending(s, 0);
 		// reopen lazily at the next frame with the same settings
 		int64_t fi = s->frames_in, fo = s->frames_out, bo = s->bytes_out, er = s->errors;
+		int64_t fin = s->forced_in, kout = s->key_out;
 		uint64_t tu = s->t_upload_ns, te = s->t_encode_ns, ts = s->t_start_ns;
 		UpStats us = s->ust;
 		s->frames_in = 0;   // no close log for this intermediate flush
 		close_codec(s);
-		s->frames_in = fi; s->frames_out = fo; s->bytes_out = bo; s->errors = er; s->t_upload_ns = tu; s->t_encode_ns = te; s->t_start_ns = ts;
+		s->frames_in = fi; s->frames_out = fo; s->bytes_out = bo; s->errors = er; s->forced_in = fin; s->key_out = kout;
+		s->t_upload_ns = tu; s->t_encode_ns = te; s->t_start_ns = ts;
 		s->ust = us;
 	}
 	pthread_mutex_unlock(&s->lock);
