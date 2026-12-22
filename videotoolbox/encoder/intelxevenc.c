@@ -658,6 +658,12 @@ static int open_codec(Enc *s, int32_t cv_format, CMTime pts, CMTime dur) {
 	int gop = s->max_keyint > 0 ? s->max_keyint : 0;
 	if (s->max_keyint_secs > 0) { int g = (int)floor(s->max_keyint_secs * fps); if (g > 0 && (!gop || g < gop)) gop = g; }
 	if (!s->allow_temporal) gop = 1;
+	// Clients that want on-demand IDR frames only set MaxKeyFrameInterval to INT_MAX (Sunshine sets gop_size =
+	// INT_MAX). FFmpeg's hevc_vulkan derives SPS log2_max_pic_order_cnt_lsb_minus4 from gop_size (av_log2(gop) - 3/4),
+	// which for INT_MAX is 27 and fails to parse its own feedback SPS ("log2_max_pic_order_cnt_lsb_minus4 out of
+	// range: 27, but must be in [0,12]"), so the HEVC encoder never opens. Clamp to the HEVC maximum (65535, where
+	// av_log2(65535) - 3 = 12) - periodic IDR at 36 min at 30 fps is still effectively on-demand.
+	if (gop > 65535) gop = 65535;
 	c->gop_size = gop > 0 ? gop : 300;
 	// B-frames only when reordering is allowed and latency does not matter, in Intel's default GOPs for VDEnc at TU4
 	// (oneVPL on Xe2, logged by ffmpeg {hevc,av1,h264}_qsv -v verbose):
