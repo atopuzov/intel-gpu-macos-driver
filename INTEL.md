@@ -12,7 +12,7 @@ the VM misbehaves. Written 2026-12-19.
 | IntelXe completely inert (the display stays up) | `-intelxe_off` |
 | IntelVirtualFB completely inert | `-nmintelfboff` |
 | IntelVirtualFB virtual panel reported as built-in Retina (old default) | `nmintelfb_builtin=1` |
-| Limit IntelVirtualFB virtual panel modes exposed | `nmintelfb_modes=1..5` (default 5) |
+| Limit IntelVirtualFB virtual panel modes exposed | `nmintelfb_modes=1..11` (default 11) |
 | The VF bring-up impossible (the default) | no `intelxe_vf_relay` |
 | The VF bring-up available for live work, nothing at boot | `intelxe_vf_relay=0` |
 | Run a bring-up level at boot | `intelxe_vf_relay=1..6` |
@@ -78,9 +78,11 @@ image (`qemu-nbd`) - see `HOST-AGENT-OPENCORE.md` in the project.
   size) and System Settings lists the driver's modes. 1 = built-in Retina: macOS
   applies 2x HiDPI to the current mode (1920x1080 -> UI looks like 960x540), the
   behavior before IntelVirtualFB 0.8.
-- **`nmintelfb_modes=1..5`** (boot-arg, default 5; runtime `debug.nmintelfb_modes`)
+- **`nmintelfb_modes=1..11`** (boot-arg, default 11; runtime `debug.nmintelfb_modes`)
   - how many of the virtual panel's modes are exposed: 1 1920x1080@60,
-  2 +1280x720@60, 3 +1600x900@60, 4 +2560x1440@60, 5 +3840x2160@30.
+  2 +1280x720@60, 3 +1600x900@60, 4 +2560x1440@60, 5 +3840x2160@30,
+  6 +1024x768@60, 7 +1366x768@60, 8 +1440x900@60, 9 +1680x1050@60,
+  10 +1920x1200@60, 11 +2560x1600@60.
 - **EDID/DDC** - IntelVirtualFB publishes a valid EDID 1.4 (`IODisplayEDID`
   before `IOFramebuffer::start`, `hasDDCConnect`/`getDDCBlock`,
   `kConnectionSupportsHLDDCSense`) for manufacturer WTL, product 0x7d67, 24"

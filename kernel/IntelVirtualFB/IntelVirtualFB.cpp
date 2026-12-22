@@ -142,7 +142,7 @@ static bool nmintelfbAttachAccelShim(IntelVirtualFB *fb);
 static void nmintelfbDetachAccelShim(IntelVirtualFB *fb);
 #ifdef NMINTELFB_VIRTUAL
 static int gNmifbBuiltin = 0;   // kConnectionFlags: 0 = external (1x default), 1 = built-in (HiDPI default)
-static int gNmifbModes = 5;     // modes exposed to WindowServer (1..5 of kVfModes; nmintelfb_modes boot-arg)
+static int gNmifbModes = 11;    // modes exposed to WindowServer (1..11 of kVfModes; nmintelfb_modes boot-arg)
 #endif
 
 class IntelVirtualFB : public IOFramebuffer {
@@ -298,8 +298,14 @@ public:
         { 1600, 900, 1800, 1000, 1680, 1712, 903, 908, 108000000ull, 60 },
         { 2560, 1440, 2720, 1481, 2648, 2680, 1443, 1448, 241500000ull, 60 },
         { 3840, 2160, 4400, 2250, 4136, 4176, 2165, 2170, 297000000ull, 30 },
+        { 1024, 768, 1344, 806, 1048, 1184, 771, 777, 65000000ull, 60 },       // VESA DMT 1024x768@60
+        { 1366, 768, 1792, 798, 1436, 1579, 771, 774, 85500000ull, 60 },       // DMT 1366x768@60
+        { 1440, 900, 1600, 926, 1488, 1520, 903, 908, 88750000ull, 60 },       // CVT-RB 1440x900@60
+        { 1680, 1050, 1840, 1080, 1728, 1760, 1053, 1058, 119000000ull, 60 },  // CVT-RB 1680x1050@60
+        { 1920, 1200, 2080, 1235, 1968, 2000, 1203, 1209, 154000000ull, 60 },  // CVT-RB 1920x1200@60
+        { 2560, 1600, 2720, 1646, 2608, 2640, 1603, 1609, 268500000ull, 60 },  // CVT-RB 2560x1600@60
     };
-    static constexpr unsigned kVfModeMax = 5;
+    static constexpr unsigned kVfModeMax = 11;
     static unsigned vfModeCount() {
 #ifdef NMINTELFB_SINGLEMODE
         return 1;  // vf211-equivalent: default 1920x1080 mode only (panel frame delivery proven in vf211-213 boots)
@@ -387,6 +393,7 @@ public:
         fWidth = m->width; fHeight = m->height; fRowBytes = m->width * 4;
         fHT = m->ht; fVT = m->vt; fHSS = m->hss; fHSE = m->hse; fVSS = m->vss; fVSE = m->vse;
         fPclk = m->pclk; fRefresh16 = m->refresh << 16;
+        fFrameNs = m->refresh ? 1000000000ull / m->refresh : 16666667ull;
         publishTiming();
         if (fVBuf) bzero(fVBuf->getBytesNoCopy(), fVBuf->getLength());
         IFBLOG("virtual: setDisplayMode %u -> %ux%u@%u", mode, fWidth, fHeight, m->refresh);
@@ -489,10 +496,11 @@ static IntelVirtualFB *gVirt;
 // nmintelfb_builtin=1 restores the old built-in behavior; debug.nmintelfb_builtin toggles it for later queries.
 SYSCTL_INT(_debug, OID_AUTO, nmintelfb_builtin, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNmifbBuiltin, 0,
            "1 = report the virtual panel as built-in (HiDPI/Retina default), 0 = external (1x default)");
-// Number of virtual panel modes exposed (1..5: 1920x1080@60, 1280x720@60, 1600x900@60, 2560x1440@60, 3840x2160@30).
+// Number of virtual panel modes exposed (1..11: 1920x1080@60, 1280x720@60, 1600x900@60, 2560x1440@60, 3840x2160@30,
+// 1024x768@60, 1366x768@60, 1440x900@60, 1680x1050@60, 1920x1200@60, 2560x1600@60).
 // Boot-arg nmintelfb_modes=N; debug.nmintelfb_modes changes the count for subsequent mode-list queries.
-SYSCTL_INT(_debug, OID_AUTO, nmintelfb_modes, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNmifbModes, 5,
-           "virtual panel modes exposed (1..5)");
+SYSCTL_INT(_debug, OID_AUTO, nmintelfb_modes, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNmifbModes, 11,
+           "virtual panel modes exposed (1..11)");
 static int nmintelfb_sample_sysctl SYSCTL_HANDLER_ARGS
 {
     char b[128] = "no panel";
@@ -665,7 +673,7 @@ bool IntelVirtualFB::start(IOService *provider)
     if (nmifbOff()) { IFBLOG("off by boot-arg (-nmintelfboff/-intelgpuoff): not starting"); return false; }
 #ifdef NMINTELFB_VIRTUAL
     { int b = 0; if (PE_parse_boot_argn("nmintelfb_builtin", &b, sizeof b)) gNmifbBuiltin = b ? 1 : 0;
-      int nm = 5; if (PE_parse_boot_argn("nmintelfb_modes", &nm, sizeof nm)) { if (nm < 1) nm = 1; if (nm > (int)kVfModeMax) nm = (int)kVfModeMax; gNmifbModes = nm; }
+      int nm = 11; if (PE_parse_boot_argn("nmintelfb_modes", &nm, sizeof nm)) { if (nm < 1) nm = 1; if (nm > (int)kVfModeMax) nm = (int)kVfModeMax; gNmifbModes = nm; }
       IFBLOG("virtual: connection %s (nmintelfb_builtin=%d), %u modes", gNmifbBuiltin ? "built-in (HiDPI)" : "external (1x)", gNmifbBuiltin, vfModeCount()); }
     fWidth = 1920; fHeight = 1080; fRowBytes = 7680; fSurf = 0; fPipe = 0;
     fHT = 2200; fVT = 1125; fHSS = 2008; fHSE = 2052; fVSS = 1084; fVSE = 1089; fPclk = 148500000ull;   // CEA 1080p60
