@@ -1039,6 +1039,13 @@ static int split_annexb(const uint8_t *b, size_t n, Nal *out, int max) {
 static int nal_type(FourCharCode codec, const uint8_t *p) { return codec == 'hvc1' ? (p[0] >> 1) & 0x3f : p[0] & 0x1f; }
 static int is_param_set(FourCharCode codec, int t) { return codec == 'hvc1' ? (t >= 32 && t <= 34) : (t == 7 || t == 8); }
 static int is_aud(FourCharCode codec, int t) { return codec == 'hvc1' ? t == 35 : t == 9; }
+// FFmpeg's Vulkan encoders pad an IDR's slice offset to minBitstreamBufferOffsetAlignment with a filler NAL (HEVC
+// FD_NUT 38 / H.264 filler 12) after the sequence headers. Filler carries no picture data and decoders ignore it,
+// but in our packet it sits before the IDR slice: on the wire the IDR slice then starts past the first 1 KiB RTP
+// packet, and Moonlight's depacketizer only looks for the sequence-reference NAL start in the first packet to leave
+// its "waiting for IDR" state. It drops every IDR, requests one every 200 ms, and after 10 s terminates with
+// ML_ERROR_NO_VIDEO_FRAME ("Your network connection isn't performing well"). Drop the filler NALs here.
+static int is_filler(FourCharCode codec, int t) { return codec == 'hvc1' ? t == 38 : t == 12; }
 
 // AV1: walk the OBUs of a temporal unit (low overhead format, every OBU carries its size)
 static size_t leb128(const uint8_t *p, const uint8_t *end, uint64_t *v) {
@@ -1140,8 +1147,8 @@ static void emit_packet(Enc *s, AVPacket *pkt) {
 		             proc(), (long long)pf.pts.value, pf.force_key, key);
 	if (!s->fd) r = make_format_description(s, pkt->data, pkt->size);
 
-	// payload: NAL units with 4-byte big endian lengths, parameter sets and AUDs dropped (they live in the format
-	// description); AV1 keeps its OBUs minus the temporal delimiter
+	// payload: NAL units with 4-byte big endian lengths, parameter sets, AUDs and alignment filler dropped (parameter
+	// sets live in the format description; AUDs and filler are padding); AV1 keeps its OBUs minus the temporal delimiter
 	uint8_t *buf = r ? NULL : malloc(pkt->size + 64);
 	size_t bn = 0;
 	if (buf && s->codec == 'av01') {
@@ -1159,7 +1166,7 @@ static void emit_packet(Enc *s, AVPacket *pkt) {
 		Nal nal[256]; int n = split_annexb(pkt->data, pkt->size, nal, 256);
 		for (int i = 0; i < n; i++) {
 			int t = nal_type(s->codec, nal[i].p);
-			if (is_param_set(s->codec, t) || is_aud(s->codec, t)) continue;
+			if (is_param_set(s->codec, t) || is_aud(s->codec, t) || is_filler(s->codec, t)) continue;
 			buf[bn++] = nal[i].n >> 24; buf[bn++] = nal[i].n >> 16; buf[bn++] = nal[i].n >> 8; buf[bn++] = nal[i].n;
 			memcpy(buf + bn, nal[i].p, nal[i].n); bn += nal[i].n;
 		}
