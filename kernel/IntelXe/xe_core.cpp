@@ -2380,7 +2380,9 @@ static void tlbDiagPoll(uint32_t g, bool pending, uint64_t now) {
 	gTlbDiag.pollCalls[g]++;
 	if (g == 1) {
 		if (pending) {
-			const uint64_t from = gTlbDiag.lastPendingPollNs ? gTlbDiag.lastPendingPollNs : gTlbDiag.lastIssueNs;
+			// The first poll after an issue measures from the issue itself, not from a previous pending period's
+			// last poll that was never reset because no media poll happened while idle.
+			const uint64_t from = gTlbDiag.lastPendingPollNs > gTlbDiag.lastIssueNs ? gTlbDiag.lastPendingPollNs : gTlbDiag.lastIssueNs;
 			if (from && now > from) {
 				const uint64_t us = (now - from) / 1000;
 				if (us > gTlbDiag.pollPendingMaxUs)
