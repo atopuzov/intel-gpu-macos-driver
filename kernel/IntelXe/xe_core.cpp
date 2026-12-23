@@ -2499,11 +2499,11 @@ static int tlbDiagString(char *out, size_t len) {
 	const uint32_t st24 = __atomic_load_n(&gTlbMemirqSt24, __ATOMIC_RELAXED);
 	return snprintf(out, len,
 		"TLB diag: forced full/range/ggtt %u/%u/%u (total %u); sendErr P/M %u/%u; polls P/M %u/%u maxMediaPendingGap %u us; "
-		"G2H status P/M %u/0x%x,%u/0x%x; memirq src24 %u st24 %u\n"
+		"G2H status P/M %u/0x%x,%u/0x%x; memirq src24 %u st24 %u; ct_clflush %d\n"
 		"TLB diag RR buckets<=100us/1ms/10ms/50ms/250ms/1s/>1s: P n=%u max=%u us %u/%u/%u/%u/%u/%u/%u; "
 		"M n=%u max=%u us %u/%u/%u/%u/%u/%u/%u; M-P lag n=%u max=%u us %u/%u/%u/%u/%u/%u/%u\n",
 		forced[0], forced[1], forced[2], forcedTotal, sendErr[0], sendErr[1], poll[0], poll[1], maxGap,
-		desc[0], descLast[0], desc[1], descLast[1], src24, st24,
+		desc[0], descLast[0], desc[1], descLast[1], src24, st24, gCtClflush,
 		rrN[0], rrMax[0], rrB[0][0], rrB[0][1], rrB[0][2], rrB[0][3], rrB[0][4], rrB[0][5], rrB[0][6],
 		rrN[1], rrMax[1], rrB[1][0], rrB[1][1], rrB[1][2], rrB[1][3], rrB[1][4], rrB[1][5], rrB[1][6],
 		lagN, lagMax, lagB[0], lagB[1], lagB[2], lagB[3], lagB[4], lagB[5], lagB[6]);
@@ -2523,7 +2523,10 @@ void IntelXe::gucPollGt(uint32_t gt) {
 	auto *desc = reinterpret_cast<volatile uint32_t *>(base + 0x800);   // head, tail, status
 	auto *cmds = reinterpret_cast<volatile uint32_t *>(base + 0x2000);
 	const uint32_t size = 0x8000;
-	flushRange(base + 0x800, 64);
+	const bool flush = gCtClflush != 0;
+	if (flush) flushRange(base + 0x800, 64);
+	// Linux xe_guc_ct.c g2h_read reads the WB descriptor with plain loads and writes only head with a plain store
+	// (no clflush of this shared line: the GuC updates tail/status in it). PAT 3 is coherent here.
 	const uint32_t tail = desc[1], status = desc[2];
 	bool wake = false, kick = false, watch = false;
 	static uint32_t lastStatus[2];
@@ -2543,6 +2546,7 @@ void IntelXe::gucPollGt(uint32_t gt) {
 		IOLockUnlock(gG2hLock[g]);
 		return;
 	}
+	const uint32_t startHead = head;
 	while (head != tail) {
 		flushRing(cmds, head, size);
 		const uint32_t avail = (tail - head + size) % size, hdr = cmds[head], len = (hdr & 0xff) + 1;
@@ -2677,8 +2681,13 @@ void IntelXe::gucPollGt(uint32_t gt) {
 		}
 		head = (head + len) % size;
 	}
-	desc[0] = head;
-	flushRange(base + 0x800, 64);
+	if (flush) {
+		desc[0] = head;
+		flushRange(base + 0x800, 64);
+	} else if (head != startHead) {
+		desc[0] = head;
+		xeCtWmb();   // head visible to the GuC before returning; no clflush of the shared descriptor line
+	}
 	IOLockUnlock(gG2hLock[g]);
 	if (wake) wakeAll();
 	if (kick) schedKick();

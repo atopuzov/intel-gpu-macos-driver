@@ -273,6 +273,8 @@ static void guardPublish(IntelXe *d) {
 
 int gIrqWanted = 1;
 SYSCTL_INT(_debug_intelxe, OID_AUTO, irq, CTLFLAG_RW, &gIrqWanted, 0, "use MSI interrupts (set before the first client)");
+int gCtClflush = 0;   // debug.intelxe.ct_clflush: 0 = Linux xe ordered WB CTB stores/loads (default), 1 = legacy clflush+mfence
+SYSCTL_INT(_debug_intelxe, OID_AUTO, ct_clflush, CTLFLAG_RW, &gCtClflush, 0, "CTB cache maintenance: 0 = Linux xe ordered WB stores/loads, no clflush on shared descriptor lines (default); 1 = legacy flushRange clflush (A/B)");
 int gJobPostArbDis = 0, gVfHwconfig = 1, gVfLrcWa = 1, gVfRingWa = 1, gVfGgttPat = 3;
 int gDeferAsync = 1;
 SYSCTL_INT(_debug_intelxe, OID_AUTO, unbind_async, CTLFLAG_RW, &gDeferAsync, 0, "VM_BIND: unbinds free their pages after an asynchronous TLB invalidation; 0 = wait in the ioctl");
@@ -1286,6 +1288,7 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_vf_ring_wa);
 	sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_pat);
 	sysctl_register_oid(&sysctl__debug_intelxe_tlb_every_batch);
+	sysctl_register_oid(&sysctl__debug_intelxe_ct_clflush);
 	sysctl_register_oid(&sysctl__debug_intelxe_gpgpu_preempt);   // catpatch
 	sysctl_register_oid(&sysctl__debug_intelxe_ds_wmb);          // catpatch
 	sysctl_register_oid(&sysctl__debug_intelxe_ctxpreempt);      // catpatch
@@ -1489,6 +1492,7 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_stats);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_unbind_async);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_tlb_every_batch);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_ct_clflush);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_gpgpu_preempt);   // catpatch
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ds_wmb);          // catpatch
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ctxpreempt);      // catpatch
@@ -2031,6 +2035,9 @@ void IntelXe::programPatMocs(uint32_t gt) {
 }
 
 void flushRange(void *p, size_t len) {
+	// Drain pending stores before the first clflush: clflush is only ordered with the store buffer by a fence, and
+	// otherwise it can flush the old line before a just-issued store lands (the store then sits in cache).
+	asm volatile("mfence" : : : "memory");
 	for (uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~63ul, e = reinterpret_cast<uintptr_t>(p) + len; a < e; a += 64)
 		asm volatile("clflush (%0)" : : "r"(a) : "memory");
 	asm volatile("mfence" : : : "memory");
@@ -3214,7 +3221,8 @@ int IntelXe::ctSetup(uint32_t gt) {
 	IOLockLock(gH2gLock[gi]);
 	IOLockLock(gG2hLock[gi]);
 	bzero(mem->getBytesNoCopy(), mem->getLength());
-	flushRange(mem->getBytesNoCopy(), mem->getLength());
+	if (gCtClflush) flushRange(mem->getBytesNoCopy(), mem->getLength());
+	else __asm__ __volatile__("mfence" : : : "memory");   // Linux xe_guc_ct.c: WB memory, no clflush on the CTB
 	(gt ? mH2gTail : h2gTail) = 0;
 	(gt ? mG2hHead : g2hHead) = 0;
 	ctBroken[gi] = false;
@@ -3280,8 +3288,11 @@ int IntelXe::ctSend(const uint32_t *action, uint32_t len, uint32_t gt, bool requ
 	auto *desc = reinterpret_cast<volatile uint32_t *>(base);
 	auto *cmds = reinterpret_cast<uint32_t *>(base + 0x1000);
 	const uint32_t full = len + 1;
+	const bool flush = gCtClflush != 0;
 	auto space = [&]() {
-		flushRange(base, 64);
+		if (flush) flushRange(base, 64);
+		// Linux xe_guc_ct.c reads desc->head with a plain WB store/load (PAT 3 is coherent on this VF); no clflush
+		// of the shared descriptor cacheline, which would write back stale head/status alongside the CPU's fields.
 		return (desc[0] + kH2gDwords - tail - 1) % kH2gDwords;   // CIRC_SPACE(tail, head, size)
 	};
 	auto waitSpace = [&](uint32_t need) {
@@ -3308,10 +3319,12 @@ int IntelXe::ctSend(const uint32_t *action, uint32_t len, uint32_t gt, bool requ
 			return ETIMEDOUT;
 		}
 		bzero(cmds + tail, (kH2gDwords - tail) * 4);
-		flushRange(cmds + tail, (kH2gDwords - tail) * 4);
+		if (flush) flushRange(cmds + tail, (kH2gDwords - tail) * 4);
+		else xeCtWmb();
 		tail = 0;
 		desc[1] = 0;
-		flushRange(base, 64);
+		if (flush) flushRange(base, 64);
+		else xeCtWmb();
 	}
 	if (!waitSpace(full)) {
 		IOLockUnlock(gH2gLock[gi]);
@@ -3322,10 +3335,12 @@ int IntelXe::ctSend(const uint32_t *action, uint32_t len, uint32_t gt, bool requ
 	cmds[t] = f << 16 | len;
 	cmds[t + 1] = (request ? 0u : 2u) << 28 | action[0];   // HXG REQUEST (reply in G2H) or FAST_REQUEST
 	for (uint32_t i = 1; i < len; i++) cmds[t + 1 + i] = action[i];
-	flushRange(cmds + t, full * 4);
+	if (flush) flushRange(cmds + t, full * 4);
+	else xeCtWmb();   // Linux xe_guc_ct.c h2g_write: xe_device_wmb() between the commands and the tail
 	tail = (t + full) % kH2gDwords;
 	desc[1] = tail;
-	flushRange(base, 64);
+	if (flush) flushRange(base, 64);
+	else xeCtWmb();   // tail visible before the doorbell; no clflush of the shared descriptor line
 	wr(gt ? MED_GUC_HOST_INTERRUPT : GUC_HOST_INTERRUPT, 0);
 	if (pos) *pos = XeH2gPos { t, full, tail, f, 1 };
 	H2gHistory &h = gH2gHist[gi];
@@ -4681,7 +4696,8 @@ void IntelXe::irqMemirq() {
 
 // A lockless diagnostic snapshot of one GuC's CT descriptors and the VF memirq page bytes (only on a TLB stall/force
 // event and in debug.intelxe.stats after a stall). Reads hardware-written descriptors directly; no lock is held by the
-// caller's path and none is taken here (the memory is UC for memirq and explicitly flushed for the CT descriptors).
+// caller's path and none is taken here (the memory is UC for memirq; CT descriptors are read per debug.intelxe.ct_clflush,
+// legacy clflush or Linux-style coherent WB loads).
 void IntelXe::tlbDiagSnap(XeCtSnap *s, uint32_t gt) {
 	if (!s) return;
 	*s = XeCtSnap {};
@@ -4690,7 +4706,8 @@ void IntelXe::tlbDiagSnap(XeCtSnap *s, uint32_t gt) {
 	if (mem) {
 		auto *base = static_cast<uint8_t *>(mem->getBytesNoCopy());
 		if (base) {
-			flushRange(base, 0x900);
+			if (gCtClflush) flushRange(base, 0x900);
+			else xeCtWmb();
 			auto *h2g = reinterpret_cast<volatile uint32_t *>(base);
 			auto *g2h = reinterpret_cast<volatile uint32_t *>(base + 0x800);
 			s->h2gHead = h2g[0];

@@ -103,6 +103,12 @@ image (`qemu-nbd`) - see `HOST-AGENT-OPENCORE.md` in the project.
 - **`debug.intelxe.vf_relay=N`** (runtime, only when enabled) - runs a level on
   demand. One bring-up at a time (`EBUSY` otherwise). There is no async cancel:
   the call runs to completion or panics; the way to stop it is to not start it.
+- **`debug.intelxe.ct_clflush=0|1`** (runtime, all boot paths with the driver) -
+  CTB descriptor/ring cache maintenance. 0 (default, Linux `xe_guc_ct.c`): plain
+  write-back stores/loads with fences, no `clflush` of the shared descriptor
+  lines (the CPU and GuC write different fields of the same 64-byte line, and a
+  `clflush` write-back can carry stale sibling fields); 1 = the legacy
+  `flushRange` clflush path for A/B.
 
 ## Recovery if the VM will not boot
 

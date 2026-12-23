@@ -473,6 +473,10 @@ extern int gVfUpRenderOnly;   // 1 = up with the render golden only, despite the
 extern int gVcsSingle;
 extern int gTlbEveryBatch;   // rb7k
 extern int gTlbOp;           // tlblite: debug.intelxe.tlb_op (A/B test of the PPGTT TLB invalidation mode)
+extern int gCtClflush;       // debug.intelxe.ct_clflush: 0 = Linux xe ordered WB CTB stores/loads (default), 1 = legacy flushRange clflush
+// Stores/loads of the WB CTB (xe_guc_ct.c) are ordered with x86 fences; no clflush of a descriptor line that the GuC
+// also writes (CPU writeback of stale sibling fields would clobber head/tail/status).
+static inline void xeCtWmb() { __asm__ __volatile__("mfence" : : : "memory"); }
 extern int gWaSkip;          // waaudit: debug.intelxe.wa_skip (xe_waaudit.h kXeWaSkip*), IntelXe.cpp
 extern int gDefaultLrc;      // waaudit: debug.intelxe.default_lrc, IntelXe.cpp
 extern uint32_t gFuse4;      // waaudit: XEHP_FUSE4 (0x9114) as the last engine bring-up read it

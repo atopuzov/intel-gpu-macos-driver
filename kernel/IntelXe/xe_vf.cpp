@@ -408,7 +408,8 @@ int IntelXe::ctRecv(uint32_t *buf, uint32_t bufLen, uint32_t *got, uint32_t want
 	uint32_t &head = gt ? mG2hHead : g2hHead;
 	int ret = ETIMEDOUT;
 	for (uint32_t waited = 0; waited <= timeoutMs && ret == ETIMEDOUT; waited++) {
-		flushRange(base + 0x800, 64);
+		if (gCtClflush) flushRange(base + 0x800, 64);
+		else xeCtWmb();
 		const uint32_t tail = desc[1];
 		if (head >= kG2hDwords || tail >= kG2hDwords) {   // a corrupt descriptor: no more reads until the next setup
 			LOG("VF: G2H%s descriptor corrupt: head %u tail %u status 0x%x", gt ? " media" : "", head, tail, desc[2]);
@@ -434,7 +435,8 @@ int IntelXe::ctRecv(uint32_t *buf, uint32_t bufLen, uint32_t *got, uint32_t want
 			}
 			head = (head + n + 1) % kG2hDwords;
 			desc[0] = head;
-			flushRange(base + 0x800, 64);
+			if (gCtClflush) flushRange(base + 0x800, 64);
+			else xeCtWmb();
 		}
 		if (ret == ETIMEDOUT) IOSleep(1);
 	}
