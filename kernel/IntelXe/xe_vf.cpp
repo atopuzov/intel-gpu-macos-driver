@@ -856,6 +856,14 @@ void IntelXe::vfSurvey() {
 		LOG("VF memirq: intelxe_media_memirq=%d%s", gVfMediaMemirq,
 			gVfMediaMemirq ? " (media GuC source/status KLVs at its CT setup)" : " (media memirq off; knob exposed)");
 	}
+	// VF CTB memory: allocUC CPU mapping + PAT 2 UC on the GPU, like the memirq page. This VM's CPU/GuC memory path
+	// does not keep the host- and GuC-written descriptor fields coherent in a WB line (0.1.97 clflush and 0.1.98
+	// no-clflush both lost the media H2G tail under load); boot-arg intelxe_ct_uc=0 selects the WB path for A/B.
+	int cu = 1;
+	if (intelxeBootArg("IntelXe", "intelxe_ct_uc", &cu, sizeof cu)) cu = cu ? 1 : 0;
+	gCtUc = cu;
+	LOG("VF CTB: intelxe_ct_uc=%d (%s)", gCtUc,
+		gCtUc ? "allocUC + GGTT PAT 2 (uncached, VF default)" : "WB alloc + PAT 3 (A/B path)");
 	const bool relayArg = intelxeBootArg("IntelXe", "intelxe_vf_relay", &relay, sizeof relay);
 	gVfDev = this;
 	gVfLive = relayArg;   // the boot-arg present: the bring-up sysctls exist (the kill switch is its absence)

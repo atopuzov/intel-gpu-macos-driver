@@ -94,6 +94,12 @@ image (`qemu-nbd`) - see `HOST-AGENT-OPENCORE.md` in the project.
     and the A/B levers do not exist, so nothing can start the bring-up.
   - `=0`: the sysctls are registered for live work, nothing runs at boot.
   - `=1..6`: the sysctls are registered and that level runs once at boot.
+- **`intelxe_ct_uc=0|1`** - how a VF maps its GuC CTB (descriptor + H2G/G2H rings). Default 1:
+  CPU mapping `allocUC` (uncached) and GGTT PAT 2 (`XE_CACHE_NONE` on Xe_LPG), like the memirq
+  page, because the CPU and GuC write different fields of the same 64-byte descriptor line
+  (the WB/PAT3 path lost the media H2G tail under load in this VM). 0 = WB `alloc` + PAT 3
+  for A/B. Boot-time choice; `debug.intelxe.ct_uc` reports it (and sets the value used at
+  the next CT allocation).
 - **`intelxe_media_memirq=0|1`** - presence of this boot-arg registers `debug.intelxe.media_memirq`
   and sets its initial value (absent: the knob does not exist and media memirq stays off). 1 programs the media
   GuC SELF_CFG memirq source/status KLVs (`INTR_MGUC`: source byte 24, status vector 24*16) before its CT is

@@ -2499,11 +2499,11 @@ static int tlbDiagString(char *out, size_t len) {
 	const uint32_t st24 = __atomic_load_n(&gTlbMemirqSt24, __ATOMIC_RELAXED);
 	return snprintf(out, len,
 		"TLB diag: forced full/range/ggtt %u/%u/%u (total %u); sendErr P/M %u/%u; polls P/M %u/%u maxMediaPendingGap %u us; "
-		"G2H status P/M %u/0x%x,%u/0x%x; memirq src24 %u st24 %u; ct_clflush %d\n"
+		"G2H status P/M %u/0x%x,%u/0x%x; memirq src24 %u st24 %u; ct_clflush %d ct_uc %d\n"
 		"TLB diag RR buckets<=100us/1ms/10ms/50ms/250ms/1s/>1s: P n=%u max=%u us %u/%u/%u/%u/%u/%u/%u; "
 		"M n=%u max=%u us %u/%u/%u/%u/%u/%u/%u; M-P lag n=%u max=%u us %u/%u/%u/%u/%u/%u/%u\n",
 		forced[0], forced[1], forced[2], forcedTotal, sendErr[0], sendErr[1], poll[0], poll[1], maxGap,
-		desc[0], descLast[0], desc[1], descLast[1], src24, st24, gCtClflush,
+		desc[0], descLast[0], desc[1], descLast[1], src24, st24, gCtClflush, gCtUc,
 		rrN[0], rrMax[0], rrB[0][0], rrB[0][1], rrB[0][2], rrB[0][3], rrB[0][4], rrB[0][5], rrB[0][6],
 		rrN[1], rrMax[1], rrB[1][0], rrB[1][1], rrB[1][2], rrB[1][3], rrB[1][4], rrB[1][5], rrB[1][6],
 		lagN, lagMax, lagB[0], lagB[1], lagB[2], lagB[3], lagB[4], lagB[5], lagB[6]);

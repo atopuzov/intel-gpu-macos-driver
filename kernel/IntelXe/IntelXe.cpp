@@ -275,6 +275,9 @@ int gIrqWanted = 1;
 SYSCTL_INT(_debug_intelxe, OID_AUTO, irq, CTLFLAG_RW, &gIrqWanted, 0, "use MSI interrupts (set before the first client)");
 int gCtClflush = 0;   // debug.intelxe.ct_clflush: 0 = Linux xe ordered WB CTB stores/loads (default), 1 = legacy clflush+mfence
 SYSCTL_INT(_debug_intelxe, OID_AUTO, ct_clflush, CTLFLAG_RW, &gCtClflush, 0, "CTB cache maintenance: 0 = Linux xe ordered WB stores/loads, no clflush on shared descriptor lines (default); 1 = legacy flushRange clflush (A/B)");
+int gCtUc = 0;   // debug.intelxe.ct_uc: VF default 1 (set in vfSurvey), 1 = allocUC CTB + GGTT PAT 2
+SYSCTL_INT(_debug_intelxe, OID_AUTO, ct_uc, CTLFLAG_RW, &gCtUc, 0, "CTB mapping: 1 = CPU allocUC (uncached) + GGTT PAT 2 UC (VF default; VF/VM shared-cacheline fix); 0 = WB alloc + PAT 3; applies at CT setup/boot");
+
 int gJobPostArbDis = 0, gVfHwconfig = 1, gVfLrcWa = 1, gVfRingWa = 1, gVfGgttPat = 3;
 int gDeferAsync = 1;
 SYSCTL_INT(_debug_intelxe, OID_AUTO, unbind_async, CTLFLAG_RW, &gDeferAsync, 0, "VM_BIND: unbinds free their pages after an asynchronous TLB invalidation; 0 = wait in the ioctl");
@@ -1289,6 +1292,7 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_pat);
 	sysctl_register_oid(&sysctl__debug_intelxe_tlb_every_batch);
 	sysctl_register_oid(&sysctl__debug_intelxe_ct_clflush);
+	sysctl_register_oid(&sysctl__debug_intelxe_ct_uc);
 	sysctl_register_oid(&sysctl__debug_intelxe_gpgpu_preempt);   // catpatch
 	sysctl_register_oid(&sysctl__debug_intelxe_ds_wmb);          // catpatch
 	sysctl_register_oid(&sysctl__debug_intelxe_ctxpreempt);      // catpatch
@@ -1493,6 +1497,7 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_unbind_async);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_tlb_every_batch);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ct_clflush);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_ct_uc);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_gpgpu_preempt);   // catpatch
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ds_wmb);          // catpatch
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ctxpreempt);      // catpatch
@@ -2143,7 +2148,10 @@ int xeGgttWaString(char *out, size_t len) {
 // The memirq page must stay PAT 2 on Xe_LPG because the hardware writes it while the CPU polls it uncached.
 static uint32_t ggttPatIndex(uint32_t ggtt) {
 	if (!gIsVf) return 2;
-	return ggtt == memirqG ? 2u : (uint32_t)(gVfGgttPat & 3);
+	// CTB descriptors are written by both the CPU and the GuC in the same 64-byte line; the VF/VM memory path is not
+	// coherent for WB shares (0.1.98 no-clflush and legacy clflush both produced lost media H2G tails). memirq and
+	// CTB use PAT 2 (XE_CACHE_NONE on Xe_LPG) with an allocUC CPU mapping, like xe_memirq's XE_BO_FLAG_NEEDS_UC.
+	return (ggtt == memirqG || ggtt == ctG || ggtt == mCtG) ? 2u : (uint32_t)(gVfGgttPat & 3);
 }
 static uint64_t ggttPatBits(uint32_t pat) { return (uint64_t)(pat & 3) << 52; }
 
@@ -3215,7 +3223,8 @@ int IntelXe::ctSetup(uint32_t gt) {
 	// A VF's GGTT is a PF-provisioned window at vfGgttStart: the GuC sees absolute GGTT addresses in the CTB
 	// descriptor KLVs, while the relay PTE updates (ggttMap's VF branch) take VF-relative offsets.
 	const uint32_t gBase = gIsVf ? (uint32_t)vfGgttStart : 0;
-	if (!mem) mem = alloc(0x2000 + kG2hDwords * 4, false);
+	if (!mem)
+		mem = gCtUc ? allocUC(0x2000 + kG2hDwords * 4) : alloc(0x2000 + kG2hDwords * 4, false);
 	if (!mem) return ENOMEM;
 	const uint32_t gi = gt ? 1 : 0;
 	IOLockLock(gH2gLock[gi]);

@@ -474,6 +474,7 @@ extern int gVcsSingle;
 extern int gTlbEveryBatch;   // rb7k
 extern int gTlbOp;           // tlblite: debug.intelxe.tlb_op (A/B test of the PPGTT TLB invalidation mode)
 extern int gCtClflush;       // debug.intelxe.ct_clflush: 0 = Linux xe ordered WB CTB stores/loads (default), 1 = legacy flushRange clflush
+extern int gCtUc;            // debug.intelxe.ct_uc: 1 = VF CTB allocated UC (allocUC) and GGTT-mapped PAT 2 (UC on Xe_LPG)
 // Stores/loads of the WB CTB (xe_guc_ct.c) are ordered with x86 fences; no clflush of a descriptor line that the GuC
 // also writes (CPU writeback of stale sibling fields would clobber head/tail/status).
 static inline void xeCtWmb() { __asm__ __volatile__("mfence" : : : "memory"); }
