@@ -57,7 +57,7 @@
 #include "xe_catdiag.h"     // catdiag: the CAT dump's event timeline (diagnostic build)
 #include "xe_preempt.h"     // catpatch: debug.intelxe.gpgpu_preempt, the saved CS_CHICKEN1 of render contexts
 
-static IOLock *gResLock, *gSchedLock, *gClientsLock, *gTlbLock, *gWaitLock;
+static IOLock *gResLock, *gSchedLock, *gClientsLock, *gTlbLock, *gWaitLock, *gTlbDiagLock;
 static IOLock *gFaultLock;   // rb7j: gFaultVms, every XeVm::faults, gFaultRing (taken alone, never with another lock)
 static IOLock *gNameLock;    // rb7s: gNames and XeBo::name, a BO's handle count reaching 0 (drm_device object_name_lock)
 static IOSimpleLock *gBoLock;   // rb7s: XeBo::cpuMaps lists, XeBo purgeable counters and state (short, no calls inside)
@@ -328,7 +328,7 @@ static void g2hLog(const char *fmt, ...) __printflike(1, 2);
 static void faultQueue(const uint32_t *dw);   // rb7j: GuC page faults (after vmCreate)
 static void faultsDrain();
 static void g2hLog(const char *fmt, ...) {
-	char line[160];
+	char line[512];   // 160 before 2026-12-23: TLB stall diagnostic lines need the H2G/G2H/memirq snapshot in one line
 	va_list ap;
 	va_start(ap, fmt);
 	vsnprintf(line, sizeof(line), fmt, ap);
@@ -1247,12 +1247,21 @@ enum WaitKind : uint8_t {
 // every 5 us for ~0.5 ms, then every 1 ms.
 static void tlbStallCheck();
 template <typename F> static int waitUntil(XeClientState *c, int64_t timeoutAbs, WaitKind kind, F done) {
+	uint64_t lastTlbPollNs = 0;   // closes the wakeup-starvation gap for kWaitTlb (see below)
 	for (uint32_t i = 0;; i++) {
 		const uint32_t gen = gWakeGen;
 		__asm__ volatile("" : : : "memory");
 		if (done()) return 0;
 		if (c && c->dying) return EINTR;
 		const uint64_t now = nowNs();
+		// A kWaitTlb waiter may be woken repeatedly by unrelated wakeAll() callers before its 2 ms safety slice
+		// expires, so the timeout branch's gucPoll never runs; drain both GuCs here at most once per ms. This is the
+		// wait-loop analogue of the media poll in irqMemirq, and covers a missed media interrupt too.
+		if (kind == kWaitTlb && gDev && (!lastTlbPollNs || now - lastTlbPollNs >= 1000000ull)) {
+			lastTlbPollNs = now;
+			gDev->gucPoll();
+			if (done()) return 0;
+		}
 		if (timeoutAbs <= 0 || (uint64_t)timeoutAbs <= now) return ETIME;
 		if (c) IOLockUnlock(c->lock);
 		int r = THREAD_AWAKENED;
@@ -2275,9 +2284,233 @@ static void fastFailNote(const char *act) {
 }
 
 static void costTlbDone(uint32_t seq);   // rb8cost
+
+// ─── TLB diagnostics (2026-12-23) ────────────────────────────────────────────────────────────────────────────────
+// Instrumentation for the rare >2.25 s media TLB_INVALIDATION_DONE misses: per-seq metadata (kind, op, ctSend result,
+// H2G ring positions), completion histograms (primary/media round trip, media-primary lag), media poll gap and the last
+// 32 G2H messages per GuC. A forced done logs one detailed snapshot (H2G/G2H descriptors, memirq bytes, recent media
+// G2H) so an event can be classified as unconsumed H2G (GuC/doorbell), consumed H2G without DONE (GuC/TLB), or a poll
+// gap. All updates are under the leaf gTlbDiagLock; no other lock is taken inside it. gTlbMemirq... are the IRQ counts
+// incremented in IntelXe.cpp irqMemirq for the media GuC's own memirq source/status bytes.
+volatile uint32_t gTlbMemirqSrc24, gTlbMemirqSt24;
+enum : uint8_t { kXeTlbPpgttFull = 0, kXeTlbPpgttRange = 1, kXeTlbGgtt = 2, kXeTlbKindCount = 3 };
+static const char *tlbKindName(uint32_t k) {
+	return k == kXeTlbGgtt ? "ggtt" : k == kXeTlbPpgttRange ? "ppgtt-range" : k == kXeTlbPpgttFull ? "ppgtt-full" : "unknown";
+}
+static constexpr uint32_t kXeTlbDiagN = 256, kXeTlbDiagMask = kXeTlbDiagN - 1, kXeTlbG2hTapN = 32;
+static constexpr int32_t kXeTlbNotSent = (-2147483647 - 1);
+struct XeTlbDiagEntry {
+	uint32_t seq, kind, op, media;
+	int32_t sendRc[2];
+	XeH2gPos h2g[2];
+	uint64_t issueNs, primaryDoneNs, mediaDoneNs;
+};
+struct XeTlbG2hTap { uint64_t ns; uint32_t hdr, hxg, d0, d1, len; };
+struct XeTlbDiagState {
+	uint32_t rrN[2], rrMaxUs[2], rrBucket[2][7];
+	uint32_t lagN, lagMaxUs, lagBucket[7];
+	uint32_t forcedByKind[3], forcedTotal;
+	uint32_t sendErr[2];
+	uint32_t pollCalls[2], pollPendingMaxUs;
+	uint32_t descStatus[2], descStatusLast[2];
+	uint64_t lastPendingPollNs, lastIssueNs;
+	XeTlbDiagEntry ent[kXeTlbDiagN];
+	XeTlbG2hTap g2hTap[2][kXeTlbG2hTapN];
+	uint32_t g2hTapNext[2];
+};
+static XeTlbDiagState gTlbDiag;
+static inline int tlbDiagBucketUs(uint64_t us) {
+	return us <= 100 ? 0 : us <= 1000 ? 1 : us <= 10000 ? 2 : us <= 50000 ? 3 : us <= 250000 ? 4 : us <= 1000000 ? 5 : 6;
+}
+static void tlbDiagSample(uint32_t *bucket, uint32_t &n, uint32_t &maxUs, uint64_t dtNs) {
+	const uint64_t us = dtNs / 1000;
+	bucket[tlbDiagBucketUs(us)]++;
+	n++;
+	const uint32_t u = (uint32_t)(us > 0xffffffffull ? 0xffffffffull : us);
+	if (u > maxUs) maxUs = u;
+}
+static void tlbDiagIssue(uint32_t seq, uint8_t kind, uint32_t op, bool media, uint64_t issueNs, int32_t rcP,
+	const XeH2gPos &posP, int32_t rcM, const XeH2gPos &posM) {
+	if (!gTlbDiagLock) return;
+	IOLockLock(gTlbDiagLock);
+	XeTlbDiagEntry &e = gTlbDiag.ent[seq & kXeTlbDiagMask];
+	memset(&e, 0, sizeof e);
+	e.seq = seq;
+	e.kind = kind;
+	e.op = op;
+	e.media = media ? 1 : 0;
+	e.issueNs = issueNs;
+	e.sendRc[0] = rcP;
+	e.sendRc[1] = rcM;
+	e.h2g[0] = posP;
+	e.h2g[1] = posM;
+	gTlbDiag.lastIssueNs = issueNs;
+	if (rcP < 0 && rcP != kXeTlbNotSent) gTlbDiag.sendErr[0]++;
+	if (rcM < 0 && rcM != kXeTlbNotSent) gTlbDiag.sendErr[1]++;
+	IOLockUnlock(gTlbDiagLock);
+}
+static void tlbDiagDone(uint32_t gt, uint32_t seq) {
+	if (!gTlbDiagLock) return;
+	IOLockLock(gTlbDiagLock);
+	XeTlbDiagEntry &e = gTlbDiag.ent[seq & kXeTlbDiagMask];
+	if (e.seq == seq) {
+		const uint64_t now = nowNs();
+		if (!gt && !e.primaryDoneNs) {
+			e.primaryDoneNs = now;
+			tlbDiagSample(gTlbDiag.rrBucket[0], gTlbDiag.rrN[0], gTlbDiag.rrMaxUs[0], now > e.issueNs ? now - e.issueNs : 0);
+		} else if (gt && !e.mediaDoneNs) {
+			e.mediaDoneNs = now;
+			tlbDiagSample(gTlbDiag.rrBucket[1], gTlbDiag.rrN[1], gTlbDiag.rrMaxUs[1], now > e.issueNs ? now - e.issueNs : 0);
+			if (e.primaryDoneNs && now > e.primaryDoneNs)
+				tlbDiagSample(gTlbDiag.lagBucket, gTlbDiag.lagN, gTlbDiag.lagMaxUs, now - e.primaryDoneNs);
+		}
+	}
+	IOLockUnlock(gTlbDiagLock);
+}
+static void tlbDiagG2h(uint32_t g, uint32_t hdr, uint32_t hxg, uint32_t d0, uint32_t d1, uint32_t len) {
+	if (!gTlbDiagLock) return;
+	IOLockLock(gTlbDiagLock);
+	const uint32_t idx = gTlbDiag.g2hTapNext[g]++ & (kXeTlbG2hTapN - 1);
+	gTlbDiag.g2hTap[g][idx] = XeTlbG2hTap { nowNs(), hdr, hxg, d0, d1, len };
+	IOLockUnlock(gTlbDiagLock);
+}
+static void tlbDiagPoll(uint32_t g, bool pending, uint64_t now) {
+	if (!gTlbDiagLock) return;
+	IOLockLock(gTlbDiagLock);
+	gTlbDiag.pollCalls[g]++;
+	if (g == 1) {
+		if (pending) {
+			const uint64_t from = gTlbDiag.lastPendingPollNs ? gTlbDiag.lastPendingPollNs : gTlbDiag.lastIssueNs;
+			if (from && now > from) {
+				const uint64_t us = (now - from) / 1000;
+				if (us > gTlbDiag.pollPendingMaxUs)
+					gTlbDiag.pollPendingMaxUs = (uint32_t)(us > 0xffffffffull ? 0xffffffffull : us);
+			}
+			gTlbDiag.lastPendingPollNs = now;
+		} else {
+			gTlbDiag.lastPendingPollNs = 0;
+		}
+	}
+	IOLockUnlock(gTlbDiagLock);
+}
+static void tlbDiagDescStatus(uint32_t g, uint32_t status) {
+	if (!gTlbDiagLock) return;
+	IOLockLock(gTlbDiagLock);
+	gTlbDiag.descStatus[g]++;
+	gTlbDiag.descStatusLast[g] = status;
+	IOLockUnlock(gTlbDiagLock);
+}
+// Log the forced completion of seqnos done+1..to (called from tlbStallCheck after the done counters moved).
+static void tlbDiagStall(uint32_t done, uint32_t to, uint32_t t, uint32_t m) {
+	if (!gTlbDiagLock || !gDev) return;
+	const uint64_t now = nowNs();
+	const uint32_t nforced = to - done;
+	const uint32_t copyN = nforced < 64 ? nforced : 64;
+	XeTlbDiagEntry ent {};
+	uint32_t kc[kXeTlbKindCount] {};
+	XeTlbG2hTap taps[4] {};
+	uint32_t ntaps = 0, src24, st24, pollP, pollM, maxGap, descM;
+	IOLockLock(gTlbDiagLock);
+	for (uint32_t k = 0; k < copyN; k++) {
+		const uint32_t s = done + 1 + k;
+		const XeTlbDiagEntry &e = gTlbDiag.ent[s & kXeTlbDiagMask];
+		if (e.seq == s) {
+			if (e.kind < kXeTlbKindCount) kc[e.kind]++;
+			if (!ent.seq) ent = e;
+		}
+	}
+	for (uint32_t k = 0; k < kXeTlbKindCount; k++) gTlbDiag.forcedByKind[k] += kc[k];
+	gTlbDiag.forcedTotal += nforced;
+	const uint32_t nt = gTlbDiag.g2hTapNext[1];
+	for (uint32_t k = 0; k < 4 && k < nt; k++) taps[ntaps++] = gTlbDiag.g2hTap[1][(nt - 1 - k) & (kXeTlbG2hTapN - 1)];
+	src24 = __atomic_load_n(&gTlbMemirqSrc24, __ATOMIC_RELAXED);
+	st24 = __atomic_load_n(&gTlbMemirqSt24, __ATOMIC_RELAXED);
+	pollP = gTlbDiag.pollCalls[0];
+	pollM = gTlbDiag.pollCalls[1];
+	maxGap = gTlbDiag.pollPendingMaxUs;
+	descM = gTlbDiag.descStatus[1];
+	IOLockUnlock(gTlbDiagLock);
+	XeCtSnap sp {}, sm {};
+	gDev->tlbDiagSnap(&sp, 0);
+	gDev->tlbDiagSnap(&sm, MEDIA_GT_GSI_OFFSET);
+	const uint64_t ageNs = ent.issueNs && now > ent.issueNs ? now - ent.issueNs : 0;
+	const int32_t kP = ent.sendRc[0], kM = ent.sendRc[1];
+	if (!ent.seq) {
+		ent.seq = to;
+		ent.kind = 255;
+	}
+	auto consumed = [](uint32_t head, const XeH2gPos &p) -> int {
+		if (!p.valid) return -1;
+		const uint32_t d = (head + kH2gDwords - p.start) % kH2gDwords;
+		return d >= p.len ? 1 : 0;
+	};
+	g2hLog("TLB stall seq %u..%u (%u forced); meta seq=%u kind=%s op=0x%08x media=%u age=%llu ms sendP/M=%d/%d\n",
+		done + 1, to, nforced, ent.seq, tlbKindName(ent.kind), ent.op, ent.media, (unsigned long long)(ageNs / 1000000),
+		kP, kM);
+	g2hLog("TLB stall h2g P msg=%u+%u v%u consumed=%d | desc head=%u tail=%u st=0x%x storedTail=%u; M msg=%u+%u v%u "
+		"consumed=%d | desc head=%u tail=%u st=0x%x storedTail=%u\n",
+		ent.h2g[0].start, ent.h2g[0].len, ent.h2g[0].valid, consumed(sp.h2gHead, ent.h2g[0]), sp.h2gHead, sp.h2gTail,
+		sp.h2gStatus, sp.storedH2gTail, ent.h2g[1].start, ent.h2g[1].len, ent.h2g[1].valid, consumed(sm.h2gHead, ent.h2g[1]),
+		sm.h2gHead, sm.h2gTail, sm.h2gStatus, sm.storedH2gTail);
+	g2hLog("TLB stall g2h P head=%u tail=%u st=0x%x; M head=%u tail=%u st=0x%x; memirq(src24=0x%x st24=0x%x src25=0x%x "
+		"st25=0x%x) irq24=%u/%u; polls P=%u M=%u maxMpend=%u us descStM=%u\n",
+		sp.g2hHead, sp.g2hTail, sp.g2hStatus, sm.g2hHead, sm.g2hTail, sm.g2hStatus, sm.memSrc24, sm.memSt24,
+		sm.memSrc25, sm.memSt25, src24, st24, pollP, pollM, maxGap, descM);
+	if (ntaps) {
+		char tb[400];
+		size_t bp = 0;
+		for (uint32_t k = 0; k < ntaps && bp < sizeof tb - 80; k++) {
+			const XeTlbG2hTap &x = taps[k];
+			const long long relUs = ent.issueNs ? (long long)((int64_t)x.ns - (int64_t)ent.issueNs) / 1000 : 0;
+			bp += (size_t)snprintf(tb + bp, sizeof tb - bp, "%s%+lldus f%u a0x%04x t%u d0=%u d1=%u len=%u", k ? ", " : "",
+				relUs, x.hdr >> 16, x.hxg & 0xffff, (x.hxg >> 28) & 7, x.d0, x.d1, x.len);
+		}
+		g2hLog("TLB stall media G2H last: %s\n", tb);
+	}
+}
+
+static int tlbDiagString(char *out, size_t len) {
+	uint32_t forced[3] {}, forcedTotal = 0, sendErr[2] {}, poll[2] {}, desc[2] {}, descLast[2] {}, maxGap;
+	uint32_t rrN[2] {}, rrMax[2] {}, rrB[2][7] {}, lagN, lagMax, lagB[7] {};
+	if (gTlbDiagLock) {
+		IOLockLock(gTlbDiagLock);
+		for (int i = 0; i < 3; i++) forced[i] = gTlbDiag.forcedByKind[i];
+		forcedTotal = gTlbDiag.forcedTotal;
+		for (int i = 0; i < 2; i++) {
+			sendErr[i] = gTlbDiag.sendErr[i];
+			poll[i] = gTlbDiag.pollCalls[i];
+			desc[i] = gTlbDiag.descStatus[i];
+			descLast[i] = gTlbDiag.descStatusLast[i];
+			rrN[i] = gTlbDiag.rrN[i];
+			rrMax[i] = gTlbDiag.rrMaxUs[i];
+			for (int b = 0; b < 7; b++) rrB[i][b] = gTlbDiag.rrBucket[i][b];
+		}
+		lagN = gTlbDiag.lagN;
+		lagMax = gTlbDiag.lagMaxUs;
+		for (int b = 0; b < 7; b++) lagB[b] = gTlbDiag.lagBucket[b];
+		maxGap = gTlbDiag.pollPendingMaxUs;
+		IOLockUnlock(gTlbDiagLock);
+	} else {
+		lagN = lagMax = maxGap = 0;
+	}
+	const uint32_t src24 = __atomic_load_n(&gTlbMemirqSrc24, __ATOMIC_RELAXED);
+	const uint32_t st24 = __atomic_load_n(&gTlbMemirqSt24, __ATOMIC_RELAXED);
+	return snprintf(out, len,
+		"TLB diag: forced full/range/ggtt %u/%u/%u (total %u); sendErr P/M %u/%u; polls P/M %u/%u maxMediaPendingGap %u us; "
+		"G2H status P/M %u/0x%x,%u/0x%x; memirq src24 %u st24 %u\n"
+		"TLB diag RR buckets<=100us/1ms/10ms/50ms/250ms/1s/>1s: P n=%u max=%u us %u/%u/%u/%u/%u/%u/%u; "
+		"M n=%u max=%u us %u/%u/%u/%u/%u/%u/%u; M-P lag n=%u max=%u us %u/%u/%u/%u/%u/%u/%u\n",
+		forced[0], forced[1], forced[2], forcedTotal, sendErr[0], sendErr[1], poll[0], poll[1], maxGap,
+		desc[0], descLast[0], desc[1], descLast[1], src24, st24,
+		rrN[0], rrMax[0], rrB[0][0], rrB[0][1], rrB[0][2], rrB[0][3], rrB[0][4], rrB[0][5], rrB[0][6],
+		rrN[1], rrMax[1], rrB[1][0], rrB[1][1], rrB[1][2], rrB[1][3], rrB[1][4], rrB[1][5], rrB[1][6],
+		lagN, lagMax, lagB[0], lagB[1], lagB[2], lagB[3], lagB[4], lagB[5], lagB[6]);
+}
+
 void IntelXe::gucPollGt(uint32_t gt) {
 	const uint32_t g = gtIdx(gt);
 	IOLockLock(gG2hLock[g]);
+	if (gTlbDiagLock) tlbDiagPoll(g, g != 0 && gDev && !tlbSeqDone(gTlbSeq), nowNs());
 	IOBufferMemoryDescriptor *mem = gt ? mCtMem : ctMem;
 	uint32_t &head = gt ? mG2hHead : g2hHead;
 	if (!mem || ctBroken[g]) {
@@ -2294,7 +2527,10 @@ void IntelXe::gucPollGt(uint32_t gt) {
 	static uint32_t lastStatus[2];
 	if (status != lastStatus[g]) {   // g2h_read: OVERFLOW/UNDERFLOW/MISMATCH mean corruption, DISABLED a stopped GuC
 		lastStatus[g] = status;
-		if (status) g2hLog("G2H%s descriptor status 0x%x\n", gt ? " media" : "", status);
+		if (status) {
+			tlbDiagDescStatus(g, status);
+			g2hLog("G2H%s descriptor status 0x%x\n", gt ? " media" : "", status);
+		}
 	}
 	if (tail >= size || head >= size) {
 		// Offsets out of range: reading on would index outside the ring. The channel is broken (CT_DEAD in Linux, which
@@ -2318,6 +2554,7 @@ void IntelXe::gucPollGt(uint32_t gt) {
 		const uint32_t hxg = cmds[(head + 1) % size], type = hxg >> 28 & 7, action = hxg & 0xffff;
 		const uint32_t d0 = len > 2 ? cmds[(head + 2) % size] : 0, d1 = len > 3 ? cmds[(head + 3) % size] : 0;
 		gStats.g2h[g]++;
+		tlbDiagG2h(g, hdr, hxg, d0, d1, len);
 		if (!(hxg >> 31)) {
 			g2hLog("G2H%s 0x%08x: origin is not the GuC\n", gt ? " media" : "", hxg);
 			if (!gt) {   // parse_g2h_msg: CT_DEAD(PARSE_G2H_ORIGIN), then xe_guc_ct.c kick_reset
@@ -2327,15 +2564,19 @@ void IntelXe::gucPollGt(uint32_t gt) {
 			}
 		} else if (type == 1) {   // GUC_HXG_TYPE_EVENT
 			switch (action) {
-				case 0x7001:   // TLB_INVALIDATION_DONE {seqno}: completions arrive in order (xe_tlb_inval_done_handler)
-					if ((int32_t)(d0 - (gt ? mTlbDone : tlbDone)) > 0) {
+				case 0x7001: {   // TLB_INVALIDATION_DONE {seqno}: completions arrive in order (xe_tlb_inval_done_handler)
+					const uint32_t old = gt ? mTlbDone : tlbDone;
+					if ((int32_t)(d0 - old) > 0) {
 						if (!gt) costTlbDone(d0);   // rb8cost: issue to TLB_INVALIDATION_DONE
 						if (!gt) xeDiagTlbDoneMark(gDgTlbDone, kDgTlbDoneN, tlbDone, d0, nowNs());   // catdiag
-						(gt ? mTlbDone : tlbDone) = d0;
+						xeTlbDoneRaise(gt ? &mTlbDone : &tlbDone, d0);   // monotonic under concurrent watchdog/reset paths
+						const uint32_t n = d0 - old;
+						for (uint32_t s = 0; s < n && s < 64; s++) tlbDiagDone(g, old + 1 + s);
 						xeTlbWordPublish();   // tlbinring: jobs waiting in the ring go on without the worker
 					}
 					wake = kick = true;
 					break;
+				}
 				case 0x1002:   // SCHED_CONTEXT_MODE_DONE {guc_id, runnable}: only a disable is waited for
 					dgPut(gDgGuc, kDgG2h, (uint16_t)g, 0, 0, 0, action, d0, d1);   // catdiag
 					if (d0 < kMaxGucIds && !d1) {
@@ -2525,18 +2766,22 @@ static uint32_t tlbOpBits(bool lite) {
 }
 static bool tlbLiteOk(const XeVm *vm) { return gDeferJobs && gDeferAsync && vm && !vm->lr; }
 // lite: the caller's frees wait for the VM's jobs (tlbLiteOk)
-static uint32_t tlbInvalidateIssue(bool lite = false) {
+static uint32_t tlbInvalidateIssue(bool lite = false, uint8_t kind = kXeTlbPpgttFull) {
 	gTlbIssueNs = nowNs();
 	IOLockLock(gTlbLock);
 	const uint32_t seq = ++gTlbSeq;
 	gDev->tlbSeqno = seq;
 	gTlbIssueAt[seq & 63] = gTlbIssueNs;
 	uint32_t a[3] = {0x7000, seq, tlbOpBits(lite)};   // XE_GUC_TLB_INVAL_FULL | mode << 8 | FLUSH_CACHE
+	const bool media = gDev->mediaOn();
+	XeH2gPos pp {}, mp {};
+	int32_t rcP = kXeTlbNotSent, rcM = kXeTlbNotSent;
 	// A primary GT reset empties its TLBs and counts each invalidation issued meanwhile as done; the media GT is not
 	// reset with it, so its TLBs are still invalidated.
-	if (!gResetting) gDev->guc(a, 3);
-	if (gDev->mediaOn()) gDev->guc(a, 3, MEDIA_GT_GSI_OFFSET);
-	dgTlb(seq, a[2], 0, 0, 0, !gResetting, gDev->mediaOn());   // catdiag
+	if (!gResetting) rcP = gDev->ctSend(a, 3, 0, false, &pp);
+	if (media) rcM = gDev->ctSend(a, 3, MEDIA_GT_GSI_OFFSET, false, &mp);
+	tlbDiagIssue(seq, kind, a[2], media, gTlbIssueNs, rcP, pp, rcM, mp);
+	dgTlb(seq, a[2], 0, 0, 0, !gResetting, media);   // catdiag
 	IOLockUnlock(gTlbLock);
 	gStats.tlbInvals++;
 	return seq;
@@ -2575,7 +2820,7 @@ int xeGpgpuPreemptSet(int v) {
 static inline uint32_t tlbAsid(const XeVm *vm) { return (gAsidWrite && vm) ? vm->asid : 0; }
 static uint32_t tlbInvalidateRange(uint32_t asid, uint64_t start, uint64_t end, bool lite = false) {
 	uint32_t lg = 0;
-	if (!gRangeInval || !xeTlbInvalRange(start, end, &start, &lg)) return tlbInvalidateIssue(lite);   // xe_tlbinval.h
+	if (!gRangeInval || !xeTlbInvalRange(start, end, &start, &lg)) return tlbInvalidateIssue(lite, kXeTlbPpgttFull);   // xe_tlbinval.h
 	gTlbIssueNs = nowNs();
 	IOLockLock(gTlbLock);
 	const uint32_t seq = ++gTlbSeq;
@@ -2583,9 +2828,13 @@ static uint32_t tlbInvalidateRange(uint32_t asid, uint64_t start, uint64_t end, 
 	gTlbIssueAt[seq & 63] = gTlbIssueNs;
 	// XE_GUC_TLB_INVAL_PAGE_SELECTIVE | mode << 8 | FLUSH_CACHE
 	uint32_t a[7] = {0x7000, seq, 1u | tlbOpBits(lite), asid, (uint32_t)start, (uint32_t)(start >> 32), lg - 12};
-	if (!gResetting) gDev->guc(a, 7);   // as tlbInvalidateIssue
-	if (gDev->mediaOn()) gDev->guc(a, 7, MEDIA_GT_GSI_OFFSET);
-	dgTlb(seq, a[2], asid, start, 1ull << lg, !gResetting, gDev->mediaOn());   // catdiag
+	const bool media = gDev->mediaOn();
+	XeH2gPos pp {}, mp {};
+	int32_t rcP = kXeTlbNotSent, rcM = kXeTlbNotSent;
+	if (!gResetting) rcP = gDev->ctSend(a, 7, 0, false, &pp);   // as tlbInvalidateIssue
+	if (media) rcM = gDev->ctSend(a, 7, MEDIA_GT_GSI_OFFSET, false, &mp);
+	tlbDiagIssue(seq, kXeTlbPpgttRange, a[2], media, gTlbIssueNs, rcP, pp, rcM, mp);
+	dgTlb(seq, a[2], asid, start, 1ull << lg, !gResetting, media);   // catdiag
 	IOLockUnlock(gTlbLock);
 	gStats.tlbInvals++;
 	gStats.tlbRanged++;
@@ -2624,14 +2873,15 @@ static void tlbStallCheck() {
 	const uint32_t to = xeTlbTimedOut(done, issued, at, nowNs(), kTlbTimeoutNs);
 	if (to == done) return;
 	IOLockLock(gTlbLock);
-	if (!xeSeqDone(gDev->tlbDone, to)) gDev->tlbDone = to;
-	if (media && !xeSeqDone(gDev->mTlbDone, to)) gDev->mTlbDone = to;
+	if (!xeSeqDone(gDev->tlbDone, to)) xeTlbDoneRaise(&gDev->tlbDone, to);
+	if (media && !xeSeqDone(gDev->mTlbDone, to)) xeTlbDoneRaise(&gDev->mTlbDone, to);
 	IOLockUnlock(gTlbLock);
 	xeTlbWordPublish();   // tlbinring: as the fence timeout signals Linux's invalidation fences
 	gTlbSt.forced += to - done;
 	gTlbSt.forcedEvents++;
 	g2hLog("TLB invalidation %u..%u: no TLB_INVALIDATION_DONE within %llu ms of issue (done %u/%u): counted as done "
 		"(xe_tlb_inval_fence_timeout)\n", done + 1, to, kTlbTimeoutNs / 1000000ull, t, m);
+	tlbDiagStall(done, to, t, m);
 	wakeAll();
 	schedKick();
 }
@@ -2671,8 +2921,11 @@ uint32_t xeGgttInvalidate(uint32_t gt) {
 	gDev->tlbSeqno = seq;
 	gTlbIssueAt[seq & 63] = gTlbIssueNs;
 	uint32_t a[3] = {0x7000, seq, xeTlbInvalOp(kXeTlbInvalGuc)};   // XE_GUC_ACTION_TLB_INVALIDATION, the GGTT
-	const int err = gDev->guc(a, 3);
-	if (media) gDev->guc(a, 3, MEDIA_GT_GSI_OFFSET);
+	XeH2gPos pp {}, mp {};
+	int32_t rcM = kXeTlbNotSent;
+	const int err = gDev->ctSend(a, 3, 0, false, &pp);
+	if (media) rcM = gDev->ctSend(a, 3, MEDIA_GT_GSI_OFFSET, false, &mp);
+	tlbDiagIssue(seq, kXeTlbGgtt, a[2], media, gTlbIssueNs, err, pp, rcM, mp);
 	dgTlb(seq, a[2], 0, 0, 0, !err, media);   // catdiag
 	IOLockUnlock(gTlbLock);
 	if (err) {   // the H2G did not go out: the MMIO path for this one (the PF only); a later completion covers the seqno
@@ -2710,10 +2963,11 @@ bool xeGgttInvalWait(uint32_t seq) {
 		// queue's LRC mapping waits for its own): move the done counters past it, as tlbStallCheck does at the
 		// fence timeout (xe_tlb_inval_fence_timeout signals it done), and say so.
 		IOLockLock(gTlbLock);
-		if (!xeSeqDone(gDev->tlbDone, seq)) gDev->tlbDone = seq;
-		if (gDev->mediaOn() && !xeSeqDone(gDev->mTlbDone, seq)) gDev->mTlbDone = seq;
+		if (!xeSeqDone(gDev->tlbDone, seq)) xeTlbDoneRaise(&gDev->tlbDone, seq);
+		if (gDev->mediaOn() && !xeSeqDone(gDev->mTlbDone, seq)) xeTlbDoneRaise(&gDev->mTlbDone, seq);
 		IOLockUnlock(gTlbLock);
 		xeTlbWordPublish();
+		tlbDiagStall(seq - 1, seq, gDev->tlbDone, gDev->mTlbDone);
 		return false;
 	}
 	return !err;
@@ -13303,6 +13557,7 @@ bool xeCoreInit() {
 	gClientsLock = IOLockAlloc();
 	gTlbLock = IOLockAlloc();
 	gWaitLock = IOLockAlloc();
+	gTlbDiagLock = IOLockAlloc();   // leaf: TLB diagnostics (2026-12-23)
 	gUfaLock = IOLockAlloc();   // rb8e
 	gBjLock = IOLockAlloc();    // rb8f
 	gBindCall = thread_call_allocate_with_options(bindRun, nullptr, THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);
@@ -13318,7 +13573,7 @@ bool xeCoreInit() {
 	gNameLock = IOLockAlloc();
 	gBoLock = IOSimpleLockAlloc();
 	gSurf = static_cast<SurfEntry *>(IOMallocZero(kSurfEntries * sizeof(SurfEntry)));
-	return gResLock && gSchedLock && gClientsLock && gTlbLock && gWaitLock && gUfaLock && gBjLock && gBindCall && gWorkCall && gReapCall && gWatchCall && gBoostCall && gDispCall && gSlpcSnapLock && gSurfLock &&
+	return gResLock && gSchedLock && gClientsLock && gTlbLock && gWaitLock && gTlbDiagLock && gUfaLock && gBjLock && gBindCall && gWorkCall && gReapCall && gWatchCall && gBoostCall && gDispCall && gSlpcSnapLock && gSurfLock &&
 		gFaultLock && gNameLock && gBoLock && gSurf && gSyncLock && xeFdInit();
 }
 
@@ -13338,7 +13593,7 @@ void xeCoreFini() {
 	}
 	gUfaTail = &gUfaHead;
 	gUfaN = 0;
-	IOLock **locks[] = {&gResLock, &gSchedLock, &gClientsLock, &gTlbLock, &gWaitLock, &gSurfLock, &gMoveLock, &gFaultLock, &gNameLock,
+	IOLock **locks[] = {&gResLock, &gSchedLock, &gClientsLock, &gTlbLock, &gWaitLock, &gTlbDiagLock, &gSurfLock, &gMoveLock, &gFaultLock, &gNameLock,
 		&gSyncLock, &gUfaLock, &gBjLock, &gSlpcSnapLock};
 	for (IOLock **l : locks)
 		if (*l) {
@@ -13483,7 +13738,11 @@ int xeStatsString(char *out, size_t len) {
 	if (gwa < 0 || (size_t)gwa >= len) return head + video + uf + lr + cost + boost + gwa;
 	out += gwa;
 	len -= (size_t)gwa;
-	return head + video + uf + lr + cost + boost + gwa + snprintf(out, len,
+	const int td = tlbDiagString(out, len);
+	if (td < 0 || (size_t)td >= len) return head + video + uf + lr + cost + boost + gwa + td;
+	out += td;
+	len -= (size_t)td;
+	return head + video + uf + lr + cost + boost + gwa + td + snprintf(out, len,
 		"irqs %u (GT %u, display %u); G2H %u + media %u, FAST_REQUEST failures %u\n"
 		"waits: fallback wakeups %u, completed by the fallback (missed interrupt) %u; raced the wakeup %u, G2H read by the "
 		"fallback %u; interrupt identities not valid %u\n"

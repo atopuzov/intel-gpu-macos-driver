@@ -3244,6 +3244,16 @@ int IntelXe::ctSetup(uint32_t gt) {
 			return merr;
 		}
 	}
+	// Linux xe_memirq_init_guc registers the media GuC too (INTR_MGUC, bit 24), before its CTB is enabled. The media
+	// source byte is 24/status vector 24*16, separate from the primary's 25/25*16; opt-in (intelxe_media_memirq).
+	if (gIsVf && gt && gVfMemirq && gVfMediaMemirq) {
+		int merr = vfMemirqPage(false);
+		if (!merr) merr = vfMemirqRegisterGt(gt);
+		if (merr) {
+			say("VF media memirq setup failed (%d)\n", merr);
+			return merr;
+		}
+	}
 	uint32_t ctl[2] = {0x4509, 1};
 	if ((err = mmioSend(ctl, 2, nullptr, gt))) return err;
 	say("%sCT enabled: H2G 0x%x (+0x1000), G2H 0x%x (+0x2000)\n", gt ? "media " : "", cG + gBase, cG + gBase + 0x800);
@@ -3255,9 +3265,10 @@ int IntelXe::ctSetup(uint32_t gt) {
 // the tail wraps to 0, as h2g_write does. Before writing, the GuC must have freed enough space (its head): polled for
 // 1 ms, then in 1 ms sleeps (guc_ct_send_locked backs off with msleep) for up to 1 s, with this GuC's H2G lock held.
 // Still full: the message is dropped and ETIMEDOUT returned, rather than overwriting what the GuC has not read.
-int IntelXe::ctSend(const uint32_t *action, uint32_t len, uint32_t gt, bool request) {
+int IntelXe::ctSend(const uint32_t *action, uint32_t len, uint32_t gt, bool request, XeH2gPos *pos) {
 	const uint32_t gi = gt ? 1 : 0;
 	IOBufferMemoryDescriptor *mem = gt ? mCtMem : ctMem;
+	if (pos) *pos = XeH2gPos {};
 	if (!mem) return ENXIO;
 	IOLockLock(gH2gLock[gi]);
 	if (h2gDead[gi]) {   // until the next CT setup (ctSetup)
@@ -3316,6 +3327,7 @@ int IntelXe::ctSend(const uint32_t *action, uint32_t len, uint32_t gt, bool requ
 	desc[1] = tail;
 	flushRange(base, 64);
 	wr(gt ? MED_GUC_HOST_INTERRUPT : GUC_HOST_INTERRUPT, 0);
+	if (pos) *pos = XeH2gPos { t, full, tail, f, 1 };
 	H2gHistory &h = gH2gHist[gi];
 	h.fence[h.next % 64] = (uint16_t)f;
 	h.action[h.next % 64] = (uint16_t)action[0];
@@ -4643,17 +4655,66 @@ void IntelXe::irqMemirq() {
 	if (take(gsrc)) {
 		if (take(gst + 15)) g2h = true;
 	}
+	// Media GuC has its own memirq source/status when intelxe_media_memirq programmed the KLVs: INTR_MGUC = bit 24,
+	// source at +0x400 + 24, status vector at +24*16; GUC_INTR_GUC2HOST is bit 15 -> status byte 24*16 + 15 (0x18f).
+	// Clear the source first, then the status byte, exactly as the primary above. If the KLVs are not programmed the
+	// byte is zero, so this is free; if they are programmed and the flag is later turned off, we must still clear it or
+	// irqPending() would see source 24 set forever.
+	volatile uint8_t *mgsrc = base + 0x400 + 24;
+	volatile uint8_t *mgst = base + 24 * 16;
+	if (take(mgsrc)) {
+		__atomic_fetch_add(&gTlbMemirqSrc24, 1u, __ATOMIC_RELAXED);
+		if (take(mgst + 15)) __atomic_fetch_add(&gTlbMemirqSt24, 1u, __ATOMIC_RELAXED);
+	}
 	__asm__ __volatile__("mfence" : : : "memory");
 	irqCount++;
 	gStats.irqs++;
 	if (gtEvent || g2h) gStats.gtIrqs++;
 	if (g2h) gucPollGt(0);
-	// The media GuC has no VF memirq source of its own (only the primary GT's LRC slots and KLVs register one), so its
-	// G2H (TLB_INVALIDATION_DONE, context events) is drained here on every primary interrupt; otherwise it waited for
-	// a 2 ms wait fallback or the 2.25 s TLB stall watchdog while primary interrupts kept the waiter awake.
+	// Media G2H (TLB_INVALIDATION_DONE, context events) is drained here on every primary interrupt and on its own
+	// memirq source 24 when intelxe_media_memirq is on; otherwise it waited for a 2 ms wait fallback or the 2.25 s TLB
+	// stall watchdog while primary interrupts kept the waiter awake. Keep the unconditional poll as the backstop.
 	if (mCtOn) gucPollGt(MEDIA_GT_GSI_OFFSET);
 	xeIrqEvent(gtEvent);
 	irqActive = 0;
+}
+
+// A lockless diagnostic snapshot of one GuC's CT descriptors and the VF memirq page bytes (only on a TLB stall/force
+// event and in debug.intelxe.stats after a stall). Reads hardware-written descriptors directly; no lock is held by the
+// caller's path and none is taken here (the memory is UC for memirq and explicitly flushed for the CT descriptors).
+void IntelXe::tlbDiagSnap(XeCtSnap *s, uint32_t gt) {
+	if (!s) return;
+	*s = XeCtSnap {};
+	const bool media = gt != 0;
+	IOBufferMemoryDescriptor *mem = media ? mCtMem : ctMem;
+	if (mem) {
+		auto *base = static_cast<uint8_t *>(mem->getBytesNoCopy());
+		if (base) {
+			flushRange(base, 0x900);
+			auto *h2g = reinterpret_cast<volatile uint32_t *>(base);
+			auto *g2h = reinterpret_cast<volatile uint32_t *>(base + 0x800);
+			s->h2gHead = h2g[0];
+			s->h2gTail = h2g[1];
+			s->h2gStatus = h2g[2];
+			s->g2hHead = g2h[0];
+			s->g2hTail = g2h[1];
+			s->g2hStatus = g2h[2];
+			s->storedH2gTail = media ? mH2gTail : h2gTail;
+			s->storedG2hHead = media ? mG2hHead : g2hHead;
+			s->valid = 1;
+		}
+	}
+	if (vfMemirqMem) {
+		auto *mb = static_cast<volatile uint8_t *>(vfMemirqMem->getBytesNoCopy());
+		if (mb) {
+			__asm__ __volatile__("mfence" : : : "memory");
+			s->memSrc24 = mb[0x400 + 24];
+			s->memSt24 = mb[24 * 16 + 15];
+			s->memSrc25 = mb[0x400 + 25];
+			s->memSt25 = mb[25 * 16 + 15];
+			s->memirq = 1;
+		}
+	}
 }
 
 // PCIe Resizable BAR capability (ID 0x15): per BAR a capability dword (bit n set: 2^n MB supported, bits 31:4) and a

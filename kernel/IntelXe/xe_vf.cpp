@@ -55,6 +55,8 @@ SYSCTL_PROC(_debug_intelxe, OID_AUTO, vf_relay, CTLTYPE_INT | CTLFLAG_RW, nullpt
 // contexts and switches irqHandle to the memirq page (xe_memirq.c / i915 init_vf_irq_reg_state).
 int gVfSemIntr = 0, gVfMemirq = 1;   // memirq default 1 on the VF path (0.1.91 WS soak); 0 = old DG1 MMIO path
 int gVfMedia = 1;                    // media GT VF bring-up knob: 1 = default on the VF (0.1.94), 0 = off (old behavior)
+int gVfMediaMemirq = 0;              // media GuC own memirq KLVs (INTR_MGUC source 24/status 0x18f), opt-in boot-arg
+static bool gVfMediaMemirqBoot = false;   // intelxe_media_memirq was on the boot-arg line: register debug.intelxe.media_memirq
 static int vfSemIntrHandler SYSCTL_HANDLER_ARGS {
 	int v = gVfSemIntr;
 	const int err = sysctl_handle_int(oidp, &v, 0, req);
@@ -88,6 +90,35 @@ static int vfMemirqHandler SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, memirq, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfMemirqHandler, "I",
 	"VF memory-based interrupts: 1 = memirq page + GuC KLVs + LRC slots 0x50..0x5b (VF default), 0 = DG1 MMIO path");
+// Media GuC's own memory-based interrupt source/status (Linux xe_memirq_init_guc with INTR_MGUC = bit 24, source byte
+// 0x400+24, status vector 24*16, GUC2HOST bit 15 -> 0x18f). Only registered when the boot-arg intelxe_media_memirq is
+// present (default off), so the controller never touches media KLVs unless explicitly opted in. Enabling live sends the
+// two SELF_CFG KLVs over the media GuC's MMIO channel (works with its CT up, like debug.intelxe.memirq for the primary);
+// disabling leaves the already-programmed KLVs in place (the handler still clears source 24/polls media) and stops
+// programming them at the next media CT setup.
+static int vfMediaMemirqHandler SYSCTL_HANDLER_ARGS {
+	int v = gVfMediaMemirq;
+	const int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr) return err;
+	if (v != 0 && v != 1) return EINVAL;
+	const int old = gVfMediaMemirq;
+	gVfMediaMemirq = v;
+	if (v && gVfDev && gVfDev->mediaOn()) {
+		int perr = gVfDev->vfMemirqPage(false);
+		if (!perr) perr = gVfDev->vfMemirqRegisterGt(MEDIA_GT_GSI_OFFSET);
+		if (perr) {
+			gVfMediaMemirq = old;
+			LOG("VF media memirq: enable failed (%d)", perr);
+			return perr;
+		}
+		LOG("VF media memirq: registered media GuC source/status KLVs live");
+	}
+	LOG("VF memirq: debug.intelxe.media_memirq=%d%s", v,
+		v && !(gVfDev && gVfDev->mediaOn()) ? " (applies at the next media CT setup)" : "");
+	return 0;
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, media_memirq, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfMediaMemirqHandler, "I",
+	"VF media GuC memory-based interrupts (INTR_MGUC): boot-arg intelxe_media_memirq exposes this; 1 registers source 24/status 0x18f KLVs, 0 off (existing KLVs stay safe)");
 static int vfMediaHandler SYSCTL_HANDLER_ARGS {
 	int v = gVfMedia;
 	const int err = sysctl_handle_int(oidp, &v, 0, req);
@@ -589,58 +620,82 @@ static void vfApplyIpVersion(uint32_t gmdid) {
 // xe_memirq_init + xe_memirq_init_guc / i915 intel_iov_memirq_init + prepare_guc: one 4 KB page for this MSI-only VF
 // (xe_memirq.c non-MSI-X layout: status at +0x0, source at +0x400, enable mask at +0x440; per-engine source/status
 // offsets come from irq_offset), mapped in the GGTT with PAT 2 (UC on Xe_LPG) and CPU-mapped uncached
-// (kIOMapInhibitCache) so polling/clearing cannot clobber concurrent device writes. GuC source at base+0x400+25 and
-// status at base+25*16 registered with SELF_CFG KLVs 0x0901/0x0900 over MMIO. Called from ctSetup before CTB enable,
-// and live from debug.intelxe.memirq with the interrupt source disabled while the page is reinitialized.
-int IntelXe::vfMemirqPrepare() {
-	if (!gIsVf || !gVfMemirq) return 0;
+// (kIOMapInhibitCache) so polling/clearing cannot clobber concurrent device writes. Linux registers each GuC in the
+// shared page with SELF_CFG KLVs 0x0901/0x0900 (source 0x400 + ilog2(INTR_GUC)=25 primary / INTR_MGUC=24 media;
+// status vector 25*16 / 24*16) before its CTB is enabled, the primary through its VF MMIO channel and the media GuC
+// through MED_VF_SW_FLAG0/MED_GUC_HOST_INTERRUPT. vfMemirqPage ensures the page; vfMemirqRegisterGt sends the two KLVs
+// for one GT (primary is always registered when memirq is on; media is opt-in via intelxe_media_memirq).
+int IntelXe::vfMemirqPage(bool reinit) {
+	if (!gIsVf) return 0;
 	if (!bar0) return ENXIO;
-	const bool gateIrq = irqOn && irqSource;
-	if (gateIrq) irqSource->disable();   // no handler may read/clear the page while it is reinitialized
-	int ret = 0;
-	if (!vfMemirqMem) {
+	const bool created = vfMemirqMem == nullptr;
+	if (created) {
 		vfMemirqMem = allocUC(kMemirqBytes);
 		if (!vfMemirqMem) {
 			LOG("VF memirq: allocation of %u bytes failed", kMemirqBytes);
-			ret = ENOMEM;
-		} else {
-			vfMemirqLen = kMemirqBytes;
+			return ENOMEM;
 		}
+		vfMemirqLen = kMemirqBytes;
 	}
-	uint8_t *base = ret ? nullptr : static_cast<uint8_t *>(vfMemirqMem->getBytesNoCopy());
-	if (!ret && !base) ret = ENOMEM;
-	if (!ret) {
+	uint8_t *base = static_cast<uint8_t *>(vfMemirqMem->getBytesNoCopy());
+	if (!base) {
+		if (created) {
+			OSSafeReleaseNULL(vfMemirqMem);
+			vfMemirqLen = 0;
+		}
+		return ENOMEM;
+	}
+	if (created || reinit) {
 		bzero(base, vfMemirqLen);
 		*reinterpret_cast<volatile uint32_t *>(base + 0x440) = 0xffffu;   // all 16 vectors enabled (memirq_set_enable)
 		__asm__ __volatile__("mfence" : : : "memory");
+	}
+	if (created || reinit || !vfMemirqMapped) {
 		const int gerr = ggttMap(vfMemirqMem, memirqG);
 		if (gerr) {
 			LOG("VF memirq: GGTT map at 0x%x failed (%d)", memirqG, gerr);
-			if (!vfMemirqMapped) {
+			if (created || !vfMemirqMapped) {
 				OSSafeReleaseNULL(vfMemirqMem);
 				vfMemirqLen = 0;
 			}
-			ret = gerr;
-		} else {
-			vfMemirqMapped = true;
-			const uint32_t gBase = (uint32_t)vfGgttStart;
-			const uint32_t source = gBase + memirqG + 0x400 + 25;   // I915_VF_IRQ_SOURCE + GEN11_GUC
-			const uint32_t status = gBase + memirqG + 25 * 16;      // I915_VF_IRQ_STATUS + GEN11_GUC * 16
-			const struct { uint16_t key; uint32_t val; } kl[] = {{0x0901, source}, {0x0900, status}};
-			for (auto &k : kl) {
-				uint32_t req[4] = {0x0508, (uint32_t)k.key << 16 | 2u, k.val, 0}, n = 0;   // HOST2GUC_SELF_CFG, len 2
-				const int err = mmioSend(req, 4, &n, 0);
-				if (err || n != 1) {
-					LOG("VF memirq: GuC self-config KLV 0x%04x at 0x%08x failed (%d, reply %u)", k.key, k.val, err, n);
-					ret = err ? err : EPROTO;
-					break;
-				}
-			}
-			if (!ret)
-				LOG("VF memirq: GGTT 0x%x (+0x%x absolute, %u bytes), enable 0xffff at 0x%x, GuC source 0x%08x status 0x%08x",
-					memirqG, gBase, vfMemirqLen, memirqG + 0x440, source, status);
+			return gerr;
+		}
+		vfMemirqMapped = true;
+	}
+	return 0;
+}
+
+int IntelXe::vfMemirqRegisterGt(uint32_t gt) {
+	if (!vfMemirqMem || !vfMemirqMapped) return ENXIO;
+	const bool media = gt != 0;
+	const uint64_t addr = vfGgttStart + memirqG;
+	const uint32_t off = media ? 24 : 25;   // ilog2(INTR_MGUC) / ilog2(INTR_GUC)
+	const uint64_t source = addr + 0x400 + off;
+	const uint64_t status = addr + (uint64_t)off * 16u;
+	const struct { uint16_t key; uint64_t val; } kl[] = {{0x0901, source}, {0x0900, status}};
+	int ret = 0;
+	for (auto &k : kl) {
+		uint32_t req[4] = {0x0508, (uint32_t)k.key << 16 | 2u, (uint32_t)k.val, (uint32_t)(k.val >> 32)}, n = 0;
+		const int err = mmioSend(req, 4, &n, gt);
+		if (err || n != 1) {
+			LOG("VF memirq: %s GuC self-config KLV 0x%04x at 0x%llx failed (%d, reply %u)", media ? "media" : "primary",
+				k.key, (unsigned long long)k.val, err, n);
+			ret = err ? err : EPROTO;
+			break;
 		}
 	}
+	if (!ret)
+		LOG("VF memirq: %s GuC source 0x%llx status 0x%llx (memirq GGTT 0x%llx)", media ? "media" : "primary",
+			(unsigned long long)source, (unsigned long long)status, (unsigned long long)addr);
+	return ret;
+}
+
+int IntelXe::vfMemirqPrepare() {
+	if (!gIsVf || !gVfMemirq) return 0;
+	const bool gateIrq = irqOn && irqSource;
+	if (gateIrq) irqSource->disable();   // no handler may read/clear the page while it is reinitialized
+	int ret = vfMemirqPage(true);
+	if (!ret) ret = vfMemirqRegisterGt(0);
 	if (gateIrq) irqSource->enable();
 	return ret;
 }
@@ -792,6 +847,13 @@ void IntelXe::vfSurvey() {
 	// the bring-up as asked for. The sysctl lets each level be tried after boot without rebooting (this path never
 	// starts the service, so debug.intelxe is the only trigger).
 	int relay = 0;
+	int mm = 0;
+	if (intelxeBootArg("IntelXe", "intelxe_media_memirq", &mm, sizeof mm)) {
+		gVfMediaMemirqBoot = true;   // the boot-arg exposes the knob; its value is the initial setting (default 0)
+		gVfMediaMemirq = mm ? 1 : 0;
+		LOG("VF memirq: intelxe_media_memirq=%d%s", gVfMediaMemirq,
+			gVfMediaMemirq ? " (media GuC source/status KLVs at its CT setup)" : " (media memirq off; knob exposed)");
+	}
 	const bool relayArg = intelxeBootArg("IntelXe", "intelxe_vf_relay", &relay, sizeof relay);
 	gVfDev = this;
 	gVfLive = relayArg;   // the boot-arg present: the bring-up sysctls exist (the kill switch is its absence)
@@ -816,6 +878,7 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_sem_intr);
 		sysctl_register_oid(&sysctl__debug_intelxe_memirq);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_media);
+		if (gVfMediaMemirqBoot) sysctl_register_oid(&sysctl__debug_intelxe_media_memirq);
 		sysctl_register_oid(&sysctl__debug_intelxe_pdp_raw);
 		sysctl_register_oid(&sysctl__debug_intelxe_ctx_mode);
 		sysctl_register_oid(&sysctl__debug_intelxe_pdp_mode);
@@ -934,6 +997,7 @@ void vfSysctlUnregister() {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ctx_prio);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_memirq);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_media);
+	if (gVfMediaMemirqBoot) sysctl_unregister_oid(&sysctl__debug_intelxe_media_memirq);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_sem_intr);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_pte_ae);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_bo_map);

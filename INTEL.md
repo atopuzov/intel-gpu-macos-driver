@@ -16,6 +16,8 @@ the VM misbehaves. Written 2026-12-19.
 | The VF bring-up impossible (the default) | no `intelxe_vf_relay` |
 | The VF bring-up available for live work, nothing at boot | `intelxe_vf_relay=0` |
 | Run a bring-up level at boot | `intelxe_vf_relay=1..6` |
+| Expose the VF media GuC memirq knob (default off) | `intelxe_media_memirq=0` |
+| Enable VF media GuC memirq KLVs (source 24/status 0x18f) | `intelxe_media_memirq=1` |
 
 `-intelgpuoff` is checked in `probe()` (or the kmod entry) of every kext we build,
 before any device, buffer or NVRAM access - it is the one argument to add when a
@@ -92,6 +94,12 @@ image (`qemu-nbd`) - see `HOST-AGENT-OPENCORE.md` in the project.
     and the A/B levers do not exist, so nothing can start the bring-up.
   - `=0`: the sysctls are registered for live work, nothing runs at boot.
   - `=1..6`: the sysctls are registered and that level runs once at boot.
+- **`intelxe_media_memirq=0|1`** - presence of this boot-arg registers `debug.intelxe.media_memirq`
+  and sets its initial value (absent: the knob does not exist and media memirq stays off). 1 programs the media
+  GuC SELF_CFG memirq source/status KLVs (`INTR_MGUC`: source byte 24, status vector 24*16) before its CT is
+  enabled; 0 leaves media memirq off. The runtime sysctl can enable it live through the media GuC MMIO channel;
+  disabling stops programming it at the next media CT setup (already-programmed KLVs remain safe: the handler
+  still clears source 24 and polls media as backstop).
 - **`debug.intelxe.vf_relay=N`** (runtime, only when enabled) - runs a level on
   demand. One bring-up at a time (`EBUSY` otherwise). There is no async cancel:
   the call runs to completion or panics; the way to stop it is to not start it.

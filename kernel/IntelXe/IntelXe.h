@@ -91,6 +91,27 @@ struct DmaMap {
 	// The device address of offset `off` and the bytes contiguous from it; false outside the mapping.
 	bool lookup(uint64_t off, uint64_t *addr, uint64_t *run) const;
 };
+// Where one H2G message was written in a GuC's CT ring (ctSend; TLB diagnostics only): the message starts at ring dword
+// `start` and occupies `len` dwords (CT header + HXG + payload), so the GuC has consumed it once its H2G head is at or
+// past `start + len` (ring modulo; `end` is the tail after it). `fence` is the CT fence the GuC sees for it.
+struct XeH2gPos { uint32_t start {0}, len {0}, end {0}, fence {0}, valid {0}; };
+// A lockless diagnostic snapshot of one GuC's CT descriptors and the VF memirq source/status bytes (tlbDiagSnap).
+struct XeCtSnap {
+	uint32_t h2gHead {0}, h2gTail {0}, h2gStatus {0};
+	uint32_t g2hHead {0}, g2hTail {0}, g2hStatus {0};
+	uint32_t storedH2gTail {0}, storedG2hHead {0};
+	uint32_t memSrc24 {0}, memSt24 {0}, memSrc25 {0}, memSt25 {0};
+	uint32_t valid {0}, memirq {0};
+};
+// Advance a TLB done counter only forward (seqnos are free-running 32-bit, compared half-range). Concurrent writers:
+// the G2H poll, tlbStallCheck and the GGTT wait timeout; a plain store could move the counter back over a newer DONE.
+static inline void xeTlbDoneRaise(volatile uint32_t *p, uint32_t v) {
+	uint32_t *q = const_cast<uint32_t *>(p);
+	uint32_t cur = __atomic_load_n(q, __ATOMIC_RELAXED);
+	while ((int32_t)(v - cur) > 0) {
+		if (__atomic_compare_exchange_n(q, &cur, v, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
+	}
+}
 
 class IntelXe : public IOService {
 	OSDeclareDefaultStructors(IntelXe)
@@ -211,7 +232,6 @@ private:
 	int loadGuc(bool full, uint32_t gt = 0);
 	int mmioSend(const uint32_t *req, uint32_t len, uint32_t *reply, uint32_t gt = 0);
 	int ctSetup(uint32_t gt = 0);
-	int ctSend(const uint32_t *action, uint32_t len, uint32_t gt = 0, bool request = false);
 	void adsRegsets(void *adsBlob, uint8_t *area, uint32_t areaG, uint32_t areaLen, uint32_t gt);   // GuC engine-reset save/restore lists
 	// rb7p: what Linux xe's hw_engine_init sets per engine and rb7o lacked (IntelXe.cpp, before firstBatchSetupOnly)
 	uint32_t engineNonpriv(uint16_t drmClass, uint32_t *slots);   // xe_reg_whitelist.c: FORCE_TO_NONPRIV values in slot order
@@ -241,12 +261,16 @@ public:
 	// xe_core.cpp: the device behind the user client (bringUp with gDevLock held)
 	int bringUp();
 	int vfRun(int level);   // xe_vf.cpp: the VF bring-up, from start() or debug.intelxe.vf_relay
+	int ctSend(const uint32_t *action, uint32_t len, uint32_t gt = 0, bool request = false, XeH2gPos *pos = nullptr);
 	// VF A/B knobs (0.1.89; defaults 0 = 0.1.88 behavior): memory-based interrupts, semaphore interrupt routing.
-	int vfMemirqPrepare();   // allocate/map the memirq page and register it with the GuC over MMIO self-config
+	int vfMemirqPrepare();   // allocate/map the memirq page and register the primary GuC KLVs over MMIO self-config
+	int vfMemirqPage(bool reinit);   // ensure the memirq page is allocated/mapped; reinit also zeroes and re-enables it
+	int vfMemirqRegisterGt(uint32_t gt);   // program the source/status KLV 0x0901/0x0900 for primary or media GuC
 	bool vfMemirqReady() const { return vfMemirqMem != nullptr; }
 	bool vfMemirqActive() const;   // VF memirq selected and prepared: irqHandle reads the page, not DG1 MMIO
 	uint32_t vfMemirqGgtt() const { return memirqG; }
 	uint32_t irqVector() const { return irqVec; }
+	void tlbDiagSnap(XeCtSnap *s, uint32_t gt = 0);   // lockless diagnostic snapshot of CT descriptors and memirq bytes
 	void vfSemIntrApply();   // debug.intelxe.vf_sem_intr: GEN12_GUC_SEM_INTR_ENABLES (0xc71c)
 	void pcStart();        // SLPC start and parameters, GuC RC (xe_guc_pc_start, xe_guc_rc_enable): bring-up and GT reset
 	int gtReset();         // xe_gt.c gt_reset_worker: GDRST full, then the GT, GuC and CT set up again (gDevLock)
@@ -432,6 +456,8 @@ extern int gVfCtxPrio;       // debug.intelxe.ctx_prio: 1 = i915 GEN12_CTX_PRIOR
 extern int gVfSemIntr;       // debug.intelxe.vf_sem_intr: 1 = GEN12_GUC_SEM_INTR_ENABLES = 0x800000ff
 extern int gVfMemirq;        // debug.intelxe.memirq: 1 = VF memory-based interrupts (page, GuC KLVs, LRC slots, handler)
 extern int gVfMedia;         // debug.intelxe.vf_media: 1 = media GT VF bring-up (GuC MMIO + CT relay, video queues)
+extern int gVfMediaMemirq;   // boot-arg intelxe_media_memirq / debug.intelxe.media_memirq: media GuC own memirq KLVs
+extern volatile uint32_t gTlbMemirqSrc24, gTlbMemirqSt24;   // IRQ counts of media GuC source 24 / status 0x18f (TLB diag)
 extern int gVfHwconfig;      // debug.intelxe.vf_hwconfig: 1 = fetch GET_HWCONFIG on a VF (default), 0 = skip/return 0 bytes
 extern int gVfLrcWa;         // debug.intelxe.vf_lrc_wa: 1 = Xe_LPG LRC workarounds + SVG golden state (default), 0 = skip
 extern int gVfRingWa;        // debug.intelxe.vf_ring_wa: 1 = Xe_LPG ring WAs (Wa_14016712196, CCS_AUX_INV), 0 = skip
