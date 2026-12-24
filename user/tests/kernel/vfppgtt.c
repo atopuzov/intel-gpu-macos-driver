@@ -58,7 +58,8 @@ static uint64_t absNs(uint64_t fromNow) {
 	mach_timebase_info(&tb);
 	return mach_absolute_time() * tb.numer / tb.denom + fromNow;
 }
-// this VM's GPU writes guest RAM by DMA: the CPU caches are not coherent with it
+// review 7.8: tested on aco-dev-3 with PAT 3 and clflush removed (vfppgtt passed, marker 0xfeedf00d): WB is
+// coherent on the primary GT with a coherent PAT index; clflush retained for uncached PAT / defense.
 static void cpuSync(void *p, size_t n) {
 	for (size_t i = 0; i < n; i += 64) __builtin_ia32_clflush((char *)p + i);
 	__sync_synchronize();

@@ -3931,14 +3931,13 @@ int gJobTimeoutMs = 10000;
 // the PAT index of page-table entries (on Xe_LPG PAT 3 is WB/1-way coherent; PAT 2 is UC, the driver default here) and the leaf's AE bit (device atomics,
 // which Linux sets only for an atomics-capable VMA, not on every leaf). New binds and new page tables take them.
 int gPtPat = 3, gPteAe = 1;
-// debug.intelxe.bo_map: the CPU cache mode of system-memory BO user mappings (xeClientMemory). Linux xe maps a BO
-// created with DRM_XE_GEM_CPU_CACHING_WC write-combined (pgprot_writecombine) and a WB BO write-back; this VM's CPU
-// caches are not coherent with GPU DMA (user/tests/kernel/kxtest.c cpuSync: "on a machine whose CPU caches are not
-// coherent with it (this VM)"; the plugin's own witness test reads 0 from a GPU-written host-visible BO until the line
-// is clflushed). WAS every system BO mapped write-back whatever its cpu_caching, so ANV's command buffers, descriptor
-// and state pools (PAT 1, WC on the GPU side, no snooping: anv_device_get_pat_entry writecombining) were written into
-// CPU caches the GPU does not see. 0 = write-back for all (the old behaviour), 1 = honour cpu_caching (default),
-// 2 = write-combined for every system BO, 3 = uncached for every system BO. New mappings take it.
+// review 7.8: tested on aco-dev-3 with PAT 3 write-back and clflush removed (kxtest and vfppgtt both passed,
+// 2026-12-24): the CPU is coherent with GPU DMA on the primary GT when the PAT index is coherent, so earlier
+// comments blaming this VM's cache incoherence were wrong. 4.4's media Wa_22016122933 is a separate media
+// 13.00 shared-memory workaround and stays. The bo_map default still honours cpu_caching because ANV's WC
+// command buffers/descriptors/state pools need write-combining and non-snooping PAT semantics:
+// 0 = write-back for all (old), 1 = honour cpu_caching (default), 2 = write-combined for every system BO,
+// 3 = uncached for every system BO. New mappings take it.
 int gBoMapMode = 1;
 // debug.intelxe.vf_ggtt_batch: the golden recording's job executes a tiny batch (MI_BATCH_BUFFER_END in the GGTT-mapped
 // misc page) through the GGTT - MI_BATCH_BUFFER_START without the PPGTT flag, as the ring's own jumps - instead of a

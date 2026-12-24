@@ -62,9 +62,10 @@ static uint32_t gemVramOrSys(uint64_t size, uint32_t flags, uint16_t caching) {
 	return g.handle;
 }
 
-// CPU<->GPU hand-off: the GPU writes memory by DMA, so on a machine whose CPU caches are not coherent with it
-// (this VM) a buffer the GPU wrote must leave the CPU cache before the CPU reads it, and one the CPU wrote must
-// reach memory before the GPU reads it. clflush is unprivileged and harmless where the hardware is coherent.
+// CPU<->GPU hand-off: clflush is unprivileged and harmless where hardware is coherent. Review 7.8 tested this VM
+// with PAT 3 write-back and without clflush (kxtest and vfppgtt both passed; 2026-12-24, 0.1.109): the CPU caches
+// ARE coherent with GPU DMA on this VM's primary GT when the PAT index is coherent; keep the flush for uncached
+// PAT mappings / defense in depth (earlier comments blaming VM incoherence were wrong).
 static void cpuSync(void *p, size_t n) {
 	for (size_t i = 0; i < n; i += 64) __builtin_ia32_clflush((char *)p + i);
 	__sync_synchronize();
