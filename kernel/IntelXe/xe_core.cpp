@@ -4354,14 +4354,17 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	}
 	auto *ring = reinterpret_cast<uint32_t *>(l);
 	auto *regs = reinterpret_cast<uint32_t *>(l + ringSize + 0x1000);
-	// waaudit: debug.intelxe.default_lrc 1 = a render context starts as a copy of the golden one (xe_lrc_ctx_init with
-	// gt->default_lrc[class]: PPHWSP zero, the rest copied, no set_offsets), restored at its first switch-in; it then
-	// carries the context workarounds and Wa_14019789679's SVG instruction headers (xe_waaudit.h). 0: an empty image
-	// with the engine-state restore inhibited, as before.
-	const bool fromDefault = gDefaultLrc == 1 && eng->drmClass == 0 && !eng->gt && gGoldenOk[0] &&
+	// waaudit: debug.intelxe.default_lrc 1 = a context starts as a copy of its class's golden image (xe_lrc_ctx_init
+	// with gt->default_lrc[class]: PPHWSP zero, the rest copied, no set_offsets), restored at its first switch-in;
+	// it then carries the context workarounds and Wa_14019789679's SVG instruction headers (xe_waaudit.h). Review
+	// 4.7: xe copies the recorded default for every class, so this covers render (gucClass 0), copy (3) and compute (4)
+	// - the classes recordGolden() records on the primary GT. 0: an empty image with the engine-state restore
+	// inhibited, as before. Media engines (separate media GuC golden region, not recorded here) stay hand-built.
+	const bool fromDefault = gDefaultLrc == 1 && eng->gucClass < 5 && gGoldenOk[eng->gucClass] && !eng->gt &&
 		q->lrcLen >= ringSize + eng->lrcSize;
 	if (fromDefault) {
-		memcpy(l + ringSize + 0x1000, gDev->miscBytes() + goldenRcsOff + 0x1000, eng->lrcSize - 0x1000);
+		const uint32_t goff = eng->gucClass == 0 ? goldenRcsOff : eng->gucClass == 4 ? goldenCcsOff : goldenOff;
+		memcpy(l + ringSize + 0x1000, gDev->miscBytes() + goff + 0x1000, eng->lrcSize - 0x1000);
 		xeLrcFromDefault(regs, gXePlat->graphicsVerx100 >= 2000);
 		gStats.lrcFromDefault++;
 	} else {
@@ -4679,15 +4682,11 @@ static uint32_t jobPre(const XeQueue *q, uint64_t batch, uint32_t seq, bool flus
 	if (jt) jtSrm(dw, n, jt);
 	if (rc) {
 		dw[n++] = MI_INSTR(0x5) | 1u << 8 | 1;   // preparser disable
-		if ((!gIsVf || gVfRingWa) && gXePlat->graphicsVerx100 >= 1270 && gXePlat->graphicsVerx100 < 2000 &&
-		    !gXePlat->hasFlatCcs) {
-			// xe_ring_ops.c emit_aux_table_inv(CCS_AUX_INV 0x4208 = 1): Xe_LPG has AuxCCS (no FlatCCS), so render
-			// and compute jobs clear the aux table at batch start inside the preparser-disabled region.
-			dw[n++] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(1) | MI_LRI_MMIO_REMAP_EN;
-			dw[n++] = 0x4208;
-			dw[n++] = 1;             // AUX_INV
-			dw[n++] = MI_NOOP;
-		}
+		// review 4.2: no CCS_AUX_INV on Xe_LPG. Upstream xe_ring_ops.c has_aux_ccs() returns false for
+		// GRAPHICS_VERx100 >= 1270 ("we explicitly do not want to support AuxCCS on MTL") and the ring ops for
+		// MTL/Xe_LPG select the variant without emit_aux_table_inv. (i915's MTL sequence instead quiesces with
+		// CCS_FLUSH, invalidates, then writes AUX_INV and polls it to 0; only needed if AuxCCS is used, which xe
+		// excludes here.) The old LRI before the invalidating PIPE_CONTROL matched neither and is removed.
 		if (tlbWait) n = xeSemWaitGte(dw, n, dsTlbWordG(), tlbWait);   // tlbinring
 		uint32_t f1 = PC_CMD_INV | PC_INSTR_INV | PC_TEX_INV | PC_VF_INV | PC_CONST_INV | PC_STATE_INV | PC_QW_WRITE |
 			PC_STORE_INDEX | PC_CS_STALL | (flush ? PC_TLB_INV : 0);
@@ -13924,7 +13923,7 @@ int xeStatsString(char *out, size_t len) {
 		"without a backup, save copy %d; device resume %d, %u restored, restore copy %d; scan-out pins now %u (table full %u); "
 		"copy windows sealed with an awaited invalidation %u, timed out %u\n"
 		"LRCs: %u in VRAM, %u in system memory (debug.intelxe.lrc_vram %d), VRAM asked but not had %u; last sleep: %u saved, %u "
-		"without memory; render contexts from the golden image %u (debug.intelxe.default_lrc %d, golden %s, saved "
+		"without memory; render/copy/compute contexts from the golden image %u (debug.intelxe.default_lrc %d, golden %s, saved "
 		"CONTEXT_CONTROL 0x%08x); debug.intelxe.wa_skip 0x%x, XEHP_FUSE4 0x%08x\n",
 		gPmSt.suspends, gPmSt.resumes, gPmSt.bos, gPmSt.pinned, gPmSt.mb, gPmSt.lost, gPmSt.saveErr, gPmSt.devErr,
 		gPmSt.restored, gPmSt.restoreErr, pinsNow, gPinOverflow, gPmSt.sealWaits, gPmSt.sealTimeouts, gLrcVramN, gLrcSysN, gLrcVram, gLrcVramFallbacks, gLrcSaved,

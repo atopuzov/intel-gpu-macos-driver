@@ -360,7 +360,7 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, jobpost_arbdis, CTLFLAG_RW, &gJobPostArbDis
 SYSCTL_INT(_debug_intelxe, OID_AUTO, lrc_rmw, CTLFLAG_RW, &gLrcRmw, 0, "Xe_LPG LRC prologue: 1 = L3SQCREG5/BLIT_CCTL read-modify-write via GPR0..2 as xe emit_wa_job (default), 0 = old masked-write value (A/B); new queues take it");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_hwconfig, CTLFLAG_RW, &gVfHwconfig, 0, "VF: 1 = fetch GET_HWCONFIG (0x4100) from the GuC and answer DEVICE_QUERY_HWCONFIG (default); 0 = skip and return 0 bytes");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_lrc_wa, CTLFLAG_RW, &gVfLrcWa, 0, "VF: 1 = Xe_LPG LRC workarounds/tunings and SVG golden state (default), 0 = skip for A/B");
-SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ring_wa, CTLFLAG_RW, &gVfRingWa, 0, "VF: 1 = Xe_LPG ring workarounds (Wa_14016712196, CCS_AUX_INV) (default), 0 = skip for A/B");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ring_wa, CTLFLAG_RW, &gVfRingWa, 0, "VF: 1 = Xe_LPG ring workarounds (Wa_14016712196) (default), 0 = skip for A/B");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_pat, CTLFLAG_RW, &gVfGgttPat, 0, "VF GGTT PAT index for WB system pages: 3 = XE_CACHE_WB on Xe_LPG (default), 2 = old UC; memirq pages stay PAT 2");
 int gTrace = 0;   // debug.intelxe.trace: verbose per-job / per-GGTT-page diagnostics (default off)
 SYSCTL_INT(_debug_intelxe, OID_AUTO, trace, CTLFLAG_RW, &gTrace, 0, "1 = verbose diagnostics: schedule-enable PDP dumps, IntelXeRegCtx per queue, every VF GGTT relay message; 0 = off (default)");
@@ -991,15 +991,16 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, ggtt_wa, CTLFLAG_RW, &gGgttWa, 0,
 // bring-up), bit 1 lrc_setup DISABLE_WMTP_ON_UNSUPPORTED_HW (CS_CHICKEN1 thread-group preemption in render/compute
 // contexts when XEHP_FUSE4 bit 20 is set; read at each queue creation), bit 2 Wa_16023588340's suspend half
 // (CG_DIS_CNTLBUS cleared before system sleep). Boot-arg intelxe_wa_skip=N.
-// default_lrc 1 = render contexts start as a copy of the golden render context (Linux's default LRC); 0 (default) = the
-// empty image as before. Read at each queue creation; boot-arg -intelxe_default_lrc starts it at 1.
+// default_lrc 1 = new render, copy and compute contexts start as a copy of their class's golden context (Linux's
+// default LRC; VF default for render, review 4.7 extends it to copy/compute); 0 (default for a PF) = the empty image
+// as before. Read at each queue creation; boot-arg -intelxe_default_lrc starts it at 1.
 int gWaSkip = 0;
 int gDefaultLrc = 0;
 uint32_t gFuse4;
 SYSCTL_INT(_debug_intelxe, OID_AUTO, wa_skip, CTLFLAG_RW, &gWaSkip, 0,
 	"waaudit: workarounds to leave out, bit 0 = Wa_14019789679 SVG state in the golden render context (next bring-up), bit 1 = CS_CHICKEN1 WMTP-fuse LRI (next queue), bit 2 = Wa_16023588340 CG_DIS_CNTLBUS clear at suspend; 0 = all on (Linux, default)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, default_lrc, CTLFLAG_RW, &gDefaultLrc, 0,
-	"waaudit: 1 = new render contexts are copies of the golden render context (Linux's default LRC: restored at the first switch-in; VF default); 0 = empty image, engine state not restored at the first switch-in");
+	"waaudit: 1 = new render/copy/compute contexts are copies of their class's golden context (Linux's default LRC: restored at the first switch-in; VF default); 0 = empty image, engine state not restored at the first switch-in");
 static int waitLatStatsHandler SYSCTL_HANDLER_ARGS {
 	char buf[320];
 	const int n = xeWaitLatString(buf, sizeof buf);

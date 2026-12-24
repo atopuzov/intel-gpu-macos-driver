@@ -484,7 +484,7 @@ extern int gVfMediaMemirq;   // boot-arg intelxe_media_memirq / debug.intelxe.me
 extern volatile uint32_t gTlbMemirqSrc24, gTlbMemirqSt24;   // IRQ counts of media GuC source 24 / status 0x18f (TLB diag)
 extern int gVfHwconfig;      // debug.intelxe.vf_hwconfig: 1 = fetch GET_HWCONFIG on a VF (default), 0 = skip/return 0 bytes
 extern int gVfLrcWa;         // debug.intelxe.vf_lrc_wa: 1 = Xe_LPG LRC workarounds + SVG golden state (default), 0 = skip
-extern int gVfRingWa;        // debug.intelxe.vf_ring_wa: 1 = Xe_LPG ring WAs (Wa_14016712196, CCS_AUX_INV), 0 = skip
+extern int gVfRingWa;        // debug.intelxe.vf_ring_wa: 1 = Xe_LPG ring WA (Wa_14016712196), 0 = skip
 extern int gVfGgttPat;       // debug.intelxe.vf_ggtt_pat: VF GGTT PAT index for WB system pages (default 3 on Xe_LPG, 2 = old UC)
 extern int gJobPostArbDis;   // debug.intelxe.jobpost_arbdis: 1 = MI_ARB_DISABLE around jobPost flush (old), 0 = Linux (default)
 extern int gLrcRmw;          // debug.intelxe.lrc_rmw: 1 = Xe_LPG L3SQCREG5/BLIT_CCTL read-modify-write in the LRC prologue (default), 0 = old masked-write value (A/B)
@@ -563,7 +563,7 @@ struct IntelXeStats {
 	// rb8c: deferred frees whose TLB invalidation had completed while a job of their VM (sealed with them) still ran
 	uint32_t deferJobHeld;
 	uint32_t userptrRo;   // rb8c: MAP_USERPTR ranges the task could not write, bound read-only (a GPU write there faults)
-	uint32_t lrcFromDefault;   // waaudit: render contexts made from the golden image (debug.intelxe.default_lrc)
+	uint32_t lrcFromDefault;   // waaudit: render/copy/compute contexts made from the golden image (debug.intelxe.default_lrc)
 };
 extern IntelXeStats gStats;
 // The last 64 H2G actions per GuC by CT fence (ctSend), to name the request a G2H failure reply refers to.
