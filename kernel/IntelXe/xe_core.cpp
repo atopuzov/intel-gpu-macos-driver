@@ -6926,8 +6926,10 @@ void xeRequestGtResetFor(const char *why) { requestReset(why); }
 void xeRequestMediaGtReset() { requestMediaReset("requested (debug.intelxe.media_gt_reset)"); }
 void xeRequestMediaGtResetFor(const char *why) { requestMediaReset(why); }
 
+// review 1.6: xeShutdown is idempotent per loaded device (power-off message followed by stop, or unload).
+static bool gShutdownDone;
 void xeShutdown() {
-	if (!gDev || !gDev->up || !gSchedLock) return;
+	if (!gDev || !gDev->up || !gSchedLock || gShutdownDone) return;
 	IOLockLock(gSchedLock);
 	gResetting = true;
 	IOLockUnlock(gSchedLock);
@@ -6944,6 +6946,7 @@ void xeShutdown() {
 	IOLockLock(gDevLock);
 	gDev->gtStop();
 	IOLockUnlock(gDevLock);
+	gShutdownDone = true;
 }
 
 // Called by the interrupt handler after GT interrupts: runs the worker if jobs wait, frees wait for a TLB completion or
@@ -13834,6 +13837,7 @@ int xeFdStats(char *out, size_t len) {
 }
 
 bool xeCoreInit() {
+	gShutdownDone = false;
 	gSyncLock = IOLockAlloc();   // rb7t
 	gResLock = IOLockAlloc();
 	gSchedLock = IOLockAlloc();
@@ -13864,8 +13868,10 @@ void xeCoreFini() {
 	thread_call_t *calls[] = {&gWorkCall, &gReapCall, &gWatchCall, &gDsCall, &gBindCall, &gDispCall, &gBoostCall};
 	for (thread_call_t *t : calls)
 		if (*t) {
+			// review 1.5: thread_call_free returns FALSE while a callout may still run; cancel and retry
+			// until it is out before freeing the locks the callouts use (as IntelXe::stop does).
 			thread_call_cancel(*t);
-			thread_call_free(*t);
+			while (!thread_call_free(*t)) { thread_call_cancel(*t); IOSleep(5); }
 			*t = nullptr;
 		}
 	if (gSurf) IOFree(gSurf, kSurfEntries * sizeof(SurfEntry));

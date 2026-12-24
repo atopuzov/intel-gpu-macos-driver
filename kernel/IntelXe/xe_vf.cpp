@@ -79,27 +79,20 @@ static int vfMemirqHandler SYSCTL_HANDLER_ARGS {
 	if (err || !req->newptr) return err;
 	if (v != 0 && v != 1) return EINVAL;
 	const int old = gVfMemirq;
+	if (v == old) return 0;
+	// review 2.10: the memirq page and the LRC slots of every existing context are fixed at bring-up;
+	// switching the model at run time leaves existing contexts on the old vector (lost interrupts).
+	// The boot-arg/next bring-up is the A/B path.
+	if (gVfDev && (gVfDev->up || gVfDev->vfCtReady())) {
+		LOG("VF memirq: debug.intelxe.memirq=%d refused after bring-up (currently %d): requires reboot", v, old);
+		return EBUSY;
+	}
 	gVfMemirq = v;
-	if (v && gVfDev && gVfDev->vfCtReady()) {
-		if (gDevLock) IOLockLock(gDevLock);
-		const int perr = gVfDev->vfMemirqPrepare();
-		if (gDevLock) IOLockUnlock(gDevLock);
-		if (perr) {
-			gVfMemirq = old;
-			LOG("VF memirq: enable failed (%d)", perr);
-			return perr;
-		}
-	}
-	if (!v && gVfDev && gVfDev->up) {   // back to the DG1 MMIO interrupt enables
-		if (gDevLock) IOLockLock(gDevLock);
-		gVfDev->irqGtEnable();
-		if (gDevLock) IOLockUnlock(gDevLock);
-	}
-	LOG("VF memirq: debug.intelxe.memirq=%d%s", v, v && !(gVfDev && gVfDev->vfCtReady()) ? " (prepared at bring-up)" : "");
+	LOG("VF memirq: debug.intelxe.memirq=%d (prepared at bring-up)", v);
 	return 0;
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, memirq, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfMemirqHandler, "I",
-	"VF memory-based interrupts: 1 = memirq page + GuC KLVs + LRC slots 0x50..0x5b (VF default), 0 = DG1 MMIO path");
+	"VF memory-based interrupts: 1 = memirq page + GuC KLVs + LRC slots 0x50..0x5b (VF default), 0 = DG1 MMIO path; change requires reboot once the VF is up");
 // Media GuC's own memory-based interrupt source/status (Linux xe_memirq_init_guc with INTR_MGUC = bit 24, source byte
 // 0x400+24, status vector 24*16, GUC2HOST bit 15 -> 0x18f). Only registered when the boot-arg intelxe_media_memirq is
 // present (default off), so the controller never touches media KLVs unless explicitly opted in. Enabling live sends the
@@ -112,25 +105,19 @@ static int vfMediaMemirqHandler SYSCTL_HANDLER_ARGS {
 	if (err || !req->newptr) return err;
 	if (v != 0 && v != 1) return EINVAL;
 	const int old = gVfMediaMemirq;
-	gVfMediaMemirq = v;
-	if (v && gVfDev && gVfDev->mediaOn()) {
-		if (gDevLock) IOLockLock(gDevLock);
-		int perr = gVfDev->vfMemirqPage(false);
-		if (!perr) perr = gVfDev->vfMemirqRegisterGt(MEDIA_GT_GSI_OFFSET);
-		if (gDevLock) IOLockUnlock(gDevLock);
-		if (perr) {
-			gVfMediaMemirq = old;
-			LOG("VF media memirq: enable failed (%d)", perr);
-			return perr;
-		}
-		LOG("VF media memirq: registered media GuC source/status KLVs live");
+	if (v == old) return 0;
+	// review 2.10: same as the primary memirq; existing media contexts keep the interrupt vector they
+	// were built with, so a live switch requires reboot (boot-arg intelxe_media_memirq).
+	if (gVfDev && (gVfDev->up || gVfDev->mediaOn())) {
+		LOG("VF media memirq: debug.intelxe.media_memirq=%d refused after bring-up (currently %d): requires reboot", v, old);
+		return EBUSY;
 	}
-	LOG("VF memirq: debug.intelxe.media_memirq=%d%s", v,
-		v && !(gVfDev && gVfDev->mediaOn()) ? " (applies at the next media CT setup)" : "");
+	gVfMediaMemirq = v;
+	LOG("VF memirq: debug.intelxe.media_memirq=%d (prepared at bring-up)", v);
 	return 0;
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, media_memirq, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfMediaMemirqHandler, "I",
-	"VF media GuC memory-based interrupts (INTR_MGUC): boot-arg intelxe_media_memirq exposes this; 1 registers source 24/status 0x18f KLVs, 0 off (existing KLVs stay safe)");
+	"VF media GuC memory-based interrupts (INTR_MGUC): boot-arg intelxe_media_memirq exposes this; 1 registers source 24/status 0x18f KLVs, 0 off; change requires reboot once the media GT is up");
 static int vfMediaHandler SYSCTL_HANDLER_ARGS {
 	int v = gVfMedia;
 	const int err = sysctl_handle_int(oidp, &v, 0, req);

@@ -1443,8 +1443,9 @@ void XeProbe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_xeprobe_stage);
 	sysctl_unregister_oid(&sysctl__debug_xeprobe);
 	if (gXpWatch) {
+		// review 1.5: wait for the callout to be out before freeing the lock it may take.
 		thread_call_cancel(gXpWatch);
-		thread_call_free(gXpWatch);
+		while (!thread_call_free(gXpWatch)) { thread_call_cancel(gXpWatch); IOSleep(5); }
 		gXpWatch = nullptr;
 	}
 	OSSafeReleaseNULL(bar0);

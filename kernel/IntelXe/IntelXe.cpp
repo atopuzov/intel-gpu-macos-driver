@@ -1454,6 +1454,10 @@ bool IntelXe::terminate(IOOptionBits options) {
 }
 
 void IntelXe::stop(IOService *provider) {
+	// review 1.6: stop both GuCs (on a VF, VF2GUC_VF_RESET through the PF; xeShutdown is idempotent, so a
+	// power-off message that already ran leaves this a no-op) before the CT, misc, memirq and scratch
+	// pages are freed, so the GuC cannot still write to them after the kext stops.
+	if (up && gDev) xeShutdown();
 	PMstop();
 	if (pwrLock) {
 		IORecursiveLockLock(pwrLock);
