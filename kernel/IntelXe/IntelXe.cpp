@@ -448,7 +448,6 @@ static int lastBatchHandler SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, lastbatch, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, lastBatchHandler, "A",
 	"last ring/batch/binds of the live user queues (root; read captures them)")
-static char *gPeekBuf;
 static uint64_t gPeekVa; static uint32_t gPeekLen, gPeekPid;
 static int peekVaHandler SYSCTL_HANDLER_ARGS {
 	if (req->p && proc_suser(req->p)) return EPERM;
@@ -460,13 +459,24 @@ static int peekVaHandler SYSCTL_HANDLER_ARGS {
 		unsigned long long va = 0, n = 0;
 		unsigned int pid = 0;
 		if (sscanf(in, "%llx %llx %u", &va, &n, &pid) < 1) return EINVAL;
+		if (!gDevLock) return ENXIO;
+		IOLockLock(gDevLock);
 		gPeekVa = va; gPeekLen = (uint32_t)(n ? n : 64); gPeekPid = pid;
+		IOLockUnlock(gDevLock);
 		return 0;
 	}
-	if (!gDev) return SYSCTL_OUT(req, "no device\n", 11);
-	if (!gPeekBuf && !(gPeekBuf = static_cast<char *>(IOMalloc(65536)))) return ENOMEM;
-	const int n = xePeekVa(gPeekBuf, 65536, gPeekVa, gPeekLen, gPeekPid);
-	return SYSCTL_OUT(req, gPeekBuf, (size_t)(n > 0 && n < 65535 ? n : 65535) + 1);
+	if (!gDev || !gDevLock) return ENXIO;
+	uint64_t va; uint32_t len, pid;
+	IOLockLock(gDevLock);
+	va = gPeekVa; len = gPeekLen; pid = gPeekPid;
+	IOLockUnlock(gDevLock);
+	// review 1.4: per-call buffer and the parameter pair under gDevLock (was one shared gPeekBuf).
+	char *buf = static_cast<char *>(IOMalloc(65536));
+	if (!buf) return ENOMEM;
+	const int n = xePeekVa(buf, 65536, va, len, pid);
+	const int outErr = SYSCTL_OUT(req, buf, (size_t)(n > 0 && n < 65535 ? n : 65535) + 1);
+	IOFree(buf, 65536);
+	return outErr;
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, peekva, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, peekVaHandler, "A",
 	"read a live user VM at a VA (root): write 'HEXVA HEXLEN [PID]', read returns the hex dump")

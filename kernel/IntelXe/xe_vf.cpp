@@ -602,14 +602,18 @@ void IntelXe::vfGgttPlan() {
 			(unsigned long long)(s.start + s.size - 1), s.start + s.size <= vfGgttSize ? "fits" : "OUTSIDE the window");
 }
 
-// The PF's context and doorbell ranges against what the driver numbers: context 0 first, one doorbell per context.
-// Logged only - the submission path (xe_guc_submit_init in the oracle) must be taught the ranges first.
+// The PF's context and doorbell ranges against what the driver numbers: on a VF the GuC id pool of
+// queueCreate is capped at the provisioned context count (review 2.11). Doorbells are not used by this
+// driver's CT/submission path, so their range is only logged.
 void IntelXe::vfSubmissionPlan() {
-	if (!vfNumCtxs) LOG("VF submission plan: the PF gave no contexts (KLV missing)");
-	else
-		LOG("VF submission plan: contexts %u..%u, doorbells %u..%u, %s",
-			vfBeginCtx, vfBeginCtx + vfNumCtxs - 1, vfBeginDb, vfBeginDb + (vfNumDbs ? vfNumDbs - 1 : 0),
-			vfBeginCtx ? "nonzero first context: the driver's 0-based numbering must be shifted" : "0-based as the driver assumes");
+	if (!vfNumCtxs) {
+		LOG("VF submission plan: the PF gave no contexts (KLV missing)");
+		return;
+	}
+	const uint32_t cap = vfNumCtxs < 4096 ? vfNumCtxs : 4096;
+	LOG("VF submission plan: contexts %u..%u, doorbells %u..%u: driver guc ids 16..%u%s",
+		vfBeginCtx, vfBeginCtx + vfNumCtxs - 1, vfBeginDb, vfBeginDb + (vfNumDbs ? vfNumDbs - 1 : 0),
+		cap > 16 ? cap - 1 : 0, cap > 16 ? " (capped by the provisioning)" : " (NO IDs: contexts <= 16)");
 }
 
 // ─── VF A/B knobs: memory-based interrupts and semaphore routing ───────────────────────────────────────────────

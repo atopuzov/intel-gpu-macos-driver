@@ -545,6 +545,9 @@ struct XeVm {
 	PtNode *top;                // its shadow
 	uint32_t asid;              // global (gAsidBits), so two processes' VMs never share TLB tags
 	volatile SInt32 refs;       // the client's handle and each exec queue on it (xe_exec_queue holds its VM)
+	// review 1.4: the owning client (0 for kernel VMs). Its lock protects binds[] and the page tables;
+	// diagnostic readers under gSchedLock try-lock it before walking them.
+	XeClientState *owner;
 	volatile uint32_t ptGen;    // bumped after every page-table change (xe_vm tlb_flush_seqno): see jobDwords
 	XeBinding *binds;
 	uint32_t nBinds, capBinds;
@@ -4323,7 +4326,15 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	q->stateCacheFix = props->stateCacheFix && eng->drmClass == DRM_XE_ENGINE_CLASS_RENDER;
 	IOLockLock(gResLock);
 	q->slot = idAlloc(gSlotBits, 0, slotLimit(), nullptr);
-	q->gucId = idAlloc(gGucIdBits[g], kGucIdFirst, kMaxGucIds, nullptr);
+	// review 2.11: on a VF the PF provisions a fixed number of GuC contexts (KLV_NUM_CONTEXTS, Linux
+	// xe_gt_sriov_vf_guc_ids passes it to xe_guc_submit_init); cap the local guc_id pool at it rather
+	// than only logging it, so a smaller host allocation cannot be exceeded.
+	uint32_t gucIdEnd = kMaxGucIds;
+	if (gIsVf && gDev) {
+		const uint32_t n = gDev->vfGucIdCount();
+		if (n && n < gucIdEnd) gucIdEnd = n;
+	}
+	q->gucId = idAlloc(gGucIdBits[g], kGucIdFirst, gucIdEnd, nullptr);
 	if (q->slot != ~0u) q->gen = ++gSlotGen[q->slot];
 	IOLockUnlock(gResLock);
 	static_assert(ringSize + 0xE000 <= kLrcSlotBytesXelpg && ringSize + 0x4000 <= kLrcSlotBytesXe2,
@@ -6059,6 +6070,15 @@ int xeCtxPreemptString(char *b, size_t len) {
 }
 
 static void engineDumpBody(const char *why, const XeQueue *fq);
+// review 1.4: diagnostics run under gSchedLock (inner) and cannot take the outer client lock
+// blocking; a try-lock is enough (if someone is binding, skip the bind/PT walk instead of racing
+// with vmAddBinding/vmDropBindings and a freed array or BO).
+static bool vmDiagTryLock(const XeVm *vm) {
+	return !vm || !vm->owner || IOLockTryLock(vm->owner->lock);
+}
+static void vmDiagUnlock(const XeVm *vm) {
+	if (vm && vm->owner) IOLockUnlock(vm->owner->lock);
+}
 // catdiag: the dump, then the timeline around the error
 static void engineDump(const char *why, const XeQueue *fq = nullptr) {
 	engineDumpBody(why, fq);
@@ -6123,6 +6143,10 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 	engineDumpMm(fq);
 	ptStatDump();
 	if (!fq || isBindQ(fq) || !fq->vm || fq->kernel) return;
+	if (!vmDiagTryLock(fq->vm)) {
+		g2hLog("  vm binds/page tables busy (client lock held): context/bind/PT dump skipped\n");
+		return;
+	}
 	// rb8c: the context's page-table root and ASID as its LRC holds them (a corrupted context image shows here), the
 	// walks of the batch addresses the engine reported, and every table of the VM against its shadow
 	auto *q = const_cast<XeQueue *>(fq);
@@ -6298,6 +6322,7 @@ static void engineDumpBody(const char *why, const XeQueue *fq) {
 		}
 	}
 	ptVerifyDump(fq->vm);
+	vmDiagUnlock(fq->vm);
 }
 
 // debug.intelxe.lastbatch: the last submitted job's ring commands, batch (0x2000 bytes) and the VM's bindings of each
@@ -6323,6 +6348,7 @@ int xeDumpLastBatches(char *b, size_t len) {
 		XeQueue *q = gQueueByGuc[0][g];
 		if (!q || isBindQ(q) || q->kernel || q->closed || !q->vm || !q->lrcCpu || q->submitted == 0) continue;
 		qn++;
+		const bool vmLocked = vmDiagTryLock(q->vm);   // review 1.4: binds/pts need the client lock
 		const uint32_t done = seqnoOf(q->slot), started = slotWord(q->slot, 1);
 		const uint32_t seq = (int32_t)(started - done) > 0 && (int32_t)(q->submitted - started) >= 0 ? started : q->submitted;
 		const uint64_t batch = q->jobBatch[seq & 255] ? q->jobBatch[seq & 255] : q->lastBatch;
@@ -6349,11 +6375,14 @@ int xeDumpLastBatches(char *b, size_t len) {
 			}
 		}
 		const XeBinding *hb = nullptr;
-		for (uint32_t i = 0; i < q->vm->nBinds && !hb; i++) {
-			const XeBinding &bd = q->vm->binds[i];
-			if (batch >= bd.addr && batch < bd.addr + bd.range) hb = &bd;
-		}
-		if (hb && hb->bo && hb->bo->sys) {
+		if (vmLocked)
+			for (uint32_t i = 0; i < q->vm->nBinds && !hb; i++) {
+				const XeBinding &bd = q->vm->binds[i];
+				if (batch >= bd.addr && batch < bd.addr + bd.range) hb = &bd;
+			}
+		if (!vmLocked) {
+			lbAppend(&o, "  VM bindings busy (client lock held): batch and bind dump skipped\n");
+		} else if (hb && hb->bo && hb->bo->sys) {
 			const uint64_t boStart = hb->off + (batch - hb->addr);
 			uint64_t blen = 0x2000;
 			if (boStart + blen > hb->bo->size) blen = hb->bo->size > boStart ? hb->bo->size - boStart : 0;
@@ -6369,7 +6398,7 @@ int xeDumpLastBatches(char *b, size_t len) {
 		} else {
 			lbAppend(&o, "  batch not in a system BO binding\n");
 		}
-		if (!bindsDone) {
+		if (vmLocked && !bindsDone) {
 			bindsDone = true;
 			lbAppend(&o, "  binds %u:\n", q->vm->nBinds);
 			for (uint32_t i = 0; i < q->vm->nBinds && i < 96; i++) {
@@ -6379,6 +6408,7 @@ int xeDumpLastBatches(char *b, size_t len) {
 					(unsigned long long)bd.off, bd.pat, bd.flags);
 			}
 		}
+		if (vmLocked) vmDiagUnlock(q->vm);
 	}
 	IOLockUnlock(gSchedLock);
 	if (!qn) lbAppend(&o, "no user queue with a submitted job\n");
@@ -6394,14 +6424,17 @@ int xePeekVa(char *b, size_t len, uint64_t va, uint32_t nbytes, uint32_t wantPid
 	if (nbytes > 4096) nbytes = 4096;
 	IOLockLock(gSchedLock);
 	const XeBinding *hit = nullptr;
+	XeVm *lockedVm = nullptr;
 	for (uint32_t g = kMaxGucIds; g-- > 0 && !hit;) {
 		XeQueue *q = gQueueByGuc[0][g];
 		if (!q || isBindQ(q) || q->kernel || q->closed || !q->vm) continue;
 		if (wantPid && q->pid != wantPid) continue;
+		if (!vmDiagTryLock(q->vm)) continue;   // review 1.4: bindings/page tables are client-lock guarded
 		for (uint32_t i = 0; i < q->vm->nBinds; i++) {
 			const XeBinding &bd = q->vm->binds[i];
-			if (va >= bd.addr && va < bd.addr + bd.range) { hit = &bd; break; }
+			if (va >= bd.addr && va < bd.addr + bd.range) { hit = &bd; lockedVm = q->vm; break; }
 		}
+		if (!lockedVm) vmDiagUnlock(q->vm);
 	}
 	if (!hit) {
 		lbAppend(&o, "0x%llx: no binding in a live user VM (pid %u)\n", (unsigned long long)va, wantPid);
@@ -6427,6 +6460,7 @@ int xePeekVa(char *b, size_t len, uint64_t va, uint32_t nbytes, uint32_t wantPid
 			lbAppend(&o, "\n");
 		}
 	}
+	if (lockedVm) vmDiagUnlock(lockedVm);
 	IOLockUnlock(gSchedLock);
 	return (int)o.n;
 }
@@ -13376,6 +13410,7 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 			if ((err = xeVmCreateCheck(*v, &lr))) return err;
 			XeVm *vm = vmCreate(0, v->flags & DRM_XE_VM_CREATE_FLAG_SCRATCH_PAGE);
 			if (!vm) return ENOMEM;
+			vm->owner = c;   // review 1.4: client lock guards its binds/page tables (query at build)
 			vm->lr = lr;
 			if (lr) gLrSt.vms++;
 			v->vm_id = c->vms.add(vm);

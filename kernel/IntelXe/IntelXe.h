@@ -140,6 +140,9 @@ private:
 	bool mCtOn {false};
 public:
 	void mediaDown() { __atomic_store_n(&mCtOn, false, __ATOMIC_RELEASE); mHucOn = mSlpcOn = false; }   // after suspend: reloaded by mediaUp on next use
+	// review 2.11: the PF's provisioned GuC context count (0 until the VF self-config KLVs are read); the
+	// GuC id allocator caps itself at this instead of only logging it.
+	uint32_t vfGucIdCount() const { return vfNumCtxs; }
 	int sensorsString(char *buf, size_t len);   // debug.intelxe.sensors: GT clock, temperatures, energy and power
 	void sensorsSample(XeSensorsSample *x);    // what sensors and sensors_raw report (xe_sensors.h); takes gDevLock
 	void sensorsSampleLocked(XeSensorsSample *x);
