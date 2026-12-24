@@ -3916,7 +3916,7 @@ int gVcsSingle = 0;   // rb7o debug.intelxe.vcs_single: 1 = video queues on thei
 // time. 0 = off. (rb8e: WAS described as having no run-time check, which the TDR has had since 0.1.0.)
 int gJobTimeoutMs = 10000;
 // debug.intelxe.pt_pat / pte_ae: A/B levers for the VF batch CAT (a PPGTT walk that the tables answer correctly):
-// the PAT index of page-table entries (i915: uncached, 3; Linux xe: WB, 0) and the leaf's AE bit (device atomics,
+// the PAT index of page-table entries (on Xe_LPG PAT 3 is WB/1-way coherent; PAT 2 is UC, the driver default here) and the leaf's AE bit (device atomics,
 // which Linux sets only for an atomics-capable VMA, not on every leaf). New binds and new page tables take them.
 int gPtPat = 3, gPteAe = 1;
 // debug.intelxe.bo_map: the CPU cache mode of system-memory BO user mappings (xeClientMemory). Linux xe maps a BO
@@ -7744,7 +7744,7 @@ static int vramCopyToSys(XeBo *bo, IOBufferMemoryDescriptor *sys, const DmaMap &
 	tmp.size = bo->size;
 	tmp.sys = sys;
 	tmp.dma = dma;   // borrowed: the caller keeps the mapping
-	int err = vmMap(gMigVm, &tmp, 0, bo->size, kMoveVa, 2, 0, &ctx, true);   // PAT 2: WB, coherent (XE_CACHE_WB)
+	int err = vmMap(gMigVm, &tmp, 0, bo->size, kMoveVa, 2, 0, &ctx, true);   // PAT 2: Xe2 WB / Xe_LPG UC (raw index 2)
 	asm volatile("sfence" : : : "memory");
 	OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&gMigVm->ptGen));   // the next migrate job invalidates its TLB
 	static constexpr uint32_t kMax = 1500, kChunk = 8u << 20;
@@ -11066,7 +11066,7 @@ static int pmCopyAll(bool toSys) {
 		sys.size = bo->pmBackup->getLength();
 		sys.sys = bo->pmBackup;
 		sys.dma = bo->pmDma;   // borrowed: the backup keeps the mapping
-		err = vmMap(gMigVm, &sys, 0, sys.size, va, 2, 0, &ctx, true);   // PAT 2: WB, coherent (XE_CACHE_WB)
+		err = vmMap(gMigVm, &sys, 0, sys.size, va, 2, 0, &ctx, true);   // PAT 2: Xe2 WB / Xe_LPG UC (raw index 2)
 		bo->pmVa = va;
 		va += (sys.size + (2ull << 20) - 1) & ~((2ull << 20) - 1);
 	}
@@ -11927,7 +11927,7 @@ static int svCopyBo(XeBo *bo, uint32_t sid, IOMemoryDescriptor *md, uint64_t req
 	if (!err && len) {
 		sys.size = len;
 		if (!sys.dma.map(md)) err = ENOMEM;
-		else if ((err = vmMap(gMigVm, &sys, 0, len, kSurfVa, 2, 0, &ctx, true)) == 0) mapped = true;   // PAT 2: WB, coherent
+		else if ((err = vmMap(gMigVm, &sys, 0, len, kSurfVa, 2, 0, &ctx, true)) == 0) mapped = true;   // PAT 2: Xe2 WB / Xe_LPG UC
 	}
 	if (!err && len && tiled) {   // the backing as one range (it may be in runs): PAT 0, WB, uncompressed
 		if ((err = vmMap(gMigVm, bo, 0, bo->size, kSurfTiledVa, 0, 0, &ctx, true)) == 0) tmapped = true;
@@ -12100,7 +12100,7 @@ int xeVramRead(uint64_t dpa, uint64_t len, void *dst) {
 	if (!err) {
 		sys.size = len;
 		if (!sys.dma.map(md)) err = ENOMEM;
-		else if ((err = vmMap(gMigVm, &sys, 0, len, kSurfVa, 2, 0, &ctx, true)) == 0) mapped = true;   // PAT 2: WB, coherent
+		else if ((err = vmMap(gMigVm, &sys, 0, len, kSurfVa, 2, 0, &ctx, true)) == 0) mapped = true;   // PAT 2: Xe2 WB / Xe_LPG UC
 	}
 	if (!err) {
 		asm volatile("sfence" : : : "memory");

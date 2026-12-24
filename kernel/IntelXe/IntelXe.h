@@ -377,7 +377,7 @@ public:
 	volatile bool irqOn {false};
 	volatile uint32_t irqActive {0};   // irqHandle running (set before the first acknowledge, cleared after the wakeups)
 	bool irqPending();                 // DG1_MSTR_TILE_INTR shows a tile interrupt not yet taken by irqHandle
-	uint32_t irqVec {0};               // MSI/MSI-X vector index installed by irqInit (CS_INT_VEC_DATA)
+	uint32_t irqVec {0};               // MSI vector index installed by irqInit (CS_INT_VEC_DATA)
 	uint32_t irqCount {0};
 	thread_call_t upCall {nullptr};
 	IONotifier *powerNotifier {nullptr};   // system power-off / restart: quiesce (xe_device_shutdown)

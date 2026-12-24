@@ -48,7 +48,7 @@ static int vfRelayHandler SYSCTL_HANDLER_ARGS {
 	return 0;
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, vf_relay, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, vfRelayHandler, "I",
-	"run the VF bring-up at this level (1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime regs, 4 + CT relay, 5 + MSI-X, 6 + device init)");
+	"run the VF bring-up at this level (1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime regs, 4 + CT relay, 5 + MSI, 6 + device init)");
 // 0.1.89 VF A/B knobs (default 0 = 0.1.88 behavior). vf_sem_intr writes GEN12_GUC_SEM_INTR_ENABLES (0xc71c) as
 // i915's guc_route_semaphores does on a VF (0x800000ff = ROUTE_TO_GUC | ENABLE_ALL). memirq sets up the VF
 // memory-based interrupt page, registers its GuC source/status KLVs, puts the LRC block (0x50..0x5b) into new
@@ -189,7 +189,7 @@ uint32_t gGgttBase;
 // registers read 0 after a reset; the wait/busy/reset budgets remain sysctls because a slow and a wedged GuC look
 // alike from here.
 int gVfGucWaitMs = 50, gVfGucBusyMs = 2000, gVfResetTries = 10, gVfGucRetries = 8, gVfResetDelayMs = 200;
-// debug.intelexe.vf_up_render_only: the copy engine's golden regularly never gets scheduled (the BCS flake); with 1
+// debug.intelxe.vf_up_render_only: the copy engine's golden regularly never gets scheduled (the BCS flake); with 1
 // the VF is up once the render golden recorded, so the user-space tests can run despite it.
 int gVfUpRenderOnly = 0;
 // debug.intelxe.vf_skip_reset: the VF reset is a one-shot request to the PF's GuC, and after a guest reboot (the VF
@@ -746,10 +746,10 @@ int IntelXe::vfMemirqPrepare() {
 
 // ─── The bring-up sequence ────────────────────────────────────────────────────────────────────────────────────// Milestone B, every step logged and the first blocking failure returned: GuC MMIO VF reset and interface version,
 // the VF/PF MMIO relay handshake, the self-config KLVs the PF provisions (level 2), the runtime registers (level 3),
-// the CT relay path (level 4, needs the VF's GGTT window to cover our CT slot), and MSI-X interrupts (level 5).
+// the CT relay path (level 4, needs the VF's GGTT window to cover our CT slot), and MSI interrupts (level 5).
 // Levels: intelxe_vf_relay boot-arg or debug.intelxe.vf_relay (the sysctl exists only with the boot-arg).
 int IntelXe::vfBringup(int level) {
-	LOG("VF bring-up: level %d (1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime regs, 4 + CT relay, 5 + MSI-X)", level);
+	LOG("VF bring-up: level %d (1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime regs, 4 + CT relay, 5 + MSI)", level);
 	if (!vfLiveEnabled()) {
 		LOG("VF bring-up refused: intelxe_vf_relay boot-arg is absent");
 		return EPERM;
@@ -854,17 +854,17 @@ int IntelXe::vfBringup(int level) {
 	}
 	if (ctUp && gVfSemIntr) vfSemIntrApply();
 	if (level >= 5) {
-		// MSI-X, the source the PF bring-up installs (irqInit), then the GT interrupt enables. A VF has its own
-		// MSI-X capability; writes to registers the PF did not assign to it are dropped by the VF MMIO gate.
+		// MSI, the source the PF bring-up installs (irqInit), then the GT interrupt enables. A VF has MSI only
+		// (no MSI-X capability); writes to registers the PF did not assign to it are dropped by the VF MMIO gate.
 		if (!ctUp) {
-			LOG("VF bring-up: CT not up, the MSI-X step is left for a later run");
+			LOG("VF bring-up: CT not up, the MSI step is left for a later run");
 			if (!firstErr) firstErr = ENXIO;
 		} else if (!irqInit()) {
 			LOG("VF bring-up: no MSI interrupt found (irqInit failed)");
 			if (!firstErr) firstErr = ENXIO;
 		} else {
 			irqGtEnable();
-			LOG("VF bring-up: MSI-X source enabled, GT interrupt enables written");
+			LOG("VF bring-up: MSI source enabled, GT interrupt enables written");
 		}
 	}
 	if (level >= 6) {
