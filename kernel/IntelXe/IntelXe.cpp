@@ -3485,6 +3485,22 @@ int IntelXe::ctSend(const uint32_t *action, uint32_t len, uint32_t gt, bool requ
 	auto *cmds = reinterpret_cast<uint32_t *>(base + 0x1000);
 	const uint32_t full = len + 1;
 	const bool flush = gCtClflush != 0;
+	// review section 8: Linux xe_guc_ct.c h2g_write checks the H2G descriptor status before every write;
+	// non-zero is CT_DEAD (OVERFLOW 1 / UNDERFLOW 2 / MISMATCH 4 / DISABLED 8): log and mark the channel dead
+	// + request the owning GT's reset, returning EPIPE (later sends fail fast as h2gDead).
+	if (flush) flushRange(base, 64);
+	if (desc[2]) {
+		LOG("H2G%s CT write: non-zero descriptor status 0x%x (head %u tail %u local tail %u, action 0x%04x)",
+			gt ? " media" : "", desc[2], desc[0], desc[1], tail, action[0] & 0xffff);
+		if (!h2gDead[gi]) {
+			h2gDead[gi] = true;
+			gStats.h2gDead++;
+			if (!gi) xeRequestGtResetFor("H2G descriptor status");
+			else xeRequestMediaGtResetFor("media H2G descriptor status");
+		}
+		IOLockUnlock(gH2gLock[gi]);
+		return EPIPE;
+	}
 	auto space = [&]() {
 		if (flush) flushRange(base, 64);
 		// Linux xe_guc_ct.c reads desc->head with a plain WB store/load (PAT 3 is coherent on this VF); no clflush

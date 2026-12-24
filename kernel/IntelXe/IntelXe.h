@@ -143,6 +143,8 @@ public:
 	// review 2.11: the PF's provisioned GuC context count (0 until the VF self-config KLVs are read); the
 	// GuC id allocator caps itself at this instead of only logging it.
 	uint32_t vfGucIdCount() const { return vfNumCtxs; }
+	// review 4.7: the media GT's misc page (HWSPs + golden contexts at mGoldenVcsOff/mGoldenVecsOff).
+	uint8_t *mediaMiscBytes() const { return mMiscMem ? static_cast<uint8_t *>(mMiscMem->getBytesNoCopy()) : nullptr; }
 	int sensorsString(char *buf, size_t len);   // debug.intelxe.sensors: GT clock, temperatures, energy and power
 	void sensorsSample(XeSensorsSample *x);    // what sensors and sensors_raw report (xe_sensors.h); takes gDevLock
 	void sensorsSampleLocked(XeSensorsSample *x);

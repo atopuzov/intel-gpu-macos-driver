@@ -191,6 +191,7 @@ static constexpr uint64_t vramUserStart = 32ull << 20;   // below: firmware fram
 static uint64_t vramEnd = 0x2c0000000ull;
 static int scratchInit();
 static int recordGolden();
+static int recordMediaGolden();
 // waaudit: the golden context of each GuC class (0 render, 4 compute) recorded and usable as a default image
 // (debug.intelxe.default_lrc); cleared while recordGolden runs, so its own queues start from an empty image
 static bool gGoldenOk[5];
@@ -2211,6 +2212,13 @@ int IntelXe::bringUp() {
 		say("media GT at bring-up: %s (%d)\n", merr ? "FAILED" : "up", merr);
 	}
 	up = true;
+	// review 4.7: default LRCs for the media classes (video decode/enhance), now that gt1's GuC/CT is up
+	// and the media ADS points at mMiscG + mGoldenVcsOff/mGoldenVecsOff. Failure is logged but not fatal:
+	// those queues then fall back to the hand-built image.
+	if (gVideoWanted && gDev->mediaOn() && gNumMediaEngines) {
+		const int mg = recordMediaGolden();
+		say("media golden contexts: %s (%d)\n", mg ? "FAILED" : "recorded", mg);
+	}
 	return 0;
 }
 
@@ -2274,6 +2282,10 @@ int IntelXe::vfDeviceInit() {
 	// The VF is functionally up: its GuC runs our contexts (the golden records above), its page tables are system
 	// memory and its GGTT is the PF's window with relayed PTEs. The first client ioctl is the next thing to test.
 	up = true;
+	if (gVfMedia && gDev->mediaOn() && gNumMediaEngines) {
+		const int mg = recordMediaGolden();
+		say("VF media golden contexts: %s (%d)\n", mg ? "FAILED" : "recorded", mg);
+	}
 	// The non-VF start marks the device for NMXAccel (its personality requires nmxgpu-claimed); a VF claims nothing
 	// until its bring-up starts the driver, so set it here and re-run matching, as start does. See
 	// docs/design/DESIGN-nmxaccel-vf.md.
@@ -4368,14 +4380,17 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	// waaudit: debug.intelxe.default_lrc 1 = a context starts as a copy of its class's golden image (xe_lrc_ctx_init
 	// with gt->default_lrc[class]: PPHWSP zero, the rest copied, no set_offsets), restored at its first switch-in;
 	// it then carries the context workarounds and Wa_14019789679's SVG instruction headers (xe_waaudit.h). Review
-	// 4.7: xe copies the recorded default for every class, so this covers render (gucClass 0), copy (3) and compute (4)
-	// - the classes recordGolden() records on the primary GT. 0: an empty image with the engine-state restore
-	// inhibited, as before. Media engines (separate media GuC golden region, not recorded here) stay hand-built.
-	const bool fromDefault = gDefaultLrc == 1 && eng->gucClass < 5 && gGoldenOk[eng->gucClass] && !eng->gt &&
-		q->lrcLen >= ringSize + eng->lrcSize;
+	// 4.7: xe copies the recorded default for every class: primary render (gucClass 0), copy (3), compute (4) and
+	// media video decode (1), video enhance (2) - the latter from the media GT's own golden offsets (mMiscMem).
+	// 0: an empty image with the engine-state restore inhibited, as before.
+	const bool media = eng->gt != 0;
+	const bool fromDefault = gDefaultLrc == 1 && eng->gucClass < 5 && gGoldenOk[eng->gucClass] &&
+		q->lrcLen >= ringSize + eng->lrcSize && (!media || gDev->mediaMiscBytes());
 	if (fromDefault) {
-		const uint32_t goff = eng->gucClass == 0 ? goldenRcsOff : eng->gucClass == 4 ? goldenCcsOff : goldenOff;
-		memcpy(l + ringSize + 0x1000, gDev->miscBytes() + goff + 0x1000, eng->lrcSize - 0x1000);
+		const uint8_t *base = media ? gDev->mediaMiscBytes() : gDev->miscBytes();
+		const uint32_t goff = media ? (eng->gucClass == 1 ? mGoldenVcsOff : mGoldenVecsOff)
+			: eng->gucClass == 0 ? goldenRcsOff : eng->gucClass == 4 ? goldenCcsOff : goldenOff;
+		memcpy(l + ringSize + 0x1000, base + goff + 0x1000, eng->lrcSize - 0x1000);
 		xeLrcFromDefault(regs, gXePlat->graphicsVerx100 >= 2000);
 		gStats.lrcFromDefault++;
 	} else {
@@ -8816,25 +8831,34 @@ static int goldenClass(XeVm *vm, const XeEngine &e, const uint32_t *svg, uint32_
 		stage = "wait b";
 		err = waitUntil(nullptr, (int64_t)(nowNs() + (uint64_t)gGoldenWaitMs * 1000000ull), kWaitKernel, [&] { return fenceSignaled(fb); });
 	}
+	stage = "copy golden";
 	if (!err) {
-		uint8_t *src = a->lrcCpu + ringSize;
-		uint8_t *dst = gDev->miscBytes() + (e.gucClass == 0 ? goldenRcsOff : e.gucClass == 4 ? goldenCcsOff : goldenOff);
-		if (a->lrcBlk) gDev->l2Flush();   // the context save went through the GPU's L2
-		lrcReadPrep(a, src, e.lrcSize);
-		memcpy(dst, src, e.lrcSize);
-		flushRange(dst, e.lrcSize);
-		gGoldenOk[e.gucClass] = true;
-		if (e.gucClass == 0) {   // waaudit + catpatch: what a context saved from the engine's power-on state holds
-			const auto *r = reinterpret_cast<const uint32_t *>(dst + 0x1000);
-			gGoldenCtxCtl = r[CTX_CONTEXT_CONTROL];
-			gGoldenCc1Reg = r[kXeCtxCsChicken1 - 1];
-			gGoldenCc1 = r[kXeCtxCsChicken1];
-			// The save writes the LIVE registers into the image: a nonzero PDP here means the engine really
-			// had a page-table root for this context (and the sampler's zeros elsewhere are context-specific);
-			// zero means no root was loaded even for a context that ran.
-			const uint32_t pdpLo = r[CTX_PDP0_LDW], pdpHi = r[CTX_PDP0_UDW];
-			say("golden render context: saved PDP0 0x%08x%08x%s\n", pdpHi, pdpLo,
-				pdpLo || pdpHi ? " (the engine had a root and saved it)" : " (zero: no root at save time)");
+		uint8_t *base = e.gt ? gDev->mediaMiscBytes() : gDev->miscBytes();
+		const uint32_t goff = e.gt ? (e.gucClass == 1 ? mGoldenVcsOff : mGoldenVecsOff)
+			: (e.gucClass == 0 ? goldenRcsOff : e.gucClass == 4 ? goldenCcsOff : goldenOff);
+		if (!base) {
+			say("golden context class %u: no %s misc memory\n", e.drmClass, e.gt ? "media" : "primary");
+			err = ENXIO;
+		} else {
+			uint8_t *src = a->lrcCpu + ringSize;
+			uint8_t *dst = base + goff;
+			if (a->lrcBlk) gDev->l2Flush();   // the context save went through the GPU's L2
+			lrcReadPrep(a, src, e.lrcSize);
+			memcpy(dst, src, e.lrcSize);
+			flushRange(dst, e.lrcSize);
+			gGoldenOk[e.gucClass] = true;
+			if (e.gucClass == 0) {   // waaudit + catpatch: what a context saved from the engine's power-on state holds
+				const auto *r = reinterpret_cast<const uint32_t *>(dst + 0x1000);
+				gGoldenCtxCtl = r[CTX_CONTEXT_CONTROL];
+				gGoldenCc1Reg = r[kXeCtxCsChicken1 - 1];
+				gGoldenCc1 = r[kXeCtxCsChicken1];
+				// The save writes the LIVE registers into the image: a nonzero PDP here means the engine really
+				// had a page-table root for this context (and the sampler's zeros elsewhere are context-specific);
+				// zero means no root was loaded even for a context that ran.
+				const uint32_t pdpLo = r[CTX_PDP0_LDW], pdpHi = r[CTX_PDP0_UDW];
+				say("golden render context: saved PDP0 0x%08x%08x%s\n", pdpHi, pdpLo,
+					pdpLo || pdpHi ? " (the engine had a root and saved it)" : " (zero: no root at save time)");
+			}
 		}
 	}
 	say("golden context class %u: %s%s\n", e.drmClass, err ? "FAILED" : "recorded",
@@ -9046,6 +9070,29 @@ static int recordGolden() {
 				gVfRetryMs > 0 ? " after a delay" : "");
 			if (gVfRetryMs > 0) IOSleep(gVfRetryMs);
 			err = goldenClass(vm, e, svg, nSvg);
+		}
+	}
+	vmPut(vm);
+	return err;
+}
+
+// review 4.7: the media GT's video decode (gucClass 1) and enhance (gucClass 2) default contexts. The media ADS
+// golden_context_lrca points at mMiscG + mGoldenVcsOff/mGoldenVecsOff; goldenClass copies PPHWSP + context regs there.
+static int recordMediaGolden() {
+	if (!gDev || !gNumMediaEngines) return 0;
+	XeVm *vm = vmCreate(0xffff2);
+	if (!vm) return ENOMEM;
+	int err = 0;
+	bool done[3] = {};
+	for (uint32_t i = 0; i < gNumMediaEngines && !err; i++) {
+		const XeEngine &e = gMediaEngines[i];
+		if (e.gucClass >= 3 || done[e.gucClass]) continue;
+		done[e.gucClass] = true;
+		err = goldenClass(vm, e, nullptr, 0);
+		for (int t = 0; err && gIsVf && t < gVfRetry; t++) {
+			say("golden media context class %u: retry %d of %d on the VF\n", e.drmClass, t + 1, gVfRetry);
+			if (gVfRetryMs > 0) IOSleep(gVfRetryMs);
+			err = goldenClass(vm, e, nullptr, 0);
 		}
 	}
 	vmPut(vm);
