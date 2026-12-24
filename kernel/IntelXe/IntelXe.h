@@ -231,10 +231,11 @@ private:
 	// rb8d inval: nullptr waits for the GGTT invalidation inside; else its seqno goes there for the caller to wait for
 	// (xeGgttInvalWait) once it has dropped its locks
 	int ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt = 0, uint32_t *inval = nullptr);
-	uint64_t ggttScratchPteLocked();   // VF cleared-PTE scratch page; caller holds gGgttLock
+	uint64_t ggttScratchPteLocked(uint32_t gt = 0);   // VF cleared-PTE scratch page; caller holds gGgttLock
 	int ggttMapVram(uint64_t dpa, uint32_t len, uint32_t ggtt, uint32_t gt = 0, bool uc = false, uint32_t *inval = nullptr);
 	IOBufferMemoryDescriptor *alloc(size_t len, bool contiguous);
 	IOBufferMemoryDescriptor *allocUC(size_t len);
+	IOBufferMemoryDescriptor *allocGt(size_t len, bool contiguous, uint32_t gt);   // Wa_22016122933 media-GT shared memory: WC CPU, else alloc
 	int fetchHwconfig();
 	bool gucReset(uint32_t gt = 0);
 	int loadGuc(bool full, uint32_t gt = 0);
@@ -352,6 +353,9 @@ public:
 	void ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt = 0);
 	void ggttInvalidateMmio(uint32_t gt) { ggttInvalidate(gt); }   // rb8d: for xeGgttInvalidate
 	IOBufferMemoryDescriptor *allocSys(size_t len, bool contiguous) { return alloc(len, contiguous); }
+	// Wa_22016122933: media 13.0 GuC-shared memory is mapped write-combined on the CPU side (UC on the GPU side via
+	// ggttPatIndex). Kept public for xe_core's media LRC allocation. Fallback to alloc() is the caller's.
+	IOBufferMemoryDescriptor *allocWC(size_t len, bool contiguous = false);
 	bool fwOn(bool on) { return forcewake(on); }
 	// Media GT for video queues: loaded on first use (mediaUp), GT + VDBOX/VEBOX forcewake (mediaWake, counted).
 	bool mediaOn() const { return __atomic_load_n(&mCtOn, __ATOMIC_ACQUIRE); }
@@ -467,6 +471,7 @@ extern int gGucRc, gRc6Ctl, gFwHold, gMmioAddr, gRangeInval, gHugePages, gCtxPol
 extern int gPtPat, gPteAe;   // A/B levers for the page-table encoding (xe_core.cpp)
 extern int gBoMapMode;       // debug.intelxe.bo_map: CPU cache mode of system BO user mappings (xe_core.cpp)
 extern int gTrace;           // debug.intelxe.trace: 1 = verbose per-job/per-GGTT-page diagnostics (off by default)
+extern int gMediaWa;         // debug.intelxe.media_wa: Wa_22016122933 (media 13.0 shared memory WC CPU / PAT2 UC GPU), default 1
 extern int gVfGgttBatch;     // the golden job runs a GGTT batch instead of a ring-only job (xe_core.cpp)
 extern int gVfEngRegs;       // debug.intelxe.vf_engregs: 1 = write VF engine registers as before (default 0: skipped, as Linux xe)
 extern int gVfRpcs;          // debug.intelxe.rpcs: raw CTX_R_PWR_CLK_STATE for VF render contexts (0 = unchanged)
@@ -495,7 +500,7 @@ extern int gCtClflush;       // debug.intelxe.ct_clflush: 0 = Linux xe ordered W
 extern int gCtUc;            // debug.intelxe.ct_uc: 1 = VF CTB allocated UC (allocUC) and GGTT-mapped PAT 2 (UC on Xe_LPG)
 // Stores/loads of the WB CTB (xe_guc_ct.c) are ordered with x86 fences; no clflush of a descriptor line that the GuC
 // also writes (CPU writeback of stale sibling fields would clobber head/tail/status).
-static inline void xeCtWmb() { __asm__ __volatile__("mfence" : : : "memory"); }
+static inline void xeCtWmb() { __asm__ __volatile__("mfence; sfence" : : : "memory"); }
 extern int gWaSkip;          // waaudit: debug.intelxe.wa_skip (xe_waaudit.h kXeWaSkip*), IntelXe.cpp
 extern int gDefaultLrc;      // waaudit: debug.intelxe.default_lrc, IntelXe.cpp
 extern uint32_t gFuse4;      // waaudit: XEHP_FUSE4 (0x9114) as the last engine bring-up read it

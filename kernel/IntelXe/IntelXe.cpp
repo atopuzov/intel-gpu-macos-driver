@@ -354,6 +354,8 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ring_wa, CTLFLAG_RW, &gVfRingWa, 0, "VF:
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_pat, CTLFLAG_RW, &gVfGgttPat, 0, "VF GGTT PAT index for WB system pages: 3 = XE_CACHE_WB on Xe_LPG (default), 2 = old UC; memirq pages stay PAT 2");
 int gTrace = 0;   // debug.intelxe.trace: verbose per-job / per-GGTT-page diagnostics (default off)
 SYSCTL_INT(_debug_intelxe, OID_AUTO, trace, CTLFLAG_RW, &gTrace, 0, "1 = verbose diagnostics: schedule-enable PDP dumps, IntelXeRegCtx per queue, every VF GGTT relay message; 0 = off (default)");
+int gMediaWa = 1;   // debug.intelxe.media_wa: Wa_22016122933 media 13.0 shared memory WC CPU + PAT2 UC GPU
+SYSCTL_INT(_debug_intelxe, OID_AUTO, media_wa, CTLFLAG_RW, &gMediaWa, 0, "Wa_22016122933 media 13.00 shared memory (media LRCs, mMisc, media CT/GuC buffers): 1 = CPU WC + GPU PAT2 UC (default), 0 = old WB/PAT3 for A/B; new allocations take it");
 
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_batch, CTLFLAG_RW, &gVfGgttBatch, 0, "A/B: the golden recording's job executes a tiny batch through the GGTT instead of a ring-only job (is the batch or the PPGTT walk what CATs?)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_engregs, CTLFLAG_RW, &gVfEngRegs, 0, "VF engine register writes: 0 = skipped as Linux xe does (default), 1 = written as before (RING_CMD_CCTL/HWSTAM/GFX_MODE/CSFE_CHICKEN1/PSMI_CTL/NONPRIV/HWS_PGA/RCU_MODE)");
@@ -1293,6 +1295,7 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_vf_ring_wa);
 	sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_pat);
 	sysctl_register_oid(&sysctl__debug_intelxe_trace);
+	sysctl_register_oid(&sysctl__debug_intelxe_media_wa);
 	sysctl_register_oid(&sysctl__debug_intelxe_tlb_every_batch);
 	sysctl_register_oid(&sysctl__debug_intelxe_ct_clflush);
 	sysctl_register_oid(&sysctl__debug_intelxe_ct_uc);
@@ -1518,6 +1521,7 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ring_wa);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ggtt_pat);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_trace);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_media_wa);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_hugepages);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ctx_policies);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_rc_yield);
@@ -2050,6 +2054,7 @@ void flushRange(void *p, size_t len) {
 	for (uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~63ul, e = reinterpret_cast<uintptr_t>(p) + len; a < e; a += 64)
 		asm volatile("clflush (%0)" : : "r"(a) : "memory");
 	asm volatile("mfence" : : : "memory");
+	asm volatile("sfence" : : : "memory");   // WC mappings (Wa_22016122933 media shared buffers): drain write-combining buffers
 }
 
 // Every GGTT mapping made here, with the device addresses of its pages (DmaMap: IOVAs under VT-d), so resume can write
@@ -2150,8 +2155,15 @@ int xeGgttWaString(char *out, size_t len) {
 // xe_pat.c / xelpg_ggtt_pte_flags: GGTT PAT index in bits 52 (PAT0) and 53 (PAT1). On Xe2 index 2 is XE_CACHE_WB
 // (2-way coherent); on Xe_LPG (ARL 12.70) index 2 is XE_CACHE_NONE (UC) and index 3 is XE_CACHE_WB (1-way coherent).
 // The memirq page must stay PAT 2 on Xe_LPG because the hardware writes it while the CPU polls it uncached.
-static uint32_t ggttPatIndex(uint32_t ggtt) {
+// Wa_22016122933: Media version 13.0 shared memory on the Media GT.
+static inline bool mediaWaActive(uint32_t gt) {
+	return gt && gMediaWa && gXePlat && gXePlat->mediaVerx100 == 1300;
+}
+static uint32_t ggttPatIndex(uint32_t ggtt, uint32_t gt) {
 	if (!gIsVf) return 2;
+	// Wa_22016122933: for Media version 13.0 all Media GT shared memory is UC (PAT index 2 on Xe_LPG) on the GPU side;
+	// the CPU side is write-combined (allocGt / allocWC), as i915's intel_lrc.c / intel_guc.c set I915_CACHE_NONE.
+	if (mediaWaActive(gt)) return 2u;
 	// CTB descriptors are written by both the CPU and the GuC in the same 64-byte line; the VF/VM memory path is not
 	// coherent for WB shares (0.1.98 no-clflush and legacy clflush both produced lost media H2G tails). memirq and
 	// CTB use PAT 2 (XE_CACHE_NONE on Xe_LPG) with an allocUC CPU mapping, like xe_memirq's XE_BO_FLAG_NEEDS_UC.
@@ -2164,14 +2176,16 @@ static uint64_t ggttPatBits(uint32_t pat) { return (uint64_t)(pat & 3) << 52; }
 // while GuC is not running (on the given GT's registers).
 // The VF's cleared-PTE scratch page (xe_ggtt_clear's ggtt->scratch): present PTE to a zero page, PAT same as WB.
 // Caller holds gGgttLock. Returns 0 if the scratch allocation/mapping failed (caller keeps the old record pinned).
-uint64_t IntelXe::ggttScratchPteLocked() {
+uint64_t IntelXe::ggttScratchPteLocked(uint32_t gt) {
 	if (!vfScratchPte) {
 		if (!vfScratchMem) vfScratchMem = alloc(0x1000, false);
 		uint64_t pa = 0, run = 0;
 		if (vfScratchMem && (vfScratchDma.n || vfScratchDma.map(vfScratchMem)) && vfScratchDma.lookup(0, &pa, &run) && run >= 4096)
-			vfScratchPte = pa | 1 | ggttPatBits((uint32_t)(gVfGgttPat & 3));
+			vfScratchPte = pa | 1;   // physical address | PRESENT; the PAT index is per mapping (gt)
 	}
-	return vfScratchPte;
+	if (!vfScratchPte) return 0;
+	const uint32_t pat = mediaWaActive(gt) ? 2u : (uint32_t)(gVfGgttPat & 3);
+	return vfScratchPte | ggttPatBits(pat);
 }
 
 int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, uint32_t *inval) {
@@ -2205,7 +2219,7 @@ int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, 
 		return EFAULT;
 	}
 	volatile uint8_t *regs = reinterpret_cast<volatile uint8_t *>(bar0->getVirtualAddress());
-	const uint64_t ggttPat = ggttPatBits(ggttPatIndex(ggtt));
+	const uint64_t ggttPat = ggttPatBits(ggttPatIndex(ggtt, gt));
 	int err = 0;
 	// Validate every page's device address before touching any PTE.
 	for (IOByteCount off = 0; off < mem->getLength() && !err; off += 4096) {
@@ -2249,17 +2263,17 @@ int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, 
 				if (old.mem) {
 					uint64_t opa = 0, orun = 0;
 					if (old.dma.lookup(off, &opa, &orun)) {
-						pte = (opa & ~0xfffull) | 1 | ggttPatBits(ggttPatIndex(ggtt));
+						pte = (opa & ~0xfffull) | 1 | ggttPatBits(ggttPatIndex(ggtt, gt));
 						have = true;
 					}
 				} else if (off < old.len && old.dpa) {
-					pte = ((old.dpa + off) & ~0xfffull) | 1 | 2 | (old.uc ? 3ull << 52 : 1ull << 53);
+					pte = ((old.dpa + off) & ~0xfffull) | 1 | 2 | (mediaWaActive(gt) ? 1ull << 53 : old.uc ? 3ull << 52 : 1ull << 53);
 					have = true;
 				}
 			}
 			if (!have) {
 				if (gIsVf) {
-					if (!rbScratch) rbScratch = ggttScratchPteLocked();
+					if (!rbScratch) rbScratch = ggttScratchPteLocked(gt);
 					if (rbScratch) { pte = rbScratch; have = true; }
 				} else {
 					pte = 0;
@@ -2342,8 +2356,10 @@ int IntelXe::ggttMapVram(uint64_t dpa, uint32_t len, uint32_t ggtt, uint32_t gt,
 	nr.dpa = dpa;
 	nr.len = len;
 	nr.uc = uc;
-	// PAT index 2 (WB), or 3 (XE_CACHE_NONE on Xe2, for XE_BO_FLAG_NEEDS_UC: the GuC's UM queues): bits 52 / 53
-	const uint64_t pat = uc ? 3ull << 52 : 1ull << 53;
+	// PAT index 2 (WB), or 3 (XE_CACHE_NONE on Xe2, for XE_BO_FLAG_NEEDS_UC: the GuC's UM queues): bits 52 / 53.
+	// Wa_22016122933: Media GT shared memory (an LRC in VRAM) is UC on the GPU side: PAT index 2 on Xe_LPG.
+	const bool mediaWa = mediaWaActive(gt);
+	const uint64_t pat = mediaWa ? 1ull << 53 : uc ? 3ull << 52 : 1ull << 53;
 	volatile uint8_t *regs = reinterpret_cast<volatile uint8_t *>(bar0->getVirtualAddress());
 	int err = 0;
 	uint64_t writtenEnd = 0;
@@ -2372,17 +2388,17 @@ int IntelXe::ggttMapVram(uint64_t dpa, uint32_t len, uint32_t ggtt, uint32_t gt,
 				if (old.mem) {
 					uint64_t opa = 0, orun = 0;
 					if (old.dma.lookup(off, &opa, &orun)) {
-						pte = (opa & ~0xfffull) | 1 | ggttPatBits(ggttPatIndex(ggtt));
+						pte = (opa & ~0xfffull) | 1 | ggttPatBits(ggttPatIndex(ggtt, gt));
 						have = true;
 					}
 				} else if (off < old.len && old.dpa) {
-					pte = ((old.dpa + off) & ~0xfffull) | 1 | 2 | (old.uc ? 3ull << 52 : 1ull << 53);
+					pte = ((old.dpa + off) & ~0xfffull) | 1 | 2 | (mediaWaActive(gt) ? 1ull << 53 : old.uc ? 3ull << 52 : 1ull << 53);
 					have = true;
 				}
 			}
 			if (!have) {
 				if (gIsVf) {
-					if (!rbScratch) rbScratch = ggttScratchPteLocked();
+					if (!rbScratch) rbScratch = ggttScratchPteLocked(gt);
 					if (rbScratch) { pte = rbScratch; have = true; }
 				} else {
 					pte = 0;
@@ -2453,7 +2469,7 @@ void IntelXe::ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt) {
 		// map physical address 0 present. Allocated lazily on the first clear.
 		int err = 0;
 		IOLockLock(gGgttLock);
-		const uint64_t sp = ggttScratchPteLocked();
+		const uint64_t sp = ggttScratchPteLocked(gt);
 		if (!sp) err = ENOMEM;
 		else if (!vfPfVersion) {
 			LOG("VF: GGTT clear at 0x%x before any PF relay handshake, refused", ggtt);
@@ -2499,6 +2515,23 @@ IOBufferMemoryDescriptor *IntelXe::allocUC(size_t len) {
 		kIODirectionInOut | kIOMapInhibitCache, round_page(len), xePlatformPhysMask(gXePlat));
 	if (m) bzero(m->getBytesNoCopy(), m->getLength());
 	return m;
+}
+
+// Wa_22016122933: media 13.00 GuC-shared memory is mapped write-combined on the CPU side (the GPU side is PAT 2,
+// uncached, via ggttPatIndex). Used for mMisc, media CT/LRCs and the media GuC's firmware/ADS/HuC/SLPC objects.
+IOBufferMemoryDescriptor *IntelXe::allocWC(size_t len, bool contiguous) {
+	auto *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		kIODirectionInOut | kIOMapWriteCombineCache | (contiguous ? kIOMemoryPhysicallyContiguous : 0), round_page(len),
+		xePlatformPhysMask(gXePlat));
+	if (m) bzero(m->getBytesNoCopy(), m->getLength());
+	return m;
+}
+
+// System memory for an object the given GT's GuC shares with the CPU: media 13.00 gets WC, others WB (alloc).
+IOBufferMemoryDescriptor *IntelXe::allocGt(size_t len, bool contiguous, uint32_t gt) {
+	if (mediaWaActive(gt))
+		if (auto *m = allocWC(len, contiguous)) return m;
+	return alloc(len, contiguous);
 }
 
 // xe_guc_reset: GDRST GRDOM_GUC, then the MIA core must report reset. On the media GT first Wa_14025883347
@@ -3168,9 +3201,9 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 	const size_t regsetOff = round_page(sizeof(guc_ads_blob)), privOff = regsetOff + 0x1000;
 	IOBufferMemoryDescriptor *&adsM = gt ? mAdsMem : adsMem, *&miscM = gt ? mMiscMem : miscMem;
 	const uint32_t aG = gt ? mAdsG : adsG;
-	if (!fwMem) fwMem = alloc(kGucFwSize, true);
-	if (!adsM) adsM = alloc(privOff + round_page(css->private_data_size), false);
-	if (!miscM) miscM = alloc(gt ? mMiscSize : miscSize, false);
+	if (!fwMem) fwMem = allocGt(kGucFwSize, true, gt);   // WA media 13.00: WC CPU / PAT2 GPU (primary: alloc)
+	if (!adsM) adsM = allocGt(privOff + round_page(css->private_data_size), false, gt);
+	if (!miscM) miscM = allocGt(gt ? mMiscSize : miscSize, false, gt);
 	if (!fwMem || !adsM || !miscM) {
 		say("allocation failed\n");
 		forcewake(false, gt);
@@ -3342,15 +3375,21 @@ int IntelXe::ctSetup(uint32_t gt) {
 	// A VF's GGTT is a PF-provisioned window at vfGgttStart: the GuC sees absolute GGTT addresses in the CTB
 	// descriptor KLVs, while the relay PTE updates (ggttMap's VF branch) take VF-relative offsets.
 	const uint32_t gBase = gIsVf ? (uint32_t)vfGgttStart : 0;
-	if (!mem)
-		mem = gCtUc ? allocUC(0x2000 + kG2hDwords * 4) : alloc(0x2000 + kG2hDwords * 4, false);
+	if (!mem) {
+		const uint32_t mlen = 0x2000 + kG2hDwords * 4;
+		if (gt && mediaWaActive(gt)) {   // Wa_22016122933 media CTB: WC CPU, PAT2 GPU
+			mem = allocWC(mlen, false);
+			if (!mem) mem = gCtUc ? allocUC(mlen) : alloc(mlen, false);
+		} else
+			mem = gCtUc ? allocUC(mlen) : alloc(mlen, false);
+	}
 	if (!mem) return ENOMEM;
 	const uint32_t gi = gt ? 1 : 0;
 	IOLockLock(gH2gLock[gi]);
 	IOLockLock(gG2hLock[gi]);
 	bzero(mem->getBytesNoCopy(), mem->getLength());
 	if (gCtClflush) flushRange(mem->getBytesNoCopy(), mem->getLength());
-	else __asm__ __volatile__("mfence" : : : "memory");   // Linux xe_guc_ct.c: WB memory, no clflush on the CTB
+	else xeCtWmb();   // Linux xe_guc_ct.c: WB/WC memory, no clflush on the CTB; sfence drains WC
 	(gt ? mH2gTail : h2gTail) = 0;
 	(gt ? mG2hHead : g2hHead) = 0;
 	ctBroken[gi] = false;
@@ -4200,7 +4239,7 @@ bool IntelXe::mediaEngineWake(bool on) {
 int IntelXe::mediaGucLoad() {
 	constexpr uint32_t M = MEDIA_GT_GSI_OFFSET;
 	if (!mapBar0()) return ENXIO;
-	if (!mMiscMem) mMiscMem = alloc(mMiscSize, false);
+	if (!mMiscMem) mMiscMem = allocGt(mMiscSize, false, M);   // Wa_22016122933 media 13.00: WC CPU / PAT2 GPU
 	if (!mMiscMem) return ENOMEM;
 	if (gIsVf) {
 		if (!gVfMedia) return ENODEV;
@@ -4237,20 +4276,27 @@ int IntelXe::mediaGucLoad() {
 		const bool vcs = i < 8;
 		if (!((vcs ? mVdbox >> i : mVebox >> (i - 8)) & 1)) continue;
 		const uint32_t b = vcs ? vcsBase[i] : vecsBase[i - 8];
-		wr(b + 0xc4, 0x3f7eu << 16 | 3u << 8 | 3u << 1);   // RING_CMD_CCTL: write/read MOCS uc_index 3
-		wr(b + 0x98, ~0u);                                   // RING_HWSTAM
-		wr(b + 0x29c, 8u << 16 | 8u);                        // GFX_MODE: GFX_DISABLE_LEGACY_MODE
-		wr(b + 0xd4, 0xc000u << 16 | 0xc000u);               // CSFE_CHICKEN1: Wa_16021639441 CSB report disables
-		wr(b + 0x50, 1u << 28 | 1u << 12);                   // RING_PSMI_CTL: Wa_16023105232 RC_SEMA_IDLE_MSG_DISABLE
-		if (vcs) {
-			wr(b + 0x3f1c, rd(b + 0x3f1c) | 1u << 3);        // VDBOX_CGCTL3F1C MFXPIPE_CLKGATE_DIS (Wa_16021867713)
-			wr(b + 0x3f08, rd(b + 0x3f08) | 1u << 5);        // VDBOX_CGCTL3F08 CG3DDISHRS_CLKGATE_DIS (Wa_14019449301)
-		}
-		engineExtras(b, vcs ? 2 : 3);                        // rb7p: NONPRIV slots (OAM, DENY)
 		const uint32_t hwspG = mMiscG + hwsp + (gIsVf ? (uint32_t)vfGgttStart : 0);
-		wr(b + 0x80, hwspG);                                 // RING_HWS_PGA
-		say("  %s%u base 0x%x HWSP 0x%x CCTL 0x%08x GFX_MODE 0x%08x\n", vcs ? "VCS" : "VECS", vcs ? i : i - 8, b,
-			hwspG, rd(b + 0xc4), rd(b + 0x29c));
+		// Linux xe writes no engine registers on a VF (xe_reg_sr_apply_mmio returns early for a VF): the PF programs
+		// them. debug.intelxe.vf_engregs=1 restores the old writes here for A/B (as firstBatchSetupOnly does).
+		if (!gIsVf || gVfEngRegs) {
+			wr(b + 0xc4, 0x3f7eu << 16 | 3u << 8 | 3u << 1);   // RING_CMD_CCTL: write/read MOCS uc_index 3
+			wr(b + 0x98, ~0u);                                   // RING_HWSTAM
+			wr(b + 0x29c, 8u << 16 | 8u);                        // GFX_MODE: GFX_DISABLE_LEGACY_MODE
+			wr(b + 0xd4, 0xc000u << 16 | 0xc000u);               // CSFE_CHICKEN1: Wa_16021639441 CSB report disables
+			wr(b + 0x50, 1u << 28 | 1u << 12);                   // RING_PSMI_CTL: Wa_16023105232 RC_SEMA_IDLE_MSG_DISABLE
+			if (vcs) {
+				wr(b + 0x3f1c, rd(b + 0x3f1c) | 1u << 3);        // VDBOX_CGCTL3F1C MFXPIPE_CLKGATE_DIS (Wa_16021867713)
+				wr(b + 0x3f08, rd(b + 0x3f08) | 1u << 5);        // VDBOX_CGCTL3F08 CG3DDISHRS_CLKGATE_DIS (Wa_14019449301)
+			}
+			engineExtras(b, vcs ? 2 : 3);                        // rb7p: NONPRIV slots (OAM, DENY)
+			wr(b + 0x80, hwspG);                                 // RING_HWS_PGA
+			say("  %s%u base 0x%x HWSP 0x%x CCTL 0x%08x GFX_MODE 0x%08x\n", vcs ? "VCS" : "VECS", vcs ? i : i - 8, b,
+				hwspG, rd(b + 0xc4), rd(b + 0x29c));
+		} else {
+			say("  %s%u base 0x%x HWSP 0x%x registers skipped (debug.intelxe.vf_engregs=0)\n", vcs ? "VCS" : "VECS",
+				vcs ? i : i - 8, b, hwspG);
+		}
 		if (vcs) {   // DRM_XE_ENGINE_CLASS_VIDEO_DECODE, logical ids in instance order, GUC_VIDEO_CLASS, PPHWSP + 1 page
 			gMediaEngines[gNumMediaEngines] = {2, (uint16_t)gNumMediaEngines, (uint16_t)i, 1, b, 0x2000, hwsp, M};
 			gNumMediaEngines++;
@@ -4263,7 +4309,7 @@ int IntelXe::mediaGucLoad() {
 	}
 	// rb7p: adjust_idledly for the media engines (hw_engine_init on gt1), at the media GT's first bring-up only
 	if (!gIdledlyDone[1]) {
-		adjustIdledlyAll(M, true);
+		if (!gIsVf || gVfEngRegs) adjustIdledlyAll(M, true);   // VF engine registers are the PF's to program
 		gIdledlyDone[1] = true;
 	}
 	if (!gIsVf) {
@@ -4371,7 +4417,7 @@ int IntelXe::hucUpload() {
 		return EINVAL;
 	}
 	hucVer = ver;
-	if (!mHucMem) mHucMem = alloc(kHucFwSize, false);
+	if (!mHucMem) mHucMem = allocGt(kHucFwSize, false, MEDIA_GT_GSI_OFFSET);
 	if (!mHucMem) return ENOMEM;
 	memcpy(mHucMem->getBytesNoCopy(), kHucFw, kHucFwSize);
 	flushRange(mHucMem->getBytesNoCopy(), kHucFwSize);
@@ -4422,7 +4468,7 @@ void IntelXe::mediaPcStart() {
 	mSlpcOn = false;
 	uint32_t state = 0;
 	if (gMediaSlpc) {
-		if (!mSlpcMem) mSlpcMem = alloc(0x2000, true);
+		if (!mSlpcMem) mSlpcMem = allocGt(0x2000, true, MEDIA_GT_GSI_OFFSET);
 		if (mSlpcMem && !ggttMap(mSlpcMem, mSlpcG, M)) {
 			auto *sd = static_cast<volatile uint32_t *>(mSlpcMem->getBytesNoCopy());
 			bzero(mSlpcMem->getBytesNoCopy(), 0x2000);
@@ -4513,7 +4559,7 @@ int IntelXe::mediaFirstBatch() {
 		say("media GuC not up: run step 14 first\n");
 		return ENXIO;
 	}
-	if (!mLrcMem) mLrcMem = alloc(2 * stride, false);
+	if (!mLrcMem) mLrcMem = allocGt(2 * stride, false, M);
 	if (!mLrcMem) return ENOMEM;
 	if (!forcewake(true, M)) return ETIMEDOUT;
 	auto *l = static_cast<uint8_t *>(mLrcMem->getBytesNoCopy());

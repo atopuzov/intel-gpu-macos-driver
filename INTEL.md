@@ -100,6 +100,11 @@ image (`qemu-nbd`) - see `HOST-AGENT-OPENCORE.md` in the project.
   (the WB/PAT3 path lost the media H2G tail under load in this VM). 0 = WB `alloc` + PAT 3
   for A/B. Boot-time choice; `debug.intelxe.ct_uc` reports it (and sets the value used at
   the next CT allocation).
+- **`intelxe_media_wa=0|1`** (boot-arg, default 1; runtime `debug.intelxe.media_wa` used for new allocations) -
+  Wa_22016122933 for media version 13.00: Media GT shared memory (media LRCs, mMisc, media CTB, and the media GuC's
+  firmware/ADS/HuC/SLPC objects) is write-combined on the CPU side and PAT index 2 (uncached on Xe_LPG) on the GPU
+  side; the primary GT's CTB/memirq pages keep their existing UC/PAT 2 setup. 0 = the old WB/PAT 3 path for A/B.
+  Effective at the next bring-up/CT setup or new media LRC allocation.
 - **`intelxe_media_memirq=0|1`** - presence of this boot-arg registers `debug.intelxe.media_memirq`
   and sets its initial value (absent: the knob does not exist and media memirq stays off). 1 programs the media
   GuC SELF_CFG memirq source/status KLVs (`INTR_MGUC`: source byte 24, status vector 24*16) before its CT is

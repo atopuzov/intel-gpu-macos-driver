@@ -4153,7 +4153,12 @@ static bool lrcAlloc(XeQueue *q, uint32_t len) {
 			return true;   // queueCreate writes all len bytes
 		}
 	}
-	q->lrc = gDev->allocSys(len, false);
+	// Wa_22016122933: media 13.00 shared memory (a media LRC) is WC on the CPU side and UC (PAT2) on the GPU side;
+	// ggttMapMem(q->lrc, ..., q->eng->gt) writes the PAT from ggttPatIndex. Fall back to WB if WC is refused.
+	IOBufferMemoryDescriptor *m = nullptr;
+	if (q->eng && q->eng->gt && gMediaWa && gXePlat && gXePlat->mediaVerx100 == 1300)
+		m = gDev->allocWC(len, false);
+	q->lrc = m ? m : gDev->allocSys(len, false);
 	if (!q->lrc) return false;
 	q->lrcCpu = static_cast<uint8_t *>(q->lrc->getBytesNoCopy());
 	IOLockLock(gResLock);
@@ -4597,7 +4602,7 @@ int xeJobTimeString(char *b, size_t len, int fwHold) {
 }
 
 // The job-timing slot of q, 0 if the job is not timed (job timing: render GT only).
-static uint32_t jobTimeAddr(const XeQueue *q) { return gJobTime && gJtMem && !q->eng->gt ? gJtG + q->slot * 16 : 0; }
+static uint32_t jobTimeAddr(const XeQueue *q) { return gJobTime && gJtMem && !q->eng->gt ? gJtG + q->slot * 16 + gGgttBase : 0; }
 
 static uint32_t dsTlbWordG();
 // A job's commands up to and including the jump to its batch (jobDwords; direct submission puts them in the stub).
@@ -4880,6 +4885,11 @@ static uint32_t dsStubG(const XeQueue *q, uint32_t s) {
 static uint32_t dsPostG(const XeQueue *q, uint32_t s) {
 	return gDsG + 0x1000 + kDsEntries * kDsEntryBytes + (q->dsEntry - 1u) * kDsPostEntryBytes + s % 256 * kXeDsPostBytes;
 }
+// 4.6: the GPU-side GGTT addresses add the VF's window base (dsMboxG/dsStubG/dsPostG above are VF-relative for
+// dsCpu/dsMboxSet); jobPre's batch is a PPGTT VA and gets no base.
+static uint32_t dsMboxGpu(const XeQueue *q) { return dsMboxG(q) + gGgttBase; }
+static uint32_t dsStubGpu(const XeQueue *q, uint32_t s) { return dsStubG(q, s) + gGgttBase; }
+static uint32_t dsPostGpu(const XeQueue *q, uint32_t s) { return dsPostG(q, s) + gGgttBase; }
 static uint32_t *dsCpu(uint32_t g) {
 	return reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(gDsMem->getBytesNoCopy()) + (g - gDsG));
 }
@@ -4891,7 +4901,7 @@ static uint32_t *dsCpu(uint32_t g) {
 // worker and the job watchdog call it as well, so a missed site delays a waiting job, never releases it early.
 static constexpr uint32_t kDsTlbWordOff = 0x800;
 static_assert(kDsEntries * 64 <= kDsTlbWordOff, "the TLB word lies after the mailboxes");
-static uint32_t dsTlbWordG() { return gDsG + kDsTlbWordOff; }
+static uint32_t dsTlbWordG() { return gDsG + kDsTlbWordOff + gGgttBase; }
 static uint32_t *dsTlbWordCpu(IOBufferMemoryDescriptor *m) {
 	return reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(m->getBytesNoCopy()) + kDsTlbWordOff);
 }
@@ -4965,12 +4975,12 @@ static uint32_t dsSlot(const XeQueue *q, uint32_t a, uint32_t *dw) {
 	dw[n++] = MI_INSTR(0x5) | 1u << 8 | 1;   // preparser disable
 	// MI_SEMAPHORE_WAIT (xe_mi_commands.h, XE_INSTR_NUM_DW(5)): MI_SEMW_GGTT, MI_SEMW_POLL, COMPARE_OP_SAD_GTE_SDD;
 	// semaphore data, address, token (xe_tlbinring.h, the same dwords as before)
-	n = xeSemWaitGte(dw, n, dsMboxG(q), a);
+	n = xeSemWaitGte(dw, n, dsMboxGpu(q), a);
 	dw[n++] = MI_INSTR(0x5) | 1u << 8;       // preparser enable
 	dw[n++] = MI_INSTR(0x31) | 1;            // MI_BATCH_BUFFER_START, first level, GGTT (privileged, as the ring)
-	dw[n++] = dsStubG(q, a);
+	dw[n++] = dsStubGpu(q, a);
 	dw[n++] = 0;
-	n = jobPost(q, nullptr, 0, a, jobTimeAddr(q), dw, n, nullptr, dsPostG(q, a));
+	n = jobPost(q, nullptr, 0, a, jobTimeAddr(q), dw, n, nullptr, dsPostGpu(q, a));
 	if (n & 1) dw[n++] = MI_NOOP;
 	return n;
 }
@@ -6614,6 +6624,20 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 					continue;
 				}
 				if (stuck) gRecSt.stuckOff++;
+				// Diagnostic for the recurring media job-never-started ban (0.1.100: 16:22:01, seqno 12, no CAT): the
+				// context state and the GuC scheduling H2Gs/G2Hs around it (catdiag ring) answer whether the context was
+				// registered/enabled, whether SCHED_CONTEXT was sent, and whether the GuC acknowledged/started it.
+				if (q->lrcCpu) {
+					const uint32_t *regs = lrcRegs(q);
+					lrcReadPrep(q, regs, 0x200);
+					char eb[16];
+					g2hLog("  never-started ctx: slot %u done %u start %u eng %s tail %u ringHead 0x%x ringTail 0x%x "
+						"ringStart 0x%x gucState 0x%x tdr %u schedOff %d lastBatch 0x%llx\n", q->slot, done,
+						slotWord(q->slot, 1), engineIdName(slotWord(q->slot, 3), eb, sizeof(eb)), q->tail, regs[CTX_RING_HEAD],
+						regs[CTX_RING_TAIL], regs[CTX_RING_START], gGucState[g][q->gucId], q->tdr, q->schedOffSent ? 1 : 0,
+						(unsigned long long)q->lastBatch);
+				}
+				if (g) diagTimeline(q, "media job never started", true);
 				g2hLog("job timeout: queue guc_id %u%s (class %u) seqno %u never started in %llu ms: taken off%s\n", q->gucId,
 					g ? " media" : "", q->cls, done + 1, (now - q->wdSince) / 1000000, queueWhere(q, wh, sizeof(wh)));
 				gStats.watchdogBans++;

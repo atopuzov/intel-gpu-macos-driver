@@ -933,6 +933,13 @@ void IntelXe::vfSurvey() {
 	gCtUc = cu;
 	LOG("VF CTB: intelxe_ct_uc=%d (%s)", gCtUc,
 		gCtUc ? "allocUC + GGTT PAT 2 (uncached, VF default)" : "WB alloc + PAT 3 (A/B path)");
+	// Wa_22016122933 (media 13.00 shared memory WC CPU / PAT2 UC GPU): default on; intelxe_media_wa=0 selects the old
+	// WB/PAT3 path for A/B at boot (the runtime knob is debug.intelxe.media_wa; new allocations take it).
+	int mw = 1;
+	if (intelxeBootArg("IntelXe", "intelxe_media_wa", &mw, sizeof mw)) mw = mw ? 1 : 0;
+	gMediaWa = mw;
+	LOG("media shared memory: intelxe_media_wa=%d (%s)", gMediaWa,
+		gMediaWa ? "Wa_22016122933: CPU WC + GPU PAT 2 UC on media 13.00" : "old WB + PAT 3 (A/B path)");
 	const bool relayArg = intelxeBootArg("IntelXe", "intelxe_vf_relay", &relay, sizeof relay);
 	gVfDev = this;
 	gVfLive = relayArg;   // the boot-arg present: the bring-up sysctls exist (the kill switch is its absence)
