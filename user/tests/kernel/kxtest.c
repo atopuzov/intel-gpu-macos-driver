@@ -290,15 +290,17 @@ int main(int argc, char **argv) {
 		struct drm_xe_exec_queue_destroy d2 = {.exec_queue_id = c2.exec_queue_id};
 		xioctl(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &d2);
 	}
-	// Mesa's layout: batch in CPU-visible VRAM written through the WC mapping, target in system memory bound with
-	// PAT 1 (Mesa's cached-coherent index), and the same target again with PAT 0.
+	// Mesa's layout: batch in CPU-visible VRAM written through the WC mapping, targets in system memory bound with
+	// the platform's write-back coherent PAT index (wbPat: PAT 3 on Xe_LPG, PAT 2 on Xe2). On Xe_LPG PAT 1 and PAT 0
+	// are non-coherent, and xe_vm_bind_ioctl_validate_bo refuses a WB BO with such a PAT (the old hardcoded PAT 1/0
+	// binds were rejected EINVAL; review 7.3).
 	{
 		uint32_t vb = gemVramOrSys(0x10000, DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM, DRM_XE_GEM_CPU_CACHING_WC);
 		uint32_t t1 = gem(0x1000, 1, 0, DRM_XE_GEM_CPU_CACHING_WB), t0 = gem(0x1000, 1, 0, DRM_XE_GEM_CPU_CACHING_WB);
 		uint32_t *vbb = map(vb, 0x10000), *m1 = map(t1, 0x1000), *m0 = map(t0, 0x1000);
 		CHECK(bind(vc.vm_id, vb, 0x400000, 0x10000, 0));
-		CHECK(bind(vc.vm_id, t1, 0x500000, 0x1000, 1));
-		CHECK(bind(vc.vm_id, t0, 0x600000, 0x1000, 0));
+		CHECK(bind(vc.vm_id, t1, 0x500000, 0x1000, wbPat));
+		CHECK(bind(vc.vm_id, t0, 0x600000, 0x1000, wbPat));
 		uint32_t k = 0;
 		vbb[k++] = 0x20 << 23 | 2; vbb[k++] = 0x500000; vbb[k++] = 0; vbb[k++] = 0xb0000001;
 		vbb[k++] = 0x20 << 23 | 2; vbb[k++] = 0x600000; vbb[k++] = 0; vbb[k++] = 0xb0000000;
@@ -320,7 +322,7 @@ int main(int argc, char **argv) {
 			int w3 = e3 ? -1 : xioctl(DRM_IOCTL_SYNCOBJ_WAIT, &w);
 			cpuSync(m1, 0x1000);
 			cpuSync(m0, 0x1000);
-			printf("VRAM batch on class %u inst %u: exec %s wait %s, PAT1 target 0x%08x, PAT0 target 0x%08x\n",
+			printf("VRAM batch on class %u inst %u: exec %s wait %s, WB target A 0x%08x, WB target B 0x%08x\n",
 				ei.engine_class, ei.engine_instance, e3 ? "FAIL" : "ok", w3 ? "FAIL" : "ok", m1[0], m0[0]);
 			struct drm_xe_exec_queue_destroy d3 = {.exec_queue_id = c3.exec_queue_id};
 			xioctl(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &d3);
