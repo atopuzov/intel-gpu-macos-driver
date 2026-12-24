@@ -153,6 +153,7 @@ class IntelVirtualFB;
 class IntelVirtualFBAccelShim;
 static bool nmintelfbAttachAccelShim(IntelVirtualFB *fb);
 static void nmintelfbDetachAccelShim(IntelVirtualFB *fb);
+static void nmintelfbShimModeChanged(IntelVirtualFBAccelShim *shim);
 #ifdef NMINTELFB_VIRTUAL
 static int gNmifbBuiltin = 0;   // kConnectionFlags: 0 = external (1x default), 1 = built-in (HiDPI default)
 static int gNmifbModes = 11;    // modes exposed to WindowServer (1..11 of kVfModes; nmintelfb_modes boot-arg)
@@ -193,6 +194,7 @@ class IntelVirtualFB : public IOFramebuffer {
     unsigned fSamples = 0;
     bool fPmRegistered = false; /* review vf184 */
     IntelVirtualFBAccelShim *fAccelShim = nullptr; /* vf185 */
+    IOLock *fModeLock = nullptr;   // review 6.3: synchronises mode fields with shim flush/invalidate
     // 64 pixels across the buffer: how many are non-black and how many differ from the first, published in the registry
 public:
     // 64 pixels across the buffer, read on demand through sysctl debug.nmintelfb_sample (the registry property the
@@ -208,11 +210,18 @@ public:
     }
     void sample() { char b[96]; sampleInto(b, sizeof b); setProperty("IntelVirtualFBSample", b); }
     /* vf185: accessors for the ported IOAccelerator shim */
-    uint32_t getDisplayWidth() const { return fWidth; }
-    uint32_t getDisplayHeight() const { return fHeight; }
-    uint32_t getFBStride() const { return fRowBytes / 4; }
+    uint32_t getDisplayWidth() const { if (fModeLock) IOLockLock(fModeLock); uint32_t v = fWidth; if (fModeLock) IOLockUnlock(fModeLock); return v; }
+    uint32_t getDisplayHeight() const { if (fModeLock) IOLockLock(fModeLock); uint32_t v = fHeight; if (fModeLock) IOLockUnlock(fModeLock); return v; }
+    uint32_t getFBStride() const { if (fModeLock) IOLockLock(fModeLock); uint32_t v = fRowBytes / 4; if (fModeLock) IOLockUnlock(fModeLock); return v; }
     IOBufferMemoryDescriptor *getVirtualSurface() const { return fVBuf; }
     IOByteCount getVirtualSurfaceSize() const { return fVBuf ? fVBuf->getLength() : 0; }
+    // review 6.3: one consistent geometry snapshot for shim flush/invalidate
+    void getModeSnapshot(uint32_t *w, uint32_t *h, uint32_t *stride, IOBufferMemoryDescriptor **buf, IOByteCount *len) const {
+        if (fModeLock) IOLockLock(fModeLock);
+        if (w) *w = fWidth; if (h) *h = fHeight; if (stride) *stride = fRowBytes / 4;
+        if (buf) *buf = fVBuf; if (len) *len = fVBuf ? fVBuf->getLength() : 0;
+        if (fModeLock) IOLockUnlock(fModeLock);
+    }
     /* <wtl> present counter: bumped once per thin-flush present */
     volatile uint64_t fFlips = 0;
     void noteFlip() { __sync_fetch_and_add(&fFlips, 1); }
@@ -402,13 +411,18 @@ public:
 #ifdef NMINTELFB_VIRTUAL
         const VfModeInfo *m = vfMode(mode);
         if (!m) return kIOReturnUnsupported;
+        if (fModeLock) IOLockLock(fModeLock);
         fMode = mode;
         fWidth = m->width; fHeight = m->height; fRowBytes = m->width * 4;
         fHT = m->ht; fVT = m->vt; fHSS = m->hss; fHSE = m->hse; fVSS = m->vss; fVSE = m->vse;
         fPclk = m->pclk; fRefresh16 = m->refresh << 16;
         fFrameNs = m->refresh ? 1000000000ull / m->refresh : 16666667ull;
+        if (fModeLock) IOLockUnlock(fModeLock);
         publishTiming();
         if (fVBuf) bzero(fVBuf->getBytesNoCopy(), fVBuf->getLength());
+        // review 6.3: external shim surfaces (0x80000000) must pick up the new geometry/stride,
+        // synchronized with any flush snapshot via fModeLock + surface locks.
+        nmintelfbShimModeChanged(fAccelShim);
         IFBLOG("virtual: setDisplayMode %u -> %ux%u@%u", mode, fWidth, fHeight, m->refresh);
         return kIOReturnSuccess;
 #else
@@ -688,6 +702,8 @@ bool IntelVirtualFB::start(IOService *provider)
 {
     if (nmifbOff()) { IFBLOG("off by boot-arg (-nmintelfboff/-intelgpuoff): not starting"); return false; }
 #ifdef NMINTELFB_VIRTUAL
+    if (!fModeLock) fModeLock = IOLockAlloc();
+    if (!fModeLock) { IFBLOG("virtual: no mode lock"); return false; }
     { int b = 0; if (PE_parse_boot_argn("nmintelfb_builtin", &b, sizeof b)) gNmifbBuiltin = b ? 1 : 0;
       int nm = 11; if (PE_parse_boot_argn("nmintelfb_modes", &nm, sizeof nm)) { if (nm < 1) nm = 1; if (nm > (int)kVfModeMax) nm = (int)kVfModeMax; gNmifbModes = nm; }
       IFBLOG("virtual: connection %s (nmintelfb_builtin=%d), %u modes", gNmifbBuiltin ? "built-in (HiDPI)" : "external (1x)", gNmifbBuiltin, vfModeCount()); }
@@ -843,6 +859,7 @@ void IntelVirtualFB::stop(IOService *provider)
 #ifdef NMINTELFB_VIRTUAL
     if (fEDID) { fEDID->release(); fEDID = nullptr; }
     if (fVBuf) { fVBuf->complete(); OSSafeReleaseNULL(fVBuf); }
+    if (fModeLock) { IOLockFree(fModeLock); fModeLock = nullptr; }
 #endif
     IOFramebuffer::stop(provider);
 }
@@ -1125,14 +1142,25 @@ public:
     bool ensureBacking(class IntelVirtualFBAccelShim* shim);
 
     /* Use an external descriptor as backing (e.g., the framebuffer).
-     * The surface does NOT own this memory — it won't complete/release it. */
+     * The surface RETAINS it for its lifetime (review 1.7) and releases
+     * that reference in free(). */
     void setExternalBacking(IOBufferMemoryDescriptor* ext, IOByteCount len);
 
-    /* Map backing into a client task. Returns mapped address or 0. */
+    /* Map backing into a client task. Returns mapped address or 0.
+     * Keeps one mapping per task (review 1.2), all released by unmapFromTask. */
     mach_vm_address_t mapInTask(task_t task);
+    mach_vm_address_t mappedAddressLocked(task_t task) const;
 
-    /* Unmap from client task. */
+    /* Unmap from all client tasks. */
     void unmapFromTask();
+
+    /* review 1.1/6.3: snapshot rectangle blit to the live framebuffer. Returns
+     * true if pixels were copied; takes m_lock for the metadata snapshot and
+     * validates backing length/stride/bounds (never reads/writes out of range). */
+    bool flushTo(IntelVirtualFB* fb);
+
+    void lock() { if (m_lock) IORecursiveLockLock(m_lock); }
+    void unlock() { if (m_lock) IORecursiveLockUnlock(m_lock); }
 
     IOAccelID                  m_id;
     UInt32                     m_mode;
@@ -1142,9 +1170,12 @@ public:
     IOAccelBounds              m_rects[VGPU_MAX_SURFACE_RECTS]; /* visible rect array */
     IOBufferMemoryDescriptor*  m_backing;
     IOByteCount                m_length;
-    bool                       m_external_backing; /* if true, don't release m_backing */
-    IOMemoryMap*               m_client_map;
-    task_t                     m_mapped_task;
+    bool                       m_external_backing; /* if true, don't complete backing (we still retain it) */
+    struct TaskMap { task_t task; IOMemoryMap* map; TaskMap* next; };
+    TaskMap*                   m_maps;            /* one mapping per task, released in unmapFromTask/free */
+    IORecursiveLock*           m_lock;            /* review 1.2/6.3: metadata/backing lock */
+    class IntelVirtualFBAccelShim* m_shim;        /* for budget release (review 1.2) */
+    void*                      m_owner;           /* user client that created it (review 1.2) */
 };
 
 /* ── IntelVirtualFBContext — minimal context state tracking ─────────────────── */
@@ -1235,10 +1266,97 @@ private:
     uint64_t              m_total_surface_memory;
     uint64_t              m_allocated_memory;
     IOLock*               m_mem_lock;
+    IOLock*               m_surface_lock;   /* review 1.2: guards m_surfaces and ownership */
 
 public:
     IntelVirtualFB* getFramebuffer() const { return m_framebuffer; }
     OSDictionary*         getSurfaceRegistry() const { return m_surfaces; }
+    IOLock*               getSurfaceLock() const { return m_surface_lock; }
+
+    /* review 1.2: registry helpers; all return/insert RETAINED surfaces. */
+    IntelVirtualFBSurface* surfaceLookup(IOAccelID id) {
+        if (!m_surfaces || !m_surface_lock) return nullptr;
+        char key[16]; snprintf(key, sizeof(key), "%u", (uint32_t)id);
+        IOLockLock(m_surface_lock);
+        IntelVirtualFBSurface* s = OSDynamicCast(IntelVirtualFBSurface, m_surfaces->getObject(key));
+        if (s) s->retain();
+        IOLockUnlock(m_surface_lock);
+        return s;
+    }
+    /* Get existing (retained) or create with owner; fails if another owner holds it. */
+    IntelVirtualFBSurface* surfaceGetOrCreate(IOAccelID id, void* owner) {
+        if (!m_surfaces || !m_surface_lock) return nullptr;
+        char key[16]; snprintf(key, sizeof(key), "%u", (uint32_t)id);
+        IOLockLock(m_surface_lock);
+        IntelVirtualFBSurface* s = OSDynamicCast(IntelVirtualFBSurface, m_surfaces->getObject(key));
+        if (s) {
+            if (s->m_owner && owner && s->m_owner != owner) { IOLockUnlock(m_surface_lock); return nullptr; }
+            s->retain();
+            IOLockUnlock(m_surface_lock);
+            return s;
+        }
+        IOLockUnlock(m_surface_lock);
+        s = IntelVirtualFBSurface::withID(id);
+        if (!s) return nullptr;
+        s->m_owner = owner;
+        IOLockLock(m_surface_lock);
+        IntelVirtualFBSurface* ex = OSDynamicCast(IntelVirtualFBSurface, m_surfaces->getObject(key));
+        if (ex) {
+            if (ex->m_owner && owner && ex->m_owner != owner) { IOLockUnlock(m_surface_lock); s->release(); return nullptr; }
+            ex->retain();
+            IOLockUnlock(m_surface_lock);
+            s->release();
+            return ex;
+        }
+        m_surfaces->setObject(key, s);   // registry retains; caller keeps the original +1
+        IOLockUnlock(m_surface_lock);
+        return s;
+    }
+    IntelVirtualFBSurface* surfaceTake(IOAccelID id) {
+        if (!m_surfaces || !m_surface_lock) return nullptr;
+        char key[16]; snprintf(key, sizeof(key), "%u", (uint32_t)id);
+        IOLockLock(m_surface_lock);
+        IntelVirtualFBSurface* s = OSDynamicCast(IntelVirtualFBSurface, m_surfaces->getObject(key));
+        if (s) { s->retain(); m_surfaces->removeObject(key); }
+        IOLockUnlock(m_surface_lock);
+        return s;
+    }
+    IntelVirtualFBSurface* surfaceTakeOwned(IOAccelID id, void* owner, bool* denied) {
+        if (denied) *denied = false;
+        if (!m_surfaces || !m_surface_lock) return nullptr;
+        char key[16]; snprintf(key, sizeof(key), "%u", (uint32_t)id);
+        IOLockLock(m_surface_lock);
+        IntelVirtualFBSurface* s = OSDynamicCast(IntelVirtualFBSurface, m_surfaces->getObject(key));
+        if (!s) { IOLockUnlock(m_surface_lock); return nullptr; }
+        if (s->m_owner && s->m_owner != owner) {
+            if (denied) *denied = true;
+            IOLockUnlock(m_surface_lock);
+            return nullptr;
+        }
+        s->retain();
+        m_surfaces->removeObject(key);
+        IOLockUnlock(m_surface_lock);
+        return s;
+    }
+    void surfaceRemoveOwner(void* owner) {
+        if (!m_surfaces || !m_surface_lock || !owner) return;
+        IOLockLock(m_surface_lock);
+        OSCollectionIterator* it = OSCollectionIterator::withCollection(m_surfaces);
+        if (it) {
+            OSArray* keys = OSArray::withCapacity(m_surfaces->getCount());
+            if (keys) {
+                while (OSString* key = OSDynamicCast(OSString, it->getNextObject())) {
+                    IntelVirtualFBSurface* s = OSDynamicCast(IntelVirtualFBSurface, m_surfaces->getObject(key));
+                    if (s && s->m_owner == owner) keys->setObject(key);
+                }
+                for (uint32_t i = 0; i < keys->getCount(); i++)
+                    if (OSString* k = OSDynamicCast(OSString, keys->getObject(i))) m_surfaces->removeObject(k);
+                keys->release();
+            }
+            it->release();
+        }
+        IOLockUnlock(m_surface_lock);
+    }
 
     bool reserveMemory(uint64_t size) {
         IOLockLock(m_mem_lock);
@@ -1310,8 +1428,9 @@ bool CLASS::init(OSDictionary* dictionary)
 
     m_allocated_memory = 0;
     m_mem_lock = IOLockAlloc();
+    m_surface_lock = IOLockAlloc();
     bzero(m_types, sizeof(m_types));
-    return (m_surfaces != nullptr && m_mem_lock != nullptr);
+    return (m_surfaces != nullptr && m_mem_lock != nullptr && m_surface_lock != nullptr);
 }
 
 void CLASS::free()
@@ -1319,6 +1438,10 @@ void CLASS::free()
     if (m_surfaces) {
         m_surfaces->release();
         m_surfaces = nullptr;
+    }
+    if (m_surface_lock) {
+        IOLockFree(m_surface_lock);
+        m_surface_lock = nullptr;
     }
     if (m_mem_lock) {
         IOLockFree(m_mem_lock);
@@ -1424,31 +1547,49 @@ bool CLASS::start(IOService* provider)
 
 void CLASS::invalidateExternalSurfaces()
 {
-    if (!m_surfaces) return;
-
-    OSCollectionIterator* iter = OSCollectionIterator::withCollection(m_surfaces);
-    if (!iter) return;
-
+    if (!m_surfaces || !m_surface_lock) return;
+    IntelVirtualFB *fb = m_framebuffer;
+    uint32_t fb_w = 0, fb_h = 0, fb_stride = 0;
+    IOBufferMemoryDescriptor *fb_buf = nullptr;
+    IOByteCount fb_len = 0;
+    if (fb) fb->getModeSnapshot(&fb_w, &fb_h, &fb_stride, &fb_buf, &fb_len);
     uint32_t count = 0;
-    while (OSString* key = OSDynamicCast(OSString, iter->getNextObject())) {
-        IntelVirtualFBSurface* surface = OSDynamicCast(IntelVirtualFBSurface, m_surfaces->getObject(key));
-        if (surface && surface->m_external_backing) {
-            /* Clear external backing — next lock will re-acquire from
-             * the (possibly resized) framebuffer. */
-            surface->unmapFromTask();
-            surface->m_backing = nullptr;
-            surface->m_length = 0;
-            surface->m_external_backing = false;
-            surface->m_width = 0;
-            surface->m_height = 0;
-            surface->m_row_bytes = 0;
+    IOLockLock(m_surface_lock);
+    OSCollectionIterator* iter = OSCollectionIterator::withCollection(m_surfaces);
+    if (iter) {
+        while (OSString* key = OSDynamicCast(OSString, iter->getNextObject())) {
+            IntelVirtualFBSurface* surface = OSDynamicCast(IntelVirtualFBSurface, m_surfaces->getObject(key));
+            if (!surface || !surface->m_external_backing) continue;
+            surface->lock();
+            surface->unmapFromTask();   // maps the old geometry? unmap for safety; next lock remaps
+            if (surface->m_id == 0x80000000U && fb_buf && fb_stride) {
+                // review 6.3: keep the global FB surface attached, with the new geometry/stride
+                surface->setExternalBacking(fb_buf, fb_len);
+                surface->m_width = fb_w;
+                surface->m_height = fb_h;
+                surface->m_row_bytes = fb_stride * 4U;
+            } else {
+                if (surface->m_backing && surface->m_external_backing) surface->m_backing->release();
+                surface->m_backing = nullptr;
+                surface->m_length = 0;
+                surface->m_external_backing = false;
+                surface->m_width = 0;
+                surface->m_height = 0;
+                surface->m_row_bytes = 0;
+            }
+            surface->unlock();
             count++;
         }
+        iter->release();
     }
-    iter->release();
-
-    m_fb_surface_id = 0; /* Allow re-claim after mode switch */
-
+    IOLockUnlock(m_surface_lock);
+    // keep m_fb_surface_id for the still-attached 0x80000000 surface; zero only if none external
+    bool anyFb = false;
+    IOLockLock(m_surface_lock);
+    if (IntelVirtualFBSurface *g = OSDynamicCast(IntelVirtualFBSurface, m_surfaces->getObject("2147483648")))
+        anyFb = g->m_external_backing;
+    IOLockUnlock(m_surface_lock);
+    if (!anyFb) m_fb_surface_id = 0;
     if (count)
         NMIFBLOG2(2, "accel-shim: invalidated %u external surfaces", count);
 }
@@ -1551,6 +1692,8 @@ IntelVirtualFBSurface* IntelVirtualFBSurface::withID(IOAccelID id)
         return nullptr;
     }
     if (me) {
+        me->m_lock = IORecursiveLockAlloc();
+        if (!me->m_lock) { me->release(); return nullptr; }
         me->m_id = id;
         me->m_mode = 0;
         me->m_width = 0;
@@ -1563,8 +1706,9 @@ IntelVirtualFBSurface* IntelVirtualFBSurface::withID(IOAccelID id)
         me->m_backing = nullptr;
         me->m_length = 0;
         me->m_external_backing = false;
-        me->m_client_map = nullptr;
-        me->m_mapped_task = nullptr;
+        me->m_maps = nullptr;
+        me->m_shim = nullptr;
+        me->m_owner = nullptr;
     }
     return me;
 }
@@ -1572,57 +1716,76 @@ IntelVirtualFBSurface* IntelVirtualFBSurface::withID(IOAccelID id)
 void IntelVirtualFBSurface::free()
 {
     unmapFromTask();
-    if (m_backing && !m_external_backing) {
-        m_backing->complete();
+    lock();
+    if (m_backing) {
+        if (!m_external_backing) {
+            if (m_shim) m_shim->releaseMemory(m_length);   // review 1.2: return budget on destroy
+            m_backing->complete();
+        }
         m_backing->release();
+        m_backing = nullptr;
     }
-    m_backing = nullptr;
+    m_length = 0;
+    unlock();
+    if (m_lock) { IORecursiveLockFree(m_lock); m_lock = nullptr; }
     OSObject::free();
 }
 
 void IntelVirtualFBSurface::setExternalBacking(IOBufferMemoryDescriptor* ext, IOByteCount len)
 {
-    /* Release any existing self-owned backing */
+    lock();
     unmapFromTask();
-    if (m_backing && !m_external_backing) {
-        m_backing->complete();
+    if (m_backing) {
+        if (!m_external_backing) {
+            if (m_shim) m_shim->releaseMemory(m_length);
+            m_backing->complete();
+        }
         m_backing->release();
     }
     m_backing = ext;
+    if (ext) ext->retain();   // review 1.7: the surface holds its own reference (fVBuf may go first)
     m_length = len;
-    m_external_backing = true;
+    m_external_backing = (ext != nullptr);
+    unlock();
     NMIFBLOG2(3, "surface %u: using external backing (%u bytes)",
             (uint32_t)m_id, (uint32_t)len);
 }
 
 bool IntelVirtualFBSurface::ensureBacking(IntelVirtualFBAccelShim* shim)
 {
-    if (m_width == 0 || m_height == 0 || m_row_bytes == 0)
+    lock();
+    if (m_width == 0 || m_height == 0 || m_row_bytes == 0 || m_row_bytes < (uint64_t)m_width * 4U) {
+        unlock();
         return false;
-
-    /* External backing (e.g., FB surface 0x80000000) is always ready */
-    if (m_external_backing && m_backing)
-        return true;
-
+    }
     IOByteCount needed = (IOByteCount)m_row_bytes * m_height;
 
+    /* External backing (e.g., FB surface 0x80000000): must be large enough (review 1.1). */
+    if (m_external_backing && m_backing) {
+        bool ok = m_length >= needed;
+        unlock();
+        return ok;
+    }
+
     /* Already have memory large enough */
-    if (m_backing && m_length >= needed)
-        return true;
+    if (m_backing && m_length >= needed) { unlock(); return true; }
 
     /* Release old backing if too small */
     unmapFromTask();
-    if (m_backing && !m_external_backing) {
-        if (shim) shim->releaseMemory(m_length);
-        m_backing->complete();
+    if (m_backing) {
+        if (!m_external_backing) {
+            if (m_shim) m_shim->releaseMemory(m_length);
+            m_backing->complete();
+        }
         m_backing->release();
     }
     m_backing = nullptr;
     m_length = 0;
     m_external_backing = false;
 
-    /* Check memory budget */
+    /* Check memory budget (needed computed from validated geometry above) */
     if (shim && !shim->reserveMemory(needed)) {
+        unlock();
         NMIFBLOG2(1, "surface %u: memory limit exceeded (%ux%u stride=%u, requested %u bytes)",
                 (uint32_t)m_id, m_width, m_height, m_row_bytes, (uint32_t)needed);
         return false;
@@ -1635,6 +1798,7 @@ bool IntelVirtualFBSurface::ensureBacking(IntelVirtualFBAccelShim* shim)
         needed, page_size);
     if (!m_backing) {
         if (shim) shim->releaseMemory(needed);
+        unlock();
         return false;
     }
 
@@ -1642,11 +1806,14 @@ bool IntelVirtualFBSurface::ensureBacking(IntelVirtualFBAccelShim* shim)
         if (shim) shim->releaseMemory(needed);
         m_backing->release();
         m_backing = nullptr;
+        unlock();
         return false;
     }
 
     bzero(m_backing->getBytesNoCopy(), needed);
     m_length = needed;
+    m_shim = shim;
+    unlock();
 
     NMIFBLOG2(2, "surface %u: allocated %u bytes backing (%ux%u stride=%u pos=%d,%d)",
             (uint32_t)m_id, (uint32_t)needed, m_width, m_height, m_row_bytes,
@@ -1654,41 +1821,125 @@ bool IntelVirtualFBSurface::ensureBacking(IntelVirtualFBAccelShim* shim)
     return true;
 }
 
+mach_vm_address_t IntelVirtualFBSurface::mappedAddressLocked(task_t task) const
+{
+    for (TaskMap* m = m_maps; m; m = m->next)
+        if (m->task == task) return m->map->getAddress();
+    return 0;
+}
+
 mach_vm_address_t IntelVirtualFBSurface::mapInTask(task_t task)
 {
-    if (!m_backing)
-        return 0;
-
-    /* If existing mapping is for a different task (e.g., WindowServer restarted),
-     * release it and create a new one for the current task. */
-    if (m_client_map && m_mapped_task != task) {
-        NMIFBLOG2(2, "surface %u: remapping for new task (old task died)",
-                (uint32_t)m_id);
-        m_client_map->release();
-        m_client_map = nullptr;
-    }
-
-    /* Reuse existing mapping if still valid */
-    if (m_client_map)
-        return m_client_map->getAddress();
-
-    m_client_map = m_backing->createMappingInTask(task, 0,
-        kIOMapAnywhere | kIOMapDefaultCache);
-    if (!m_client_map)
-        return 0;
-
-    m_mapped_task = task;
+    lock();
+    if (!m_backing) { unlock(); return 0; }
+    /* review 1.2: one mapping per task; never release another task's live mapping. */
+    for (TaskMap* m = m_maps; m; m = m->next)
+        if (m->task == task) {
+            mach_vm_address_t a = m->map->getAddress();
+            unlock();
+            return a;
+        }
+    IOMemoryMap* map = m_backing->createMappingInTask(task, 0, kIOMapAnywhere | kIOMapDefaultCache);
+    if (!map) { unlock(); return 0; }
+    TaskMap* tm = static_cast<TaskMap*>(IOMalloc(sizeof(TaskMap)));
+    if (!tm) { map->release(); unlock(); return 0; }
+    tm->task = task; tm->map = map; tm->next = m_maps;
+    m_maps = tm;
+    mach_vm_address_t addr = map->getAddress();
+    unlock();
     NMIFBLOG2(3, "surface %u: mapped at 0x%llx in task",
-            (uint32_t)m_id, (uint64_t)m_client_map->getAddress());
-    return m_client_map->getAddress();
+            (uint32_t)m_id, (uint64_t)addr);
+    return addr;
 }
 
 void IntelVirtualFBSurface::unmapFromTask()
 {
-    if (m_client_map) {
-        m_client_map->release();
-        m_client_map = nullptr;
+    lock();
+    TaskMap* m = m_maps;
+    m_maps = nullptr;
+    while (m) {
+        TaskMap* nx = m->next;
+        if (m->map) m->map->release();
+        IOFree(m, sizeof(TaskMap));
+        m = nx;
     }
+    unlock();
+}
+
+bool IntelVirtualFBSurface::flushTo(IntelVirtualFB* fb)
+{
+    if (!fb) return false;
+    IOBufferMemoryDescriptor* backing = nullptr;
+    uint32_t w = 0, h = 0, row_bytes = 0, nrects = 0;
+    SInt16 bx = 0, by = 0;
+    IOAccelBounds rects[VGPU_MAX_SURFACE_RECTS];
+    IOByteCount len = 0;
+    bool external = false;
+    lock();
+    backing = m_backing;
+    if (backing) backing->retain();
+    w = m_width; h = m_height; row_bytes = m_row_bytes;
+    bx = m_pos_x; by = m_pos_y; nrects = m_num_rects;
+    memcpy(rects, m_rects, sizeof(rects));
+    len = m_length; external = m_external_backing;
+    unlock();
+    bool did = false;
+    if (!backing || external || w <= 1 || h <= 1 || row_bytes < (uint64_t)w * 4U ||
+        (uint64_t)len < (uint64_t)row_bytes * h) {
+        if (backing) backing->release();
+        return false;
+    }
+    uint32_t fb_w = 0, fb_h = 0, fb_stride = 0;
+    IOBufferMemoryDescriptor* fb_buf = nullptr;
+    IOByteCount fb_len = 0;
+    fb->getModeSnapshot(&fb_w, &fb_h, &fb_stride, &fb_buf, &fb_len);
+    if (!fb_buf || fb_w == 0 || fb_h == 0 || fb_stride < fb_w ||
+        (uint64_t)fb_len < (uint64_t)fb_stride * 4U * fb_h) {
+        backing->release();
+        return false;
+    }
+    uint8_t* src = static_cast<uint8_t*>(backing->getBytesNoCopy());
+    uint8_t* dst = static_cast<uint8_t*>(fb_buf->getBytesNoCopy());
+    if (!src || !dst) { backing->release(); return false; }
+    IOAccelBounds local[VGPU_MAX_SURFACE_RECTS];
+    const IOAccelBounds* list = rects;
+    if (nrects == 0 || (nrects == 1 && rects[0].x == bx && rects[0].y == by &&
+        rects[0].w == (SInt16)w && rects[0].h == (SInt16)h)) {
+        local[0].x = bx; local[0].y = by; local[0].w = (SInt16)w; local[0].h = (SInt16)h;
+        list = local; nrects = 1;
+    } else if (nrects > VGPU_MAX_SURFACE_RECTS) {
+        nrects = VGPU_MAX_SURFACE_RECTS;
+    }
+    const int64_t sx_bounds = bx, sy_bounds = by, sw = w, sh = h;
+    for (uint32_t ri = 0; ri < nrects; ri++) {
+        const int64_t rx = list[ri].x, ry = list[ri].y, rw = list[ri].w, rh = list[ri].h;
+        if (rw <= 0 || rh <= 0) continue;
+        int64_t x0 = rx, x1 = rx + rw, y0 = ry, y1 = ry + rh;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > (int64_t)fb_w) x1 = fb_w;
+        if (y1 > (int64_t)fb_h) y1 = fb_h;
+        if (x0 < sx_bounds) x0 = sx_bounds;
+        if (y0 < sy_bounds) y0 = sy_bounds;
+        if (x1 > sx_bounds + sw) x1 = sx_bounds + sw;
+        if (y1 > sy_bounds + sh) y1 = sy_bounds + sh;
+        if (x1 <= x0 || y1 <= y0) continue;   // fully outside / empty (signed 64-bit)
+        const int64_t sx = x0 - sx_bounds, sy = y0 - sy_bounds;
+        const uint32_t copy_w = (uint32_t)(x1 - x0), copy_h = (uint32_t)(y1 - y0);
+        if (sx < 0 || sy < 0 || (uint64_t)sx + copy_w > w || (uint64_t)sy + copy_h > h) continue;
+        const uint64_t src_off = (uint64_t)sy * row_bytes + (uint64_t)sx * 4U;
+        const uint64_t dst_off = (uint64_t)y0 * fb_stride * 4U + (uint64_t)x0 * 4U;
+        const uint64_t row_bytes_u = (uint64_t)row_bytes, fb_row = (uint64_t)fb_stride * 4U;
+        if (src_off + row_bytes_u * (copy_h - 1U) + copy_w * 4U > len) continue;
+        if (dst_off + fb_row * (copy_h - 1U) + copy_w * 4U > fb_len) continue;
+        for (uint32_t row = 0; row < copy_h; row++)
+            __builtin_memcpy(dst + dst_off + row * fb_row, src + src_off + row * row_bytes_u, copy_w * 4U);
+        did = true;
+        NMIFBLOG2(3, "accel-uc: blit rect %u/%u (%lld,%lld,%u,%u) sx=%lld sy=%lld",
+                ri + 1, nrects, (long long)x0, (long long)y0, copy_w, copy_h, (long long)sx, (long long)sy);
+    }
+    backing->release();
+    return did;
 }
 
 OSDefineMetaClassAndStructors(IntelVirtualFBContext, OSObject);
@@ -1797,15 +2048,15 @@ bool CLASS::initWithTask(task_t owningTask, void* securityID,
     return (m_contexts != nullptr);
 }
 
+static void nmintelfbShimModeChanged(IntelVirtualFBAccelShim *shim)
+{
+    if (shim) shim->invalidateExternalSurfaces();
+}
+
 IntelVirtualFBSurface* CLASS::findSurface(IOAccelID id)
 {
     if (!m_shim) return nullptr;
-    OSDictionary* registry = m_shim->getSurfaceRegistry();
-    if (!registry) return nullptr;
-
-    char key[16];
-    snprintf(key, sizeof(key), "%u", (uint32_t)id);
-    return OSDynamicCast(IntelVirtualFBSurface, registry->getObject(key));
+    return m_shim->surfaceLookup(id);   // review 1.2: returns a retained surface
 }
 
 bool CLASS::start(IOService* provider)
@@ -1825,17 +2076,21 @@ bool CLASS::start(IOService* provider)
      * This surface uses the framebuffer's backing directly (external). */
     {
         IntelVirtualFB* fb = m_shim->getFramebuffer();
-        OSDictionary* registry = m_shim->getSurfaceRegistry();
-        if (fb && fb->getVirtualSurface() && registry && !registry->getObject("2147483648")) {
-            IntelVirtualFBSurface* fb_surface = IntelVirtualFBSurface::withID(0x80000000U);
+        if (fb && fb->getVirtualSurface()) {
+            IntelVirtualFBSurface* fb_surface = m_shim->surfaceGetOrCreate(0x80000000U, nullptr);
             if (fb_surface) {
-                fb_surface->m_width = fb->getDisplayWidth();
-                fb_surface->m_height = fb->getDisplayHeight();
-                fb_surface->m_row_bytes = fb->getFBStride() * 4U;
-                fb_surface->setExternalBacking(fb->getVirtualSurface(),
-                                               fb->getVirtualSurfaceSize());
-                registry->setObject("2147483648", fb_surface);
-                fb_surface->release(); /* registry holds reference */
+                fb_surface->lock();
+                if (!fb_surface->m_backing) {
+                    uint32_t fw = 0, fh = 0, fstride = 0;
+                    IOBufferMemoryDescriptor *fbuf = nullptr; IOByteCount flen = 0;
+                    fb->getModeSnapshot(&fw, &fh, &fstride, &fbuf, &flen);
+                    fb_surface->m_width = fw;
+                    fb_surface->m_height = fh;
+                    fb_surface->m_row_bytes = fstride * 4U;
+                    fb_surface->setExternalBacking(fbuf, flen);
+                }
+                fb_surface->unlock();
+                fb_surface->release();   // registry keeps its reference
             }
         }
     }
@@ -1866,6 +2121,9 @@ IOReturn CLASS::clientClose()
     /* Mark terminated FIRST so any in-flight lock/flush returns early.
      * Pattern from AppleIntelTGLIOAccelerator (activeCallCount + isTerminated). */
     m_terminated = true;
+    // review 1.2: drop the client's surfaces (and their memory budget) on close/died.
+    if (m_shim) m_shim->surfaceRemoveOwner(this);
+    m_surface_id = 0;
     if (!isInactive())
         terminate();
     return kIOReturnSuccess;
@@ -2020,16 +2278,18 @@ IOReturn CLASS::externalMethod(uint32_t selector,
             IOAccelID id = m_surface_id;
             IntelVirtualFBSurface* surface = findSurface(id);
             if (surface) {
+                surface->lock();   // review 1.2/6.3: snapshot under surface lock
                 /* Apply framebuffer defaults if no dimensions yet */
                 if (surface->m_width == 0 || surface->m_height == 0) {
+                    uint32_t dw = 1280, dh = 800, fstride = 0;
+                    IOBufferMemoryDescriptor* fbuf = nullptr; IOByteCount flen = 0;
                     IntelVirtualFB* fb = m_shim ? m_shim->getFramebuffer() : nullptr;
-                    uint32_t dw = fb ? fb->getDisplayWidth()  : 1280;
-                    uint32_t dh = fb ? fb->getDisplayHeight() : 800;
+                    if (fb) fb->getModeSnapshot(&dw, &dh, &fstride, &fbuf, &flen);
                     if (dw == 0) dw = 1280;
                     if (dh == 0) dh = 800;
                     surface->m_width = dw;
                     surface->m_height = dh;
-                    surface->m_row_bytes = dw * 4U; /* no alignment — software surfaces */
+                    surface->m_row_bytes = (fstride ? fstride : dw) * 4U;
                 }
                 IOAccelSurfaceInformation* info = (IOAccelSurfaceInformation*)arguments->structureOutput;
                 bzero(info, sizeof(*info));
@@ -2039,11 +2299,13 @@ IOReturn CLASS::externalMethod(uint32_t selector,
                 info->pixelFormat = kIOAccelSurfaceModeColorDepth8888;
 
                 /* Return mapped address if available */
-                info->address[0] = (surface->m_client_map) ? surface->m_client_map->getAddress() : 0;
+                info->address[0] = surface->mappedAddressLocked(m_owning_task);
 
                 NMIFBLOG2(2, "accel-uc: surface %u getState: %ux%u stride=%u addr=0x%llx ext=%d",
                         (uint32_t)id, info->width, info->height, info->rowBytes,
                         (uint64_t)info->address[0], surface->m_external_backing ? 1 : 0);
+                surface->unlock();
+                surface->release();
                 return kIOReturnSuccess;
             }
         }
@@ -2109,76 +2371,77 @@ IOReturn CLASS::externalMethod(uint32_t selector,
          * The surface is implicitly the one owned by this client connection. */
         IOAccelID id = m_surface_id;
         IntelVirtualFBSurface* surface = findSurface(id);
-        if (surface && struct_out >= sizeof(IOAccelSurfaceInformation) && arguments->structureOutput) {
-            IntelVirtualFB* fb = m_shim ? m_shim->getFramebuffer() : nullptr;
+        if (surface) {
+            if (struct_out >= sizeof(IOAccelSurfaceInformation) && arguments->structureOutput) {
+                IntelVirtualFB* fb = m_shim ? m_shim->getFramebuffer() : nullptr;
+                surface->lock();
+                /* If surface has no dimensions yet (locked before set_shape),
+                 * default to framebuffer dimensions. */
+                if (surface->m_width == 0 || surface->m_height == 0) {
+                    uint32_t dw = 1280, dh = 800, fstride = 0;
+                    IOBufferMemoryDescriptor* fbuf = nullptr; IOByteCount flen = 0;
+                    if (fb) fb->getModeSnapshot(&dw, &dh, &fstride, &fbuf, &flen);
+                    if (dw == 0) dw = 1280;
+                    if (dh == 0) dh = 800;
+                    surface->m_width = dw;
+                    surface->m_height = dh;
+                    surface->m_row_bytes = (fstride ? fstride : dw) * 4U;
+                }
+                uint32_t sw = surface->m_width, sh = surface->m_height, sr = surface->m_row_bytes;
+                SInt16 px = surface->m_pos_x, py = surface->m_pos_y;
+                (void)px; (void)py;
+                surface->unlock();
 
-            /* If surface has no dimensions yet (locked before set_shape),
-             * default to framebuffer dimensions. */
-            if (surface->m_width == 0 || surface->m_height == 0) {
-                uint32_t dw = fb ? fb->getDisplayWidth() : 1280;
-                uint32_t dh = fb ? fb->getDisplayHeight() : 800;
-                if (dw == 0) dw = 1280;
-                if (dh == 0) dh = 800;
-                surface->m_width = dw;
-                surface->m_height = dh;
-                surface->m_row_bytes = dw * 4U;
-            }
-
-            IOAccelSurfaceInformation* info = (IOAccelSurfaceInformation*)arguments->structureOutput;
-            bzero(info, sizeof(*info));
+                IOAccelSurfaceInformation* info = (IOAccelSurfaceInformation*)arguments->structureOutput;
+                bzero(info, sizeof(*info));
 
 #ifdef VGPU_ZEROCOPY_FLUSH
-            /* Zero-copy: return a pointer directly into the FB at the surface's
-             * setShape position. WindowServer writes at the FB stride, so pixels
-             * land in the correct scanout location. No blit needed on flush. */
-            if (fb && fb->getVirtualSurface()) {
-                /* Map the FB into this client's task (once) */
-                if (!m_fb_map) {
-                    m_fb_map = fb->getVirtualSurface()->createMappingInTask(
-                        m_owning_task, 0, kIOMapAnywhere | kIOMapDefaultCache);
+                if (fb && fb->getVirtualSurface()) {
+                    if (!m_fb_map) {
+                        m_fb_map = fb->getVirtualSurface()->createMappingInTask(
+                            m_owning_task, 0, kIOMapAnywhere | kIOMapDefaultCache);
+                    }
+                    if (m_fb_map) {
+                        uint32_t fb_stride = fb->getFBStride() * 4;
+                        mach_vm_address_t addr = m_fb_map->getAddress() + (uint32_t)py * fb_stride + (uint32_t)px * 4;
+                        info->address[0] = addr; info->width = sw; info->height = sh; info->rowBytes = fb_stride;
+                        info->pixelFormat = kIOAccelSurfaceModeColorDepth8888;
+                        NMIFBLOG2(2, "accel-uc: surface %u lock ZC (sel=%u): %ux%u stride=%u addr=0x%llx pos=(%d,%d)",
+                                (uint32_t)id, selector, sw, sh, fb_stride, (uint64_t)addr, px, py);
+                        surface->release();
+                        return kIOReturnSuccess;
+                    }
                 }
-                if (m_fb_map) {
-                    uint32_t fb_stride = fb->getFBStride() * 4;
-                    mach_vm_address_t fb_base = m_fb_map->getAddress();
-                    mach_vm_address_t addr = fb_base
-                        + (uint32_t)surface->m_pos_y * fb_stride
-                        + (uint32_t)surface->m_pos_x * 4;
-
-                    info->address[0] = addr;
-                    info->width = surface->m_width;
-                    info->height = surface->m_height;
-                    info->rowBytes = fb_stride;
-                    info->pixelFormat = kIOAccelSurfaceModeColorDepth8888;
-                    NMIFBLOG2(2, "accel-uc: surface %u lock ZC (sel=%u): %ux%u stride=%u addr=0x%llx pos=(%d,%d)",
-                            (uint32_t)id, selector, info->width, info->height,
-                            info->rowBytes, (uint64_t)addr,
-                            surface->m_pos_x, surface->m_pos_y);
-                    return kIOReturnSuccess;
-                }
-            }
-            /* Fall through to private-backing path if FB not available */
 #endif /* VGPU_ZEROCOPY_FLUSH */
 
-            /* Private backing: allocate a surface-sized buffer, blit to FB on flush. */
-            if (!surface->ensureBacking(m_shim)) {
-                NMIFBLOG2(1, "accel-uc: surface %u lock failed — ensureBacking failed", (uint32_t)id);
-                return kIOReturnNoMemory;
+                /* Private backing: allocate a surface-sized buffer, blit to FB on flush. */
+                if (!surface->ensureBacking(m_shim)) {
+                    NMIFBLOG2(1, "accel-uc: surface %u lock failed — ensureBacking failed", (uint32_t)id);
+                    surface->release();
+                    return kIOReturnNoMemory;
+                }
+                mach_vm_address_t addr = surface->mapInTask(m_owning_task);
+                if (!addr) {
+                    NMIFBLOG2(1, "accel-uc: surface %u lock failed — mapInTask failed", (uint32_t)id);
+                    surface->release();
+                    return kIOReturnNoMemory;
+                }
+                surface->lock();
+                sw = surface->m_width; sh = surface->m_height; sr = surface->m_row_bytes;
+                const bool ext = surface->m_external_backing;
+                surface->unlock();
+                info->address[0] = addr;
+                info->width = sw;
+                info->height = sh;
+                info->rowBytes = sr;
+                info->pixelFormat = kIOAccelSurfaceModeColorDepth8888;
+                NMIFBLOG2(2, "accel-uc: surface %u lock (sel=%u): %ux%u stride=%u addr=0x%llx ext=%d",
+                        (uint32_t)id, selector, info->width, info->height,
+                        info->rowBytes, (uint64_t)addr, ext ? 1 : 0);
+                surface->release();
+                return kIOReturnSuccess;
             }
-            mach_vm_address_t addr = surface->mapInTask(m_owning_task);
-            if (!addr) {
-                NMIFBLOG2(1, "accel-uc: surface %u lock failed — mapInTask failed", (uint32_t)id);
-                return kIOReturnNoMemory;
-            }
-
-            info->address[0] = addr;
-            info->width = surface->m_width;
-            info->height = surface->m_height;
-            info->rowBytes = surface->m_row_bytes;
-            info->pixelFormat = kIOAccelSurfaceModeColorDepth8888;
-            NMIFBLOG2(2, "accel-uc: surface %u lock (sel=%u): %ux%u stride=%u addr=0x%llx ext=%d",
-                    (uint32_t)id, selector, info->width, info->height,
-                    info->rowBytes, (uint64_t)addr, surface->m_external_backing ? 1 : 0);
-            return kIOReturnSuccess;
+            surface->release();
         }
         /* No surface or no output buffer — still return success for stubs */
         return kIOReturnSuccess;
@@ -2261,149 +2524,16 @@ IOReturn CLASS::externalMethod(uint32_t selector,
 
         if (id == 0x80000000U) {
             IntelVirtualFB* fb = m_shim ? m_shim->getFramebuffer() : nullptr;
-            
-            if (fb && fb->getVirtualSurface()) {
-                uint32_t fb_stride = fb->getFBStride() * 4;
-                uint32_t fb_w = fb->getDisplayWidth();
-                uint32_t fb_h = fb->getDisplayHeight();
-
+            bool did_blit = false;
+            if (fb) {
                 IntelVirtualFBSurface* surface = findSurface(m_surface_id);
-
-#ifdef VGPU_ZEROCOPY_FLUSH
-                /* Zero-copy: WindowServer already wrote into the FB at the
-                 * correct position (via the offset address from lock).
-                 * Just transfer the visible rect regions to the host. */
-                if (surface && surface->m_width > 1 && surface->m_height > 1) {
-                    uint32_t nr = surface->m_num_rects;
-                    IOAccelBounds rects_buf[1];
-                    IOAccelBounds* rects;
-                    if (nr == 0) {
-                        rects_buf[0].x = surface->m_pos_x;
-                        rects_buf[0].y = surface->m_pos_y;
-                        rects_buf[0].w = (SInt16)surface->m_width;
-                        rects_buf[0].h = (SInt16)surface->m_height;
-                        rects = rects_buf;
-                        nr = 1;
-                    } else {
-                        rects = surface->m_rects;
-                    }
-
-                    /* Transfer each visible rect individually to the host.
-                     * Per-rect transfer avoids sending unchanged pixels
-                     * in the gaps between rects. */
-                    for (uint32_t ri = 0; ri < nr; ri++) {
-                        /* rect is in device (display) coords */
-                        uint32_t rx = (rects[ri].x >= 0) ? (uint32_t)rects[ri].x : 0;
-                        uint32_t ry = (rects[ri].y >= 0) ? (uint32_t)rects[ri].y : 0;
-                        uint32_t rw = (uint32_t)rects[ri].w;
-                        uint32_t rh = (uint32_t)rects[ri].h;
-
-                        /* Clip to FB bounds */
-                        if (rx + rw > fb_w) rw = fb_w - rx;
-                        if (ry + rh > fb_h) rh = fb_h - ry;
-                        if (rw == 0 || rh == 0) continue;
-
-                        /* Transfer this rect to host */
-                        /* vf185: no host transfer - guest RAM surface is scanned out in place */
-                        (void)0; /* vf185: no host flush needed */
-
-                        NMIFBLOG2(3, "accel-uc: ZC xfer rect %u/%u (%u,%u,%u,%u)",
-                                ri + 1, nr, rx, ry, rw, rh);
-                    }
+                if (surface) {
+                    // review 1.1/6.3: validated signed-intersection blit inside flushTo
+                    did_blit = surface->flushTo(fb);
+                    surface->release();
                 }
-#else /* !VGPU_ZEROCOPY_FLUSH */
-                /* Blit path: copy visible rects from surface backing to FB,
-                 * then transfer the bounding box to host. */
-                uint32_t tx = 0, ty = 0, tw = fb_w, th = fb_h;
-                bool did_blit = false;
-
-                if (surface && surface->m_backing && !surface->m_external_backing &&
-                    surface->m_width > 1 && surface->m_height > 1) {
-
-                    uint8_t* src = (uint8_t*)surface->m_backing->getBytesNoCopy();
-                    uint8_t* dst = (uint8_t*)fb->getVirtualSurface()->getBytesNoCopy();
-                    uint32_t src_stride = surface->m_row_bytes;
-                    int32_t bounds_x = surface->m_pos_x;
-                    int32_t bounds_y = surface->m_pos_y;
-
-                    /* Build the list of rects to blit. Per IOAccelSurfaceConnect.h:
-                     * "only the region described by these rectangles is copied to
-                     * the frame buffer during a flush operation." */
-                    uint32_t nr = surface->m_num_rects;
-                    IOAccelBounds rects_buf[8];
-                    IOAccelBounds* rects;
-                    if (nr == 0 || (nr == 1 &&
-                        surface->m_rects[0].x == bounds_x &&
-                        surface->m_rects[0].y == bounds_y &&
-                        (uint32_t)surface->m_rects[0].w == surface->m_width &&
-                        (uint32_t)surface->m_rects[0].h == surface->m_height)) {
-                        rects_buf[0].x = bounds_x;
-                        rects_buf[0].y = bounds_y;
-                        rects_buf[0].w = (SInt16)surface->m_width;
-                        rects_buf[0].h = (SInt16)surface->m_height;
-                        rects = rects_buf;
-                        nr = 1;
-                    } else {
-                        rects = surface->m_rects;
-                    }
-
-                    /* Blit each visible rect from surface backing to FB,
-                     * then transfer that rect to the host immediately.
-                     * Per-rect transfer avoids sending unchanged pixels
-                     * in the gaps between rects. */
-                    for (uint32_t ri = 0; ri < nr; ri++) {
-                        /* rect is in device (display) coords */
-                        int32_t rx = rects[ri].x;
-                        int32_t ry = rects[ri].y;
-                        uint32_t rw = (uint32_t)rects[ri].w;
-                        uint32_t rh = (uint32_t)rects[ri].h;
-
-                        /* Source offset within the surface backing */
-                        int32_t sx = rx - bounds_x;
-                        int32_t sy = ry - bounds_y;
-                        if (sx < 0 || sy < 0) continue;
-
-                        /* Clip to FB bounds */
-                        if (rx < 0) { rw += rx; sx -= rx; rx = 0; }
-                        if (ry < 0) { rh += ry; sy -= ry; ry = 0; }
-                        if ((uint32_t)rx + rw > fb_w) rw = fb_w - (uint32_t)rx;
-                        if ((uint32_t)ry + rh > fb_h) rh = fb_h - (uint32_t)ry;
-                        if (rw == 0 || rh == 0) continue;
-
-                        /* Clip to surface bounds */
-                        if ((uint32_t)sx + rw > surface->m_width) rw = surface->m_width - (uint32_t)sx;
-                        if ((uint32_t)sy + rh > surface->m_height) rh = surface->m_height - (uint32_t)sy;
-                        if (rw == 0 || rh == 0) continue;
-
-                        /* Row-by-row copy: different src/dst strides */
-                        uint32_t copy_bytes = rw * 4;
-                        for (uint32_t row = 0; row < rh; row++) {
-                            __builtin_memcpy(
-                                dst + ((uint32_t)ry + row) * fb_stride + (uint32_t)rx * 4,
-                                src + ((uint32_t)sy + row) * src_stride + (uint32_t)sx * 4,
-                                copy_bytes);
-                        }
-
-                        /* Transfer this rect to host immediately */
-                        /* vf185: no host transfer - guest RAM surface is scanned out in place */
-                        (void)0; /* vf185: no host flush needed */
-                        did_blit = true;
-
-                        NMIFBLOG2(3, "accel-uc: blit+xfer rect %u/%u (%d,%d,%u,%u)",
-                                ri + 1, nr, rx, ry, rw, rh);
-                    }
-                }
-#endif /* VGPU_ZEROCOPY_FLUSH */
-                /* <wtl> capture flip counter: bump once per present flush that
-                 * actually landed pixels (blit) or unconditionally (zerocopy,
-                 * where WS wrote the FB directly). Thin path bumps at its exit.
-                 * Sunshine's type-5 client reads this for duplicate suppression;
-                 * previously only the thin path bumped, so it stayed 0 in Metal. </wtl> */
-#ifdef VGPU_ZEROCOPY_FLUSH
-                fb->noteFlip();
-#else
+                // capture flip counter: bump once per present flush that landed pixels
                 if (did_blit) fb->noteFlip();
-#endif
             }
         } else {
             NMIFBLOG2(3, "accel-uc: flush surface %u (software-only, no-op)", (uint32_t)id);
@@ -2533,115 +2663,79 @@ IOReturn CLASS::externalMethod(uint32_t selector,
     }
 
     if (m_type == 0 && selector == 7) {
-        /* kIOAccelSurfaceSetIDMode: scalar_in[0]=ID, scalar_in[1]=mode
-         * This associates a surface ID with this client connection. */
+        /* kIOAccelSurfaceSetIDMode: scalar_in[0]=ID, scalar_in[1]=mode */
         if (scalar_in >= 2 && m_shim) {
             IOAccelID id = (IOAccelID)arguments->scalarInput[0];
             UInt32 mode = (UInt32)arguments->scalarInput[1];
-
-            /* Track which surface this client owns */
-            m_surface_id = id;
-
-            IntelVirtualFBSurface* surface = findSurface(id);
-            if (!surface) {
-                surface = IntelVirtualFBSurface::withID(id);
-                if (surface) {
-                    char key[16];
-                    snprintf(key, sizeof(key), "%u", (uint32_t)id);
-                    OSDictionary* registry = m_shim->getSurfaceRegistry();
-                    if (registry) {
-                        registry->setObject(key, surface);
-                        NMIFBLOG2(2, "accel-uc: created surface %u", (uint32_t)id);
-                    }
-                    surface->release(); /* registry holds reference */
-                }
-            }
+            // review 1.2: get-or-create with ownership; refuses another client's surface
+            IntelVirtualFBSurface* surface = m_shim->surfaceGetOrCreate(id, this);
             if (surface) {
+                surface->lock();
                 surface->m_mode = mode;
+                surface->unlock();
+                m_surface_id = id;
+                surface->release();
                 NMIFBLOG2(4, "accel-uc: surface %u mode set to 0x%x", (uint32_t)id, mode);
                 return kIOReturnSuccess;
             }
+            NMIFBLOG2(1, "accel-uc: surface %u belongs to another client", (uint32_t)id);
+            return kIOReturnNotPermitted;
         }
         NMIFBLOG2(1, "accel-uc: kIOAccelSurfaceSetIDMode failed (invalid arguments or shim missing)");
         return kIOReturnBadArgument;
     }
 
     if (m_type == 0 && selector == 17) {
-        /* kIOAccelSurfaceSetShapeBackingAndLength (from IOAccelSurfaceControl.c):
-         * scalar_in[0] = options
-         * scalar_in[1] = framebufferIndex
-         * scalar_in[2] = backing_pointer (user-space address)
-         * scalar_in[3] = rowbytes
-         * scalar_in[4] = backingLength
-         * struct_in    = IOAccelDeviceRegion (clipping region with bounds)
-         *
-         * The surface is implicitly the one owned by this client connection. */
+        /* kIOAccelSurfaceSetShapeBackingAndLength: scalar_in[3]=rowbytes, struct_in=IOAccelDeviceRegion */
         uint32_t rowbytes = (scalar_in >= 4) ? (uint32_t)arguments->scalarInput[3] : 0;
-
-        /* Extract dimensions from the IOAccelDeviceRegion struct input.
-         * Region layout: uint32_t num_rects, IOAccelBounds bounds (4x SInt16),
-         * followed by num_rects × IOAccelBounds rects. */
-        uint32_t rw = 0, rh = 0;
+        int32_t bw = 0, bh = 0;
         if (struct_in >= sizeof(IOAccelDeviceRegion) && arguments->structureInput) {
             IOAccelDeviceRegion const* rgn = (IOAccelDeviceRegion const*)arguments->structureInput;
-
-            /* Log raw region bytes for diagnostics */
             NMIFBLOG2(3, "accel-uc: sel17 region raw: num_rects=%u bounds=(%d,%d,%d,%d) struct_size=%lu",
                     rgn->num_rects, rgn->bounds.x, rgn->bounds.y,
                     rgn->bounds.w, rgn->bounds.h, (unsigned long)struct_in);
-
-            rw = (uint32_t)rgn->bounds.w;
-            rh = (uint32_t)rgn->bounds.h;
+            bw = rgn->bounds.w;
+            bh = rgn->bounds.h;
         }
-
+        // review 1.1: signed bounds; reject non-positive geometry and short stride
+        if (bw <= 0 || bh <= 0) return kIOReturnBadArgument;
+        uint32_t rw = (uint32_t)bw, rh = (uint32_t)bh;
         IOAccelID id = m_surface_id;
-        IntelVirtualFBSurface* surface = findSurface(id);
-        if (!surface && m_shim && id) {
-            surface = IntelVirtualFBSurface::withID(id);
-            if (surface) {
-                char key[16];
-                snprintf(key, sizeof(key), "%u", (uint32_t)id);
-                OSDictionary* registry = m_shim->getSurfaceRegistry();
-                if (registry) {
-                    registry->setObject(key, surface);
-                    NMIFBLOG2(2, "accel-uc: created surface %u (via setShapeBacking)", (uint32_t)id);
-                }
-                surface->release();
-            }
-            surface = findSurface(id);
-        }
+        if (!m_shim || !id) return kIOReturnBadArgument;
+        IntelVirtualFBSurface* surface = m_shim->surfaceGetOrCreate(id, this);
+        if (!surface) return kIOReturnNotPermitted;
 
         /* Clamp to max supported dimensions (our mode list max is 3840x2160) */
         uint32_t max_w = 3840, max_h = 2160;
-        IntelVirtualFB* fb = m_shim ? m_shim->getFramebuffer() : nullptr;
-
+        IntelVirtualFB* fb = m_shim->getFramebuffer();
+        uint32_t dw = 0, dh = 0, dstride = 0;
+        IOBufferMemoryDescriptor *fbuf = nullptr; IOByteCount flen = 0;
         if (fb) {
-            uint32_t dw = fb->getDisplayWidth();
-            uint32_t dh = fb->getDisplayHeight();
+            fb->getModeSnapshot(&dw, &dh, &dstride, &fbuf, &flen);
             if (dw > max_w) max_w = dw;
             if (dh > max_h) max_h = dh;
         }
-
-        if (surface && rw > 0 && rh > 0) {
-            if (rw > max_w) rw = max_w;
-            if (rh > max_h) rh = max_h;
-
-            surface->m_width = rw;
-            surface->m_height = rh;
-
-            if (id == 0x80000000U && fb) {
-                /* Force global FB surface to match hardware layout exactly */
-                surface->m_row_bytes = fb->getFBStride() * 4U;
-            } else {
-                surface->m_row_bytes = rowbytes ? rowbytes :
-                    rw * 4U; /* no alignment — software surfaces, WindowServer expects pixel-tight stride */
+        if (rw > max_w) rw = max_w;
+        if (rh > max_h) rh = max_h;
+        uint32_t stride = rw * 4U;
+        if (id == 0x80000000U && fb) {
+            stride = dstride * 4U;
+        } else if (rowbytes) {
+            // review 1.1: require rowbytes >= width*4 and a sane upper bound
+            if (rowbytes < stride || rowbytes > max_w * 4U) {
+                surface->release();
+                return kIOReturnBadArgument;
             }
-
-            /* Defer allocation to lock time — avoids wasting memory on scratch
-             * surfaces that WindowServer immediately resizes. */
-            NMIFBLOG2(3, "accel-uc: surface %u setShapeBacking: %ux%u stride=%u",
-                    (uint32_t)id, rw, rh, surface->m_row_bytes);
+            stride = rowbytes;
         }
+        surface->lock();
+        surface->m_width = rw;
+        surface->m_height = rh;
+        surface->m_row_bytes = stride;
+        surface->unlock();
+        NMIFBLOG2(3, "accel-uc: surface %u setShapeBacking: %ux%u stride=%u",
+                (uint32_t)id, rw, rh, stride);
+        surface->release();
         return kIOReturnSuccess;
     }
 
@@ -2684,49 +2778,32 @@ IOReturn CLASS::externalMethod(uint32_t selector,
 #endif /* VGPU_THIN_SURFACE */
 
     if (m_type == 0 && selector == 9) {
-        /* kIOAccelSurfaceSetShape (IOAccelSurfaceConnect.h):
-         * scalar_in[0] = options (eIOAccelSurfaceShapeBits)
-         * scalar_in[1] = framebufferIndex
-         * struct_in    = IOAccelDeviceRegion:
-         *   bounds = unclipped surface rectangle in device coords (position + size)
-         *   rect[] = visible rectangles for flush clipping
-         *
-         * Always update position and dimensions. The backing is resized
-         * lazily on the next lock if needed. On flush, the surface content
-         * is blitted to the FB at (pos_x, pos_y). */
+        /* kIOAccelSurfaceSetShape (IOAccelSurfaceConnect.h): bounds position+size and visible rects. */
         IOAccelID id = m_surface_id;
-        if (struct_in >= sizeof(IOAccelDeviceRegion) && id) {
-            IntelVirtualFBSurface* surface = findSurface(id);
+        if (struct_in >= sizeof(IOAccelDeviceRegion) && id && m_shim) {
             IOAccelDeviceRegion const* rgn = (IOAccelDeviceRegion const*)arguments->structureInput;
-            uint32_t rw = (uint32_t)rgn->bounds.w;
-            uint32_t rh = (uint32_t)rgn->bounds.h;
+            int32_t bw = rgn->bounds.w, bh = rgn->bounds.h;
+            // review 1.1: signed geometry; reject empty/negative bounds instead of wrapping to uint32
+            if (bw <= 0 || bh <= 0) return kIOReturnBadArgument;
+            uint32_t rw = (uint32_t)bw, rh = (uint32_t)bh;
 
             NMIFBLOG2(2, "accel-uc: surface %u setShape: pos=(%d,%d) size=%ux%u nrects=%u opts=0x%x",
                     (uint32_t)id, rgn->bounds.x, rgn->bounds.y, rw, rh,
                     rgn->num_rects, (scalar_in >= 1) ? (uint32_t)arguments->scalarInput[0] : 0);
 
+            IntelVirtualFBSurface* surface = m_shim->surfaceGetOrCreate(id, this);
             if (surface) {
-                /* Clamp to max supported dimensions */
-                uint32_t max_w = 3840, max_h = 2160;
-                IntelVirtualFB* fb = m_shim ? m_shim->getFramebuffer() : nullptr;
+                uint32_t max_w = 3840, max_h = 2160, dstride = 0;
+                IOBufferMemoryDescriptor *fbuf = nullptr; IOByteCount flen = 0;
+                IntelVirtualFB* fb = m_shim->getFramebuffer();
                 if (fb) {
-                    uint32_t dw = fb->getDisplayWidth();
-                    uint32_t dh = fb->getDisplayHeight();
-                    if (dw > max_w) max_w = dw;
-                    if (dh > max_h) max_h = dh;
+                    fb->getModeSnapshot(&max_w, &max_h, &dstride, &fbuf, &flen);
+                    if (max_w < 3840) max_w = 3840;
+                    if (max_h < 2160) max_h = 2160;
                 }
                 if (rw > max_w) rw = max_w;
                 if (rh > max_h) rh = max_h;
 
-                surface->m_pos_x = rgn->bounds.x;
-                surface->m_pos_y = rgn->bounds.y;
-                surface->m_width = rw;
-                surface->m_height = rh;
-                surface->m_row_bytes = rw * 4U; /* no alignment — software surfaces */
-
-                /* Store visible rects for flush clipping.
-                 * Only the rect[] regions have valid data in the surface;
-                 * the rest of bounds may contain stale backing data. */
                 uint32_t nr = rgn->num_rects;
                 size_t rects_avail = (struct_in - sizeof(IOAccelDeviceRegion)) / sizeof(IOAccelBounds);
                 if (nr > rects_avail) nr = (uint32_t)rects_avail;
@@ -2735,9 +2812,16 @@ IOReturn CLASS::externalMethod(uint32_t selector,
                             (uint32_t)id, nr, VGPU_MAX_SURFACE_RECTS);
                     nr = VGPU_MAX_SURFACE_RECTS;
                 }
+                surface->lock();
+                surface->m_pos_x = rgn->bounds.x;
+                surface->m_pos_y = rgn->bounds.y;
+                surface->m_width = rw;
+                surface->m_height = rh;
+                surface->m_row_bytes = (id == 0x80000000U && fb && dstride) ? dstride * 4U : rw * 4U;
                 surface->m_num_rects = nr;
-                for (uint32_t i = 0; i < nr; i++)
-                    surface->m_rects[i] = rgn->rect[i];
+                if (nr) memcpy(surface->m_rects, rgn->rect, nr * sizeof(IOAccelBounds));
+                surface->unlock();
+                surface->release();
             }
         }
         return kIOReturnSuccess;
@@ -2761,15 +2845,10 @@ IOReturn CLASS::extCreate(IOOptionBits options, IOAccelID requestedID, IOAccelID
     /* Allocate a surface for this client if we don't have one yet */
     if (!m_surface_id && m_shim) {
         IOAccelID new_id = (IOAccelID)OSIncrementAtomic(&s_next_surface_id);
-        IntelVirtualFBSurface* surface = IntelVirtualFBSurface::withID(new_id);
+        IntelVirtualFBSurface* surface = m_shim->surfaceGetOrCreate(new_id, this);
         if (surface) {
-            char key[16];
-            snprintf(key, sizeof(key), "%u", (uint32_t)new_id);
-            OSDictionary* registry = m_shim->getSurfaceRegistry();
-            if (registry)
-                registry->setObject(key, surface);
-            surface->release(); /* registry holds reference */
             m_surface_id = new_id;
+            surface->release();   // registry holds its reference
             NMIFBLOG2(2, "accel-uc: extCreate allocated surface %u", (uint32_t)new_id);
         }
     }
@@ -2786,16 +2865,15 @@ IOReturn CLASS::extDestroy(IOOptionBits options, IOAccelID id)
             (uint32_t)options, (uint32_t)id);
 
     if (m_shim) {
-        if (id == m_surface_id)
-            m_surface_id = 0;
-
-        m_shim->releaseFBBacking(id);
-
-        OSDictionary* registry = m_shim->getSurfaceRegistry();
-        if (registry) {
-            char key[16];
-            snprintf(key, sizeof(key), "%u", (uint32_t)id);
-            registry->removeObject(key);
+        // review 1.2: only the owner may destroy a surface; check under the registry lock
+        bool denied = false;
+        IntelVirtualFBSurface* surface = m_shim->surfaceTakeOwned(id, this, &denied);
+        if (surface) {
+            if (id == m_surface_id) m_surface_id = 0;
+            m_shim->releaseFBBacking(id);
+            surface->release();   // registry removed; free when last ref goes
+        } else if (denied) {
+            return kIOReturnNotPermitted;
         }
     }
     return kIOReturnSuccess;
