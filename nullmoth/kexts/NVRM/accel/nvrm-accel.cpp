@@ -1173,44 +1173,57 @@ public:
         return ret;
     }
 #ifdef NMX_XEGFX
-    IOMemoryMap *fBootFBMap = nullptr;
-    IOPhysicalAddress fBootFBPhys = 0;
-    // asked on every copied frame: filled once, then served from here. Each ask used to call into IONDRV outside its
-    // gate ("_doStatus not gated"); the desktop ran two hours on the Intel GPU and then one CPU stopped answering
-    // right after such a call (N-258, panic 00:17). The boot mode never changes under us.
-    struct NVRMVramRequest fBootDesc = {};
-    bool fBootDescOK = false;
-    IOReturn describeBootFramebuffer(IOFramebuffer *ifb, struct NVRMVramRequest *r) {
-        if (fBootDescOK) {
-            r->kva = fBootDesc.kva; r->phys = fBootDesc.phys; r->width = fBootDesc.width; r->height = fBootDesc.height;
-            r->pitch = fBootDesc.pitch; r->actualSize = fBootDesc.actualSize; r->size = fBootDesc.size;
-            return kIOReturnSuccess;
-        }
+    IOMemoryMap *fBootFBMap = nullptr;   // only for a boot framebuffer that publishes no existing mapping
+    // IntelVirtualFB changes modes (11 of them) and already owns a cached CPU mapping (fSurfMap, handed
+    // through NVRM_VRAM_FN_SCANOUT): do not cache geometry here, refuse a non-contiguous aperture, and
+    // reuse the framebuffer's mapping when given (existingKva) instead of creating a second, WC one
+    // (review 6.2: stale mode/pitch after a mode change, bogus phys over a non-contiguous fallback,
+    // mixed cache types on the same pages).
+    IOReturn describeBootFramebuffer(IOFramebuffer *ifb, struct NVRMVramRequest *r, void *existingKva = nullptr) {
         IODisplayModeID mode = 0; IOIndex depth = 0; IOPixelInformation pi = {};
         if (ifb->getCurrentDisplayMode(&mode, &depth) != kIOReturnSuccess ||
             ifb->getPixelInformation(mode, depth, kIOFBSystemAperture, &pi) != kIOReturnSuccess) {
             ALOG("boot framebuffer %s: no current mode / pixel information", ifb->getName());
             return kIOReturnNotReady;
         }
-        if (!fBootFBMap) {
-            IODeviceMemory *mem = ifb->getApertureRange(kIOFBSystemAperture);
-            if (!mem) { ALOG("boot framebuffer %s: no system aperture", ifb->getName()); return kIOReturnNoMemory; }
-            fBootFBPhys = mem->getPhysicalAddress();
-            fBootFBMap = mem->map(kIOMapWriteCombineCache);
-            mem->release();
-            if (!fBootFBMap) { ALOG("boot framebuffer %s: aperture map failed", ifb->getName()); return kIOReturnNoMemory; }
+        IODeviceMemory *mem = ifb->getApertureRange(kIOFBSystemAperture);
+        if (!mem) {
+            ALOG("boot framebuffer %s: no contiguous system aperture (fallback buffer or unavailable)", ifb->getName());
+            return kIOReturnNoMemory;
         }
-        r->kva = (void *)fBootFBMap->getVirtualAddress();
+        const IOPhysicalAddress phys = mem->getPhysicalAddress();
+        const IOByteCount len = mem->getLength();
+        if (!phys || !len) {
+            mem->release();
+            ALOG("boot framebuffer %s: empty system aperture", ifb->getName());
+            return kIOReturnNoMemory;
+        }
+        void *kva = existingKva;
+        if (!kva) {
+            if (!fBootFBMap) fBootFBMap = mem->map(kIOMapDefaultCache);   // cached, same type as the framebuffer's own map
+            if (!fBootFBMap) {
+                mem->release();
+                ALOG("boot framebuffer %s: aperture map failed", ifb->getName());
+                return kIOReturnNoMemory;
+            }
+            kva = (void *)fBootFBMap->getVirtualAddress();
+        }
+        mem->release();
+        const IOByteCount frame = (IOByteCount)pi.bytesPerRow * pi.activeHeight;
+        if (!kva || !pi.bytesPerRow || !pi.activeHeight || !pi.activeWidth || frame > len) {
+            ALOG("boot framebuffer %s: current mode %ux%u pitch %u does not fit the %llu-byte aperture",
+                 ifb->getName(), pi.activeWidth, pi.activeHeight, pi.bytesPerRow, (unsigned long long)len);
+            return kIOReturnNoMemory;
+        }
+        r->kva = kva;
         // the aperture's real address: the family wants a scanout resource on the pipe before it marks it active and
         // sends transactions (N-253: phys 0 = CPU-only, no resource, pipe never active, no frames)
-        r->phys = fBootFBPhys;
+        r->phys = phys;
         r->width = pi.activeWidth; r->height = pi.activeHeight; r->pitch = pi.bytesPerRow;
-        r->actualSize = fBootFBMap->getLength(); r->size = r->actualSize;
-        ALOG("boot framebuffer %s: %u x %u pitch %u, %llu bytes at %p (CPU copy target)", ifb->getName(), r->width,
-             r->height, r->pitch, (unsigned long long)r->actualSize, r->kva);
-        fBootDesc.kva = r->kva; fBootDesc.phys = r->phys; fBootDesc.width = r->width; fBootDesc.height = r->height;
-        fBootDesc.pitch = r->pitch; fBootDesc.actualSize = r->actualSize; fBootDesc.size = r->size;
-        fBootDescOK = r->kva && r->pitch && r->height;
+        r->actualSize = len; r->size = len;
+        ALOG("boot framebuffer %s: %u x %u pitch %u in %llu-byte contiguous aperture at 0x%llx, kva %p (%s mapping)",
+             ifb->getName(), r->width, r->height, r->pitch, (unsigned long long)r->actualSize, (unsigned long long)r->phys,
+             r->kva, existingKva ? "existing" : "cached");
         return kIOReturnSuccess;
     }
 #endif
@@ -1847,7 +1860,7 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
         for (unsigned i = 0; i < sizeof boot; i++) ((volatile unsigned char *)&boot)[i] = 0;
         boot.version = NVRM_VRAM_ABI_VERSION;
         IOFramebuffer *ifb = OSDynamicCast(IOFramebuffer, fb);
-        if (!ifb || a->describeBootFramebuffer(ifb, &boot) != kIOReturnSuccess || !boot.phys || !boot.actualSize) {
+        if (!ifb || a->describeBootFramebuffer(ifb, &boot, r.kva) != kIOReturnSuccess || !boot.phys || !boot.actualSize) {
             ALOG("NVDisplayPipe::initFramebufferResource(head %u, index %u): CPU-only panel but no aperture "
                  "scanout description -- returning NULL", head, index);
             return nullptr;

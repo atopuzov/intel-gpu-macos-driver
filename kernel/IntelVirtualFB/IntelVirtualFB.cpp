@@ -834,13 +834,12 @@ void IntelVirtualFB::stop(IOService *provider)
 IODeviceMemory *IntelVirtualFB::getApertureRange(IOPixelAperture aperture)
 {
 #ifdef NMINTELFB_VIRTUAL
-    /* vf192 (review #2): both apertures describe the same live buffer.
-     * Never hand back a physical range that a caller can mistake for a VA,
-     * and never return NULL for the VRAM aperture. */
-    if (!fVBuf) return nullptr;
+    /* Both apertures describe the same live buffer as a real contiguous physical range (6.4): an
+     * IODeviceMemory, not an IOBufferMemoryDescriptor* cast to one. The plain-buffer fallback in
+     * start() is not physically contiguous, so it has no single aperture range and is refused. */
+    if (!fVBuf || !fContiguous || !fApertureBase) return nullptr;
     if (aperture != kIOFBSystemAperture && aperture != 1) return nullptr; /* 1 = kIOFBVRAMAperture (internal, no public constant) */
-    fVBuf->retain();
-    return (IODeviceMemory *)fVBuf;
+    return IODeviceMemory::withRange(fApertureBase, (IOPhysicalLength)fVBuf->getLength());
 #else
     if (aperture != kIOFBSystemAperture) return nullptr;
     return IODeviceMemory::withRange(fApertureBase + fSurf, (IOPhysicalLength)fRowBytes * fHeight);
