@@ -138,6 +138,10 @@ static void idFree(uint64_t *bits, uint32_t id) { bits[id / 64] &= ~(1ull << (id
 
 // guc_ids per GuC: 0-15 stay for the bring-up steps' test contexts. Slots: an exec queue's 32 KB LRC window in the GGTT
 // (lrcPoolG) and its seqno qword (seqnoG) share one index. ASIDs: 1 is step 9's, kernel VMs use 0xffff0 and up.
+// Xe2 has 32 KB LRC slots (4096 in the 128 MB pool); Xe_LPG needs 128 KB (1024). The VF here is Xe_LPG, the
+// B580 PF Xe2, so the slot count is a platform property, not a global cap.
+static inline uint32_t slotLimit() { return gXePlat ? xeSlotLimit(gXePlat->graphicsVerx100) : kSlotsVf; }
+static inline uint32_t lrcSlotBytes() { return gXePlat ? xeLrcSlotBytes(gXePlat->graphicsVerx100) : kLrcSlotBytesXelpg; }
 static constexpr uint32_t kMaxGucIds = 4096, kGucIdFirst = 16, kAsidFirst = 2, kAsidEnd = 65536;
 static uint64_t gGucIdBits[2][kMaxGucIds / 64], gSlotBits[kSlots / 64], gAsidBits[kAsidEnd / 64];
 static uint32_t gAsidNext = kAsidFirst;
@@ -2016,7 +2020,8 @@ int gRcYield = 1;
 // 0x8000). Primary GuC only.
 static constexpr uint32_t kOptInKlvOff = 0x7000;
 void IntelXe::gucOptInFeatures() {
-	if (miscMem && xeGucSubmitVersion() >= (1u << 16 | 7u << 8)) {
+	const uint32_t gucVer = gIsVf ? (vfGucVersion & 0xffffffu) : xeGucSubmitVersion();
+	if (miscMem && gucVer >= (1u << 16 | 7u << 8)) {
 		auto *klv = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(miscMem->getBytesNoCopy()) + kOptInKlvOff);
 		klv[0] = 0x4001u << 16;   // PREP_GUC_KLV_TAG(OPT_IN_FEATURE_EXT_CAT_ERR_TYPE): key 31:16, length 0
 		flushRange(const_cast<uint32_t *>(klv), 4);
@@ -2128,7 +2133,14 @@ int IntelXe::bringUp() {
 	if (up) return 0;
 	// A VF never runs the PF bring-up: its GuC is the PF's (preloaded), it has no VRAM of its own and no
 	// forcewake. The VF path is driven from debug.intelxe.vf_relay (xe_vf.cpp) until it owns a start path.
-	if (gIsVf) return vfDeviceInit();
+	if (gIsVf) {
+		// The VF bring-up is gated by the intelxe_vf_relay boot-arg: never start it from a client ioctl without it.
+		if (!vfLiveEnabled()) {
+			say("VF bring-up refused: intelxe_vf_relay boot-arg absent\n");
+			return EPERM;
+		}
+		return vfDeviceInit();
+	}
 	// lnl: everything below places objects in VRAM through BAR2 (BOs, page tables, LRCs, the UM queues, the display's
 	// buffers). BAR2 is VRAM only on a discrete part; on an integrated one from 12.70 it is the LMEMBAR (GSM, then the
 	// stolen DSM), and the integrated memory path does not exist yet (docs/design/DESIGN-lunar-lake.md). start refuses
@@ -2168,7 +2180,7 @@ int IntelXe::bringUp() {
 	IOLockUnlock(gResLock);
 	if (!vramOk) return ENOMEM;
 	if (scratchInit()) return ENOMEM;
-	if (!gSeqnoMem) gSeqnoMem = alloc(kSlots * kSlotBytes, false);
+	if (!gSeqnoMem) gSeqnoMem = alloc(slotLimit() * kSlotBytes, false);
 	if (!gSeqnoMem || ggttMap(gSeqnoMem, seqnoG)) return ENOMEM;
 	say("up: DSS 0x%x/0x%x EU 0x%llx L3 0x%llx refclk %u, %llu MB RAM\n", gGeomDss, gCompDss,
 		(unsigned long long)gEuMask, (unsigned long long)gL3Mask, gRefClock, gSysTotal >> 20);
@@ -2191,6 +2203,11 @@ int IntelXe::bringUp() {
 // window with relayed PTE writes. The submission side (engines, contexts, GuC scheduling) still assumes PF-only
 // registers, so the device is not reported up; what runs here is logged and tested through debug.intelxe.vf_relay.
 int IntelXe::vfDeviceInit() {
+	if (up) return 0;   // already initialized
+	if (!vfLiveEnabled()) {
+		say("VF device init refused: intelxe_vf_relay boot-arg absent\n");
+		return EPERM;
+	}
 	say("VF device init\n");
 	// Defensive: this path reads the device through gDev/bar0 (fuseInfoInit, ggttMap, ...).
 	// The deferred boot bring-up guarantees start() assigned them; a future caller must too.
@@ -2215,7 +2232,7 @@ int IntelXe::vfDeviceInit() {
 		say("VF device init: engine setup failed (%d)\n", eerr);
 		return eerr;
 	}
-	if (!gSeqnoMem) gSeqnoMem = alloc(kSlots * kSlotBytes, false);
+	if (!gSeqnoMem) gSeqnoMem = alloc(slotLimit() * kSlotBytes, false);
 	if (!gSeqnoMem || ggttMap(gSeqnoMem, seqnoG)) return ENOMEM;
 	if (scratchInit()) return ENOMEM;   // page tables in system memory: the integrated path's first real user
 	// xe vf_uc_load_hw: opt-in features (the CAT error type) after communication is up and before the default LRCs.
@@ -2255,7 +2272,7 @@ int IntelXe::vfDeviceInit() {
 // GUC2HOST, and by waiters that time out (a missed interrupt) or run without interrupts.
 void IntelXe::gucPoll() {
 	gucPollGt(0);
-	if (mCtOn) gucPollGt(MEDIA_GT_GSI_OFFSET);
+	if (mediaOn()) gucPollGt(MEDIA_GT_GSI_OFFSET);
 }
 
 // The last H2G messages per GuC by fence, for naming the action a FAST_REQUEST failure reply refers to (fast_req_report).
@@ -2583,14 +2600,28 @@ void IntelXe::gucPollGt(uint32_t gt) {
 					wake = kick = true;
 					break;
 				}
+				case kGuc2VfRelayFromPf: {   // GUC2VF_RELAY_FROM_PF {relay id, inner response}: wake vfCtRelayHandshake
+					const uint32_t rid = d0, n = len > 1 ? len - 1 : 0;
+					if (vfRelayWantId[g] == rid) {
+						const uint32_t copyN = n < 64 ? n : 64;
+						for (uint32_t k = 0; k < copyN; k++)
+							vfRelayReply[g][k] = cmds[(head + 1 + k) % size];
+						vfRelayReplyN[g] = copyN;
+						vfRelayDone[g] = true;
+					} else {
+						g2hLog("G2H%s relay reply id %u with no waiter (len %u)\n", gt ? " media" : "", rid, len);
+					}
+					wake = true;
+					break;
+				}
 				case 0x1002:   // SCHED_CONTEXT_MODE_DONE {guc_id, runnable}: only a disable is waited for
 					dgPut(gDgGuc, kDgG2h, (uint16_t)g, 0, 0, 0, action, d0, d1);   // catdiag
 					if (d0 < kMaxGucIds && !d1) {
 						gGucState[g][d0] |= kSchedOff;
 						if (gTdrWait[g][d0]) watch = true;   // the job watchdog waits for it
 						if (gLrHead) kick = true;            // lrmode: a preemption cycle may be complete (lrRun)
-					} else if (d0 < kMaxGucIds && d1 && !gt) {
-						// The engine has just had this context put on it: what do its MMU registers hold NOW?
+					} else if (gTrace && d0 < kMaxGucIds && d1 && !gt) {
+						// debug.intelxe.trace: the engine just had this context put on it; what do its MMU registers hold NOW?
 						// The LRC image says what the driver wrote; these say what the restore actually loaded
 						// (RING_PDP0-3 at base+0x270.., ring head/tail). Engine bases are the driver's own
 						// constants, so no queue lookup is needed under this lock.
@@ -2692,6 +2723,44 @@ void IntelXe::gucPollGt(uint32_t gt) {
 	if (wake) wakeAll();
 	if (kick) schedKick();
 	if (watch && gWatchCall) thread_call_enter(gWatchCall);
+}
+
+// Wait for GUC2VF_RELAY_FROM_PF with relay id `rid` from one GuC. gucPollGt stores the event in the mailbox (under
+// gG2hLock) and wakeAll()s; this loop drains the target GT itself too, because media handshake replies arrive
+// before mCtOn is published. The lock is never held while sleeping.
+int IntelXe::vfRelayWait(uint32_t rid, uint32_t timeoutMs, uint32_t *buf, uint32_t *got, uint32_t gt) {
+	if (!gG2hLock || !gWaitLock) return ENXIO;
+	const uint32_t gi = gt ? 1 : 0;
+	const uint64_t deadline = nowNs() + (uint64_t)timeoutMs * 1000000ull;
+	for (;;) {
+		IOLockLock(gG2hLock[gi]);
+		if (vfRelayDone[gi] && vfRelayWantId[gi] == rid) {
+			const uint32_t n = vfRelayReplyN[gi];
+			const uint32_t copyN = n < 64 ? n : 64;
+			if (buf) for (uint32_t i = 0; i < copyN; i++) buf[i] = vfRelayReply[gi][i];
+			if (got) *got = copyN;
+			vfRelayDone[gi] = false;   // a BUSY/RETRY reply may be followed by another with the same relay id
+			IOLockUnlock(gG2hLock[gi]);
+			return 0;
+		}
+		IOLockUnlock(gG2hLock[gi]);
+		const uint64_t now = nowNs();
+		if (now >= deadline) return ETIMEDOUT;
+		if (irqOn) {
+			const uint32_t gen = __atomic_load_n(&gWakeGen, __ATOMIC_SEQ_CST);
+			uint64_t until = now + 2000000ull;
+			if (until > deadline) until = deadline;
+			uint64_t abs;
+			nanoseconds_to_absolutetime(until, &abs);
+			IOLockLock(gWaitLock);
+			if (__atomic_load_n(&gWakeGen, __ATOMIC_SEQ_CST) == gen)
+				IOLockSleepDeadline(gWaitLock, const_cast<uint32_t *>(&gWakeGen), abs, THREAD_ABORTSAFE);
+			IOLockUnlock(gWaitLock);
+		} else {
+			IOSleep(1);
+		}
+		gucPollGt(gt);
+	}
 }
 
 // ─── TLB invalidation (xe_guc_tlb_inval.c): the full heavy invalidation with cache flush, on every GuC whose engines
@@ -4170,7 +4239,7 @@ static void queueRegister(XeQueue *q, bool enable) {
 		(gForceRestore ? 1u << 2 : 0) | prioBits;   // absolute GGTT
 	uint32_t reg[12] = {0x4502, 1, q->gucId, eng->gucClass, q->logicalMask, 0, 0, 0, 0, 0, desc, 0};
 	gDev->guc(reg, 12, eng->gt);
-	if (!q->kernel) {   // what the GuC rejects REGISTER_CONTEXT for (IntelXeH2GRejected): the payload survives in the registry
+	if (gTrace && !q->kernel) {   // debug.intelxe.trace: what the GuC rejects REGISTER_CONTEXT for (IntelXeH2GRejected): the payload survives in the registry
 		char m[140];
 		snprintf(m, sizeof m, "guc %u class %u mask 0x%x desc 0x%08x lrc 0x%x", q->gucId, eng->gucClass,
 			q->logicalMask, desc, q->lrcGgtt);
@@ -4233,12 +4302,13 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	q->lowLatency = props->lowLatency;
 	q->stateCacheFix = props->stateCacheFix && eng->drmClass == DRM_XE_ENGINE_CLASS_RENDER;
 	IOLockLock(gResLock);
-	q->slot = idAlloc(gSlotBits, 0, kSlots, nullptr);
+	q->slot = idAlloc(gSlotBits, 0, slotLimit(), nullptr);
 	q->gucId = idAlloc(gGucIdBits[g], kGucIdFirst, kMaxGucIds, nullptr);
 	if (q->slot != ~0u) q->gen = ++gSlotGen[q->slot];
 	IOLockUnlock(gResLock);
-	static_assert(ringSize + 0xE000 <= lrcSlotBytes, "an LRC fits its GGTT window (a Xe_LPG context image is up to 14 pages)");
-	if (q->slot == ~0u || q->gucId == ~0u || ringSize + eng->lrcSize > lrcSlotBytes || !lrcAlloc(q, ringSize + eng->lrcSize)) {
+	static_assert(ringSize + 0xE000 <= kLrcSlotBytesXelpg && ringSize + 0x4000 <= kLrcSlotBytesXe2,
+		"an LRC fits its GGTT window (Xe_LPG up to 14 pages, Xe2 4 pages)");
+	if (q->slot == ~0u || q->gucId == ~0u || ringSize + eng->lrcSize > lrcSlotBytes() || !lrcAlloc(q, ringSize + eng->lrcSize)) {
 		IOLockLock(gResLock);
 		if (q->slot != ~0u) idFree(gSlotBits, q->slot);
 		if (q->gucId != ~0u) idFree(gGucIdBits[g], q->gucId);
@@ -4246,7 +4316,7 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 		IOFree(q, sizeof(*q));
 		return ENOMEM;
 	}
-	q->lrcGgtt = lrcPoolG + q->slot * lrcSlotBytes;
+	q->lrcGgtt = lrcPoolG + q->slot * lrcSlotBytes();
 	seqnoSet(q->slot, 0);
 	slotClearEngine(q->slot);   // rb7o: no engine yet (not the slot's previous queue's)
 
@@ -4285,7 +4355,7 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	// init_vf_irq_reg_state). This VF has MSI only (no MSI-X capability), so Linux uses one 4 KB page shared by all
 	// engines and emits the two-register status/source LRI (no CS_INT_VEC 0x1b8; per-engine source/status offsets
 	// come from the engine's irq_offset in the handler).
-	if (gIsVf && eng->gt == 0 && gDev->vfMemirqActive()) {
+	if (gIsVf && gDev->vfMemirqActive()) {   // every engine, primary and media (xe_lrc.c set_memory_based_intr)
 		const uint32_t page = gGgttBase + gDev->vfMemirqGgtt();
 		regs[CTX_LRM_INT_MASK_ENABLE] = MI_LOAD_REGISTER_MEM | MI_LRI_LRM_CS_MMIO | MI_LRM_USE_GGTT;
 		regs[CTX_INT_MASK_ENABLE_REG] = 0xa8;
@@ -4490,15 +4560,16 @@ static void jtCollect(XeQueue *q) {
 }
 int xeJobTimeSet(int on) {
 	if (!gDev || !gDev->up) return ENXIO;
+	const uint32_t nSlots = slotLimit();
 	if (on && !gJtMem) {
-		IOBufferMemoryDescriptor *m = gDev->allocSys(kSlots * 16, false);
+		IOBufferMemoryDescriptor *m = gDev->allocSys(nSlots * 16, false);
 		uint32_t g = 0;
 		IOLockLock(gResLock);
-		int err = m ? ggttRangeAlloc(kSlots * 16, 0x1000, false, &g) : ENOMEM;
+		int err = m ? ggttRangeAlloc(nSlots * 16, 0x1000, false, &g) : ENOMEM;
 		IOLockUnlock(gResLock);
 		if (!err) err = gDev->ggttMapMem(m, g);
-		JtSlot *sl = err ? nullptr : static_cast<JtSlot *>(IOMalloc(kSlots * sizeof(JtSlot)));
-		if (sl) bzero(sl, kSlots * sizeof(JtSlot));
+		JtSlot *sl = err ? nullptr : static_cast<JtSlot *>(IOMalloc(nSlots * sizeof(JtSlot)));
+		if (sl) bzero(sl, nSlots * sizeof(JtSlot));
 		if (err || !sl) { OSSafeReleaseNULL(m); return err ? err : ENOMEM; }
 		gJtSlots = sl; gJtG = g;
 		__asm__ volatile("" : : : "memory");
@@ -4508,7 +4579,7 @@ int xeJobTimeSet(int on) {
 	gJobTime = on ? 1 : 0;
 	gJtN = gJtSkipped = 0;
 	bzero(gJtSum, sizeof gJtSum); bzero(gJtMax, sizeof gJtMax);
-	if (gJtSlots) for (uint32_t i = 0; i < kSlots; i++) gJtSlots[i].armed = false;
+	if (gJtSlots) for (uint32_t i = 0; i < nSlots; i++) gJtSlots[i].armed = false;
 	IOLockUnlock(gSchedLock);
 	return 0;
 }
@@ -5710,7 +5781,7 @@ static void dgPrint(const XeDiagEv &e, uint32_t ring, uint64_t ref, DgAsidCache 
 		case kDgClrSub: {
 			const XeFence f = {0, e.c, e.e, e.d};
 			g2hLog("  tl %+lldus clear (MEM_SET) queued: dpa 0x%llx %llu KB, fence slot %u seqno %u (done %u now: %s)\n", rel,
-				e.a, e.b >> 10, e.c, e.d, e.c < kSlots ? seqnoOf(e.c) : 0, fenceSignaled(f) ? "landed" : "NOT landed");
+				e.a, e.b >> 10, e.c, e.d, e.c < slotLimit() ? seqnoOf(e.c) : 0, fenceSignaled(f) ? "landed" : "NOT landed");
 			break;
 		}
 		case kDgClrFree: {
@@ -8416,7 +8487,7 @@ static void engineMmDiag(XeQueue *q, const char *why) {
 	say("%s: engine base 0x%x: live PDP0 0x%llx (context image 0x%llx; vm root 0x%llx level %d); ring h 0x%x t 0x%x acthd 0x%x; "
 		"fault 0x%x (%s) tlbdata 0x%x 0x%x; ctx ctl 0x%x asid 0x%x\n", why, b, pdp0,
 		(uint64_t)regs[CTX_PDP0_UDW] << 32 | regs[CTX_PDP0_LDW], (unsigned long long)root, lvl,
-		gDev->mmio(b + 0x30), gDev->mmio(b + 0x34),
+		gDev->mmio(b + 0x34), gDev->mmio(b + 0x30),   // RING_HEAD, RING_TAIL
 		gDev->mmio(b + 0x74), f, f & 1 ? "valid" : "not valid", t0, t1, regs[CTX_CONTEXT_CONTROL], regs[CTX_ASID]);
 }
 
@@ -8449,7 +8520,7 @@ static void goldenDiag(const XeQueue *q, const XeFence &f) {
 struct PdpSample { uint64_t firstNz, lastNz; uint32_t nz, polls, headNz, firstHead, atNz; };
 static void pdpRead(const XeEngine &e, PdpSample &s) {
 	s.polls++;
-	if (gDev->mmio(e.base + 0x30)) { s.headNz++; if (!s.firstHead) s.firstHead = s.polls; }
+	if (gDev->mmio(e.base + 0x34)) { s.headNz++; if (!s.firstHead) s.firstHead = s.polls; }
 	for (uint32_t i = 0; i < 16; i += 8) {
 		const uint64_t v = (uint64_t)gDev->mmio(e.base + 0x274 + i) << 32 | gDev->mmio(e.base + 0x270 + i);
 		if (!v) continue;
@@ -8818,7 +8889,7 @@ static int deviceQuery(drm_xe_device_query *q) {
 			// which xe sets unconditionally (xe_query.c query_config): DRM_IOCTL_XE_MADVISE purgeable state (vmMadvise).
 			// Not HAS_CPU_ADDR_MIRROR (no SVM / fault mode).
 			r.info[DRM_XE_QUERY_CONFIG_FLAGS] = (gXePlat->isDgfx ? DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM : 0) |
-				DRM_XE_QUERY_CONFIG_FLAG_HAS_NO_COMPRESSION_HINT |
+				(gXePlat->graphicsVerx100 >= 2000 ? DRM_XE_QUERY_CONFIG_FLAG_HAS_NO_COMPRESSION_HINT : 0) |
 				DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY | DRM_XE_QUERY_CONFIG_FLAG_HAS_DISABLE_STATE_CACHE_PERF_FIX |
 				DRM_XE_QUERY_CONFIG_FLAG_HAS_PURGING_SUPPORT;
 			r.info[DRM_XE_QUERY_CONFIG_MIN_ALIGNMENT] = 0x1000;
@@ -8836,13 +8907,19 @@ static int deviceQuery(drm_xe_device_query *q) {
 			r.g[0].ip_ver_major = gXePlat->graphicsVerx100 / 100;   // xe reads GMD_ID; descriptor/runtime IP (20.01 / 12.70)
 			r.g[0].ip_ver_minor = gXePlat->graphicsVerx100 % 100;
 			r.g[0].ip_ver_rev = (uint16_t)gXeGfxRev;
-			if (gVideoWanted && gDev->mediaUp()) {   // the standalone media GT (xe_query.c query_gt_list), 13.01
+			if (gVideoWanted && gDev->mediaUp()) {   // the standalone media GT (xe_query.c query_gt_list)
+				uint32_t mver = gXePlat->mediaVerx100, mrev = 1;
+				const uint32_t mg = gIsVf ? gDev->vfMediaGmdidValue() : 0;
+				if (mg) {   // the media GuC's GMD_ID KLV, not the platform placeholder
+					mver = ((mg >> 22) & 0x3ffu) * 100u + ((mg >> 14) & 0xffu);
+					mrev = mg & 0x3fu;
+				}
 				r.g[1] = r.g[0];
 				r.g[1].type = DRM_XE_QUERY_GT_TYPE_MEDIA;
 				r.g[1].gt_id = 1;
-				r.g[1].ip_ver_major = gXePlat->mediaVerx100 / 100;
-				r.g[1].ip_ver_minor = gXePlat->mediaVerx100 % 100;
-				r.g[1].ip_ver_rev = 1;
+				r.g[1].ip_ver_major = mver / 100;
+				r.g[1].ip_ver_minor = mver % 100;
+				r.g[1].ip_ver_rev = mrev;
 				r.h.num_gt = 2;
 			}
 			return answer(q, &r, (uint32_t)(sizeof(r.h) + r.h.num_gt * sizeof(drm_xe_gt)));
@@ -8871,6 +8948,7 @@ static int deviceQuery(drm_xe_device_query *q) {
 			return answer(q, &r, sizeof(r));
 		}
 		case DRM_XE_DEVICE_QUERY_ENGINE_CYCLES: {
+			if (gIsVf) return EOPNOTSUPP;   // VF cannot read RING_TIMESTAMP; xe_query.c returns -EOPNOTSUPP
 			drm_xe_query_engine_cycles r;
 			if (q->size != sizeof(r)) {
 				if (q->size == 0) {
@@ -8919,10 +8997,18 @@ static int deviceQuery(drm_xe_device_query *q) {
 				return putUser(q->data, &r, sizeof(r));
 			}
 			if (r.uc_type != XE_QUERY_UC_TYPE_GUC_SUBMISSION) return ENODEV;
-			r.branch_ver = 0;
-			r.major_ver = 1;
-			r.minor_ver = 38;
-			r.patch_ver = 1;
+			if (gIsVf) {
+				const uint32_t v = gDev->vfGucFwVersion();   // the version the PF's GuC negotiated with this VF
+				r.branch_ver = (v >> 24) & 0xff;
+				r.major_ver = (v >> 16) & 0xff;
+				r.minor_ver = (v >> 8) & 0xff;
+				r.patch_ver = v & 0xff;
+			} else {
+				r.branch_ver = 0;
+				r.major_ver = 1;
+				r.minor_ver = 38;
+				r.patch_ver = 1;
+			}
 			return putUser(q->data, &r, sizeof(r));
 		}
 		case DRM_XE_DEVICE_QUERY_PXP_STATUS:
@@ -12327,7 +12413,7 @@ static void syncSpin(XeClientState *c, const uint32_t *h, const uint64_t *pt, ui
 		auto *so = static_cast<XeSyncobj *>(c->syncs.get(h[i]));
 		if (!so) { ok = false; break; }
 		SyncGuard g(so);
-		ok = (pt[i] || syncBinSpan(so) == 1) && syncFind(so, pt[i], &f[i]) && f[i].slot < kSlots;
+		ok = (pt[i] || syncBinSpan(so) == 1) && syncFind(so, pt[i], &f[i]) && f[i].slot < slotLimit();
 	}
 	if (!ok) { wlAdd(&gWl.spinSkipped, 1); return; }
 	const uint64_t t0 = nowNs(), until = xeSpinUntil(t0, gSyncSpinUs, timeoutAbs);

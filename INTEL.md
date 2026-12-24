@@ -107,7 +107,8 @@ image (`qemu-nbd`) - see `HOST-AGENT-OPENCORE.md` in the project.
   disabling stops programming it at the next media CT setup (already-programmed KLVs remain safe: the handler
   still clears source 24 and polls media as backstop).
 - **`debug.intelxe.vf_relay=N`** (runtime, only when enabled) - runs a level on
-  demand. One bring-up at a time (`EBUSY` otherwise). There is no async cancel:
+  demand. One bring-up at a time (`EBUSY` otherwise), serialized with the device
+  lock, and refused (`EBUSY`) once the device is up; there is no async cancel:
   the call runs to completion or panics; the way to stop it is to not start it.
 - **`debug.intelxe.ct_clflush=0|1`** (runtime, all boot paths with the driver) -
   CTB descriptor/ring cache maintenance. 0 (default, Linux `xe_guc_ct.c`): plain
@@ -115,6 +116,11 @@ image (`qemu-nbd`) - see `HOST-AGENT-OPENCORE.md` in the project.
   lines (the CPU and GuC write different fields of the same 64-byte line, and a
   `clflush` write-back can carry stale sibling fields); 1 = the legacy
   `flushRange` clflush path for A/B.
+- **`debug.intelxe.trace=0|1`** (runtime, default 0) - verbose diagnostics:
+  per-schedule-enable PDP register dumps, the `IntelXeRegCtx` registry property
+  per user queue, and one log line per relayed VF GGTT page. Off by default
+  (the per-event register reads and per-queue/per-page logs are otherwise
+  skipped); set 1 while debugging.
 
 ## Recovery if the VM will not boot
 

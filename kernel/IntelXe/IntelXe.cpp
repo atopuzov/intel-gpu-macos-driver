@@ -94,7 +94,7 @@ XePlatformDesc gXePlatRuntime;
 uint32_t gXeGfxRev;
 bool gIsVf = false;   // SR-IOV VF detected at probe (VF_CAP): the VF bring-up path, never the PF-only one
 uint16_t gXePlatId;
-IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock;
+IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock, *gVfMmioLock[2];
 // xe->pmt.lock (xe_vsec.c:160): one PMT read at a time, the re-mapper index and the energy meter with it
 static IOLock *gPmtLock;
 // tile->pcode.lock (xe_pcode.c:111, 120-147): one pcode mailbox transaction at a time (the init-status polls at start
@@ -352,6 +352,8 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_hwconfig, CTLFLAG_RW, &gVfHwconfig, 0, "
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_lrc_wa, CTLFLAG_RW, &gVfLrcWa, 0, "VF: 1 = Xe_LPG LRC workarounds/tunings and SVG golden state (default), 0 = skip for A/B");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ring_wa, CTLFLAG_RW, &gVfRingWa, 0, "VF: 1 = Xe_LPG ring workarounds (Wa_14016712196, CCS_AUX_INV) (default), 0 = skip for A/B");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_pat, CTLFLAG_RW, &gVfGgttPat, 0, "VF GGTT PAT index for WB system pages: 3 = XE_CACHE_WB on Xe_LPG (default), 2 = old UC; memirq pages stay PAT 2");
+int gTrace = 0;   // debug.intelxe.trace: verbose per-job / per-GGTT-page diagnostics (default off)
+SYSCTL_INT(_debug_intelxe, OID_AUTO, trace, CTLFLAG_RW, &gTrace, 0, "1 = verbose diagnostics: schedule-enable PDP dumps, IntelXeRegCtx per queue, every VF GGTT relay message; 0 = off (default)");
 
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_batch, CTLFLAG_RW, &gVfGgttBatch, 0, "A/B: the golden recording's job executes a tiny batch through the GGTT instead of a ring-only job (is the batch or the PPGTT walk what CATs?)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_engregs, CTLFLAG_RW, &gVfEngRegs, 0, "VF engine register writes: 0 = skipped as Linux xe does (default), 1 = written as before (RING_CMD_CCTL/HWSTAM/GFX_MODE/CSFE_CHICKEN1/PSMI_CTL/NONPRIV/HWS_PGA/RCU_MODE)");
@@ -1290,6 +1292,7 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_vf_lrc_wa);
 	sysctl_register_oid(&sysctl__debug_intelxe_vf_ring_wa);
 	sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_pat);
+	sysctl_register_oid(&sysctl__debug_intelxe_trace);
 	sysctl_register_oid(&sysctl__debug_intelxe_tlb_every_batch);
 	sysctl_register_oid(&sysctl__debug_intelxe_ct_clflush);
 	sysctl_register_oid(&sysctl__debug_intelxe_ct_uc);
@@ -1514,6 +1517,7 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_lrc_wa);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ring_wa);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ggtt_pat);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_trace);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_hugepages);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_ctx_policies);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_rc_yield);
@@ -2158,67 +2162,146 @@ static uint64_t ggttPatBits(uint32_t pat) { return (uint64_t)(pat & 3) << 52; }
 // GGTT PTEs live at BAR0 + 8 MB (xe_ggtt_init_early), 8 bytes per 4 KB page: device address | PRESENT, PAT index in
 // bits 52/53 (xelpg_ggtt_pte_flags). Then the MMIO GGTT TLB invalidation that send_tlb_inval_ggtt uses on graphics 20
 // while GuC is not running (on the given GT's registers).
+// The VF's cleared-PTE scratch page (xe_ggtt_clear's ggtt->scratch): present PTE to a zero page, PAT same as WB.
+// Caller holds gGgttLock. Returns 0 if the scratch allocation/mapping failed (caller keeps the old record pinned).
+uint64_t IntelXe::ggttScratchPteLocked() {
+	if (!vfScratchPte) {
+		if (!vfScratchMem) vfScratchMem = alloc(0x1000, false);
+		uint64_t pa = 0, run = 0;
+		if (vfScratchMem && (vfScratchDma.n || vfScratchDma.map(vfScratchMem)) && vfScratchDma.lookup(0, &pa, &run) && run >= 4096)
+			vfScratchPte = pa | 1 | ggttPatBits((uint32_t)(gVfGgttPat & 3));
+	}
+	return vfScratchPte;
+}
+
 int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, uint32_t *inval) {
 	if (!gGgttLock || !mem) return EINVAL;
 	IOLockLock(gGgttLock);
 	uint32_t r = 0;
 	while (r < gGgttRecN && !(gGgttRec[r].ggtt == ggtt && gGgttRec[r].gt == gt)) r++;
-	if (r < gGgttRecN && gGgttRec[r].mem != mem) gGgttRec[r].dma.unmap();
-	if (r == gGgttRecN) {
-		if (gGgttRecN == gGgttRecCap) {
-			const uint32_t nc = gGgttRecCap ? gGgttRecCap * 2 : 256;
-			auto *n = static_cast<GgttRec *>(IOMallocZero(nc * sizeof(GgttRec)));
-			if (!n) {
-				IOLockUnlock(gGgttLock);
-				return ENOMEM;
-			}
-			if (gGgttRec) {
-				memcpy(n, gGgttRec, gGgttRecN * sizeof(GgttRec));
-				IOFree(gGgttRec, gGgttRecCap * sizeof(GgttRec));
-			}
-			gGgttRec = n;
-			gGgttRecCap = nc;
+	const bool had = r < gGgttRecN;
+	GgttRec old = had ? gGgttRec[r] : GgttRec{};
+	if (!had && gGgttRecN == gGgttRecCap) {
+		const uint32_t nc = gGgttRecCap ? gGgttRecCap * 2 : 256;
+		auto *n = static_cast<GgttRec *>(IOMallocZero(nc * sizeof(GgttRec)));
+		if (!n) {
+			IOLockUnlock(gGgttLock);
+			return ENOMEM;
 		}
-		gGgttRec[gGgttRecN++] = GgttRec{};
+		if (gGgttRec) {
+			memcpy(n, gGgttRec, gGgttRecN * sizeof(GgttRec));
+			IOFree(gGgttRec, gGgttRecCap * sizeof(GgttRec));
+		}
+		gGgttRec = n;
+		gGgttRecCap = nc;
 	}
-	GgttRec &rec = gGgttRec[r];
-	rec.mem = mem;
-	rec.ggtt = ggtt;
-	rec.gt = gt;
-	rec.dpa = 0;
-	rec.len = 0;
-	int err = rec.dma.n || rec.dma.map(mem) ? 0 : EFAULT;
+	// Build the new record without disturbing the old one (and keep its DMA mapping pinned) until every PTE is in.
+	GgttRec nr{};
+	nr.mem = mem;
+	nr.ggtt = ggtt;
+	nr.gt = gt;
+	if (!nr.dma.map(mem)) {
+		IOLockUnlock(gGgttLock);
+		return EFAULT;
+	}
 	volatile uint8_t *regs = reinterpret_cast<volatile uint8_t *>(bar0->getVirtualAddress());
-	volatile uint64_t *gsm = reinterpret_cast<volatile uint64_t *>(regs + 0x800000);
 	const uint64_t ggttPat = ggttPatBits(ggttPatIndex(ggtt));
+	int err = 0;
+	// Validate every page's device address before touching any PTE.
 	for (IOByteCount off = 0; off < mem->getLength() && !err; off += 4096) {
 		uint64_t pa = 0, run = 0;
-		if (!rec.dma.lookup(off, &pa, &run) || (pa & 0xfff) || pa >= xePlatformDmaLimit(gXePlat)) {
+		if (!nr.dma.lookup(off, &pa, &run) || (pa & 0xfff) || pa >= xePlatformDmaLimit(gXePlat)) {
 			say("bad device address 0x%llx at +0x%llx\n", pa, (uint64_t)off);
+			err = EFAULT;
+		}
+	}
+	uint64_t writtenEnd = 0;
+	for (IOByteCount off = 0; off < mem->getLength() && !err; off += 4096) {
+		uint64_t pa = 0, run = 0;
+		if (!nr.dma.lookup(off, &pa, &run)) {
 			err = EFAULT;
 			break;
 		}
+		const uint64_t pte = (pa & ~0xfffull) | 1 | ggttPat;
 		if (gIsVf) {
 			// A VF cannot write the GGTT itself (Wa_22018453856): the PF validates the range against our
 			// provisioning, writes the PTE and acknowledges (i915-sriov intel_iov_ggtt_vf_update_pte).
 			if (!vfPfVersion) {   // no PF relay agreement yet: never guess a PTE address
-				LOG("VF: GGTT PTE write at 0x%x before any PF relay handshake, refused", ggtt + off);
+				LOG("VF: GGTT PTE write at 0x%x before any PF relay handshake, refused", ggtt + (uint32_t)off);
 				err = ENODEV;
 				break;
 			}
-			if ((err = vfRelayGgttUpdate((uint32_t)(ggtt + off), pa | 1 | ggttPat))) break;
+			if ((err = vfRelayGgttUpdate(ggtt + (uint32_t)off, pte))) break;
 		} else {
-			ggttPteWrite(regs, (uint32_t)(ggtt + off), pa | 1 | ggttPat);
+			ggttPteWrite(regs, ggtt + (uint32_t)off, pte);
 		}
+		writtenEnd = (uint64_t)off + 4096;
 	}
 	if (err) {
-		rec.dma.unmap();
-		gGgttRec[r] = gGgttRec[--gGgttRecN];
+		// Reset the PTEs already written (to the old mapping if one existed, else the scratch/zero PTE), then
+		// release only the new DMA mapping; the old record stays pinned until its entry is actually replaced.
+		uint64_t rbScratch = 0;
+		bool rbOk = true;
+		for (uint64_t off = 0; off < writtenEnd; off += 4096) {
+			uint64_t pte = 0;
+			bool have = false;
+			if (had) {
+				if (old.mem) {
+					uint64_t opa = 0, orun = 0;
+					if (old.dma.lookup(off, &opa, &orun)) {
+						pte = (opa & ~0xfffull) | 1 | ggttPatBits(ggttPatIndex(ggtt));
+						have = true;
+					}
+				} else if (off < old.len && old.dpa) {
+					pte = ((old.dpa + off) & ~0xfffull) | 1 | 2 | (old.uc ? 3ull << 52 : 1ull << 53);
+					have = true;
+				}
+			}
+			if (!have) {
+				if (gIsVf) {
+					if (!rbScratch) rbScratch = ggttScratchPteLocked();
+					if (rbScratch) { pte = rbScratch; have = true; }
+				} else {
+					pte = 0;
+					have = true;
+				}
+			}
+			if (!have) {
+				say("GGTT map rollback at 0x%llx: no scratch PTE\n", ggtt + off);
+				rbOk = false;
+				break;
+			}
+			if (gIsVf) {
+				const int rerr = vfRelayGgttUpdate(ggtt + (uint32_t)off, pte);
+				if (rerr) {
+					say("GGTT map rollback at 0x%llx failed (%d)\n", ggtt + off, rerr);
+					rbOk = false;
+					break;
+				}
+			} else {
+				ggttPteWrite(regs, ggtt + (uint32_t)off, pte);
+			}
+		}
+		if (rbOk) nr.dma.unmap();
+		else say("GGTT map rollback incomplete: new DMA mapping kept pinned\n");
+		IOLockUnlock(gGgttLock);
+		if (writtenEnd) {
+			const uint32_t seq = xeGgttInvalidate(gt);
+			if (inval) *inval = seq;
+			else xeGgttInvalWait(seq);
+		}
+		return err;
+	}
+	// Success: replace the old entry and only now release the old DMA mapping.
+	if (had) {
+		old.dma.unmap();
+		gGgttRec[r] = nr;
+	} else {
+		gGgttRec[gGgttRecN++] = nr;
 	}
 	IOLockUnlock(gGgttLock);
-	if (err) return err;
 	if (gIsVf) (void)rd(0x1901f8);   // VF_CAP_REG read barrier as xe_ggtt_invalidate does
-	else (void)gsm[(ggtt >> 12)];
+	else (void)reinterpret_cast<volatile uint64_t *>(bar0->getVirtualAddress() + 0x800000)[ggtt >> 12];
 	// rb8d: xe_ggtt.c xe_ggtt_insert_bo of an XE_BO_FLAG_GGTT_INVALIDATE BO (an LRC, the CT) invalidates and waits.
 	// On a VF this is the GuC action over the CT relay (gen12vf_ggtt_invalidate, only while the GuC is ready; a VF
 	// has no MMIO invalidation register). Linux i915 calls ggtt->invalidate(ggtt) after every relayed PTE update;
@@ -2237,37 +2320,34 @@ int IntelXe::ggttMapVram(uint64_t dpa, uint32_t len, uint32_t ggtt, uint32_t gt,
 	IOLockLock(gGgttLock);
 	uint32_t r = 0;
 	while (r < gGgttRecN && !(gGgttRec[r].ggtt == ggtt && gGgttRec[r].gt == gt)) r++;
-	if (r < gGgttRecN && gGgttRec[r].mem) gGgttRec[r].dma.unmap();
-	if (r == gGgttRecN) {
-		if (gGgttRecN == gGgttRecCap) {
-			const uint32_t nc = gGgttRecCap ? gGgttRecCap * 2 : 256;
-			auto *n = static_cast<GgttRec *>(IOMallocZero(nc * sizeof(GgttRec)));
-			if (!n) {
-				IOLockUnlock(gGgttLock);
-				return ENOMEM;
-			}
-			if (gGgttRec) {
-				memcpy(n, gGgttRec, gGgttRecN * sizeof(GgttRec));
-				IOFree(gGgttRec, gGgttRecCap * sizeof(GgttRec));
-			}
-			gGgttRec = n;
-			gGgttRecCap = nc;
+	const bool had = r < gGgttRecN;
+	GgttRec old = had ? gGgttRec[r] : GgttRec{};
+	if (!had && gGgttRecN == gGgttRecCap) {
+		const uint32_t nc = gGgttRecCap ? gGgttRecCap * 2 : 256;
+		auto *n = static_cast<GgttRec *>(IOMallocZero(nc * sizeof(GgttRec)));
+		if (!n) {
+			IOLockUnlock(gGgttLock);
+			return ENOMEM;
 		}
-		gGgttRec[gGgttRecN++] = GgttRec{};
+		if (gGgttRec) {
+			memcpy(n, gGgttRec, gGgttRecN * sizeof(GgttRec));
+			IOFree(gGgttRec, gGgttRecCap * sizeof(GgttRec));
+		}
+		gGgttRec = n;
+		gGgttRecCap = nc;
 	}
-	GgttRec &rec = gGgttRec[r];
-	rec = GgttRec{};
-	rec.ggtt = ggtt;
-	rec.gt = gt;
-	rec.dpa = dpa;
-	rec.len = len;
-	rec.uc = uc;
+	GgttRec nr{};
+	nr.ggtt = ggtt;
+	nr.gt = gt;
+	nr.dpa = dpa;
+	nr.len = len;
+	nr.uc = uc;
 	// PAT index 2 (WB), or 3 (XE_CACHE_NONE on Xe2, for XE_BO_FLAG_NEEDS_UC: the GuC's UM queues): bits 52 / 53
 	const uint64_t pat = uc ? 3ull << 52 : 1ull << 53;
 	volatile uint8_t *regs = reinterpret_cast<volatile uint8_t *>(bar0->getVirtualAddress());
-	volatile uint64_t *gsm = reinterpret_cast<volatile uint64_t *>(regs + 0x800000);
 	int err = 0;
-	for (uint32_t off = 0; off < len; off += 4096) {
+	uint64_t writtenEnd = 0;
+	for (uint32_t off = 0; off < len && !err; off += 4096) {
 		const uint64_t pte = (dpa + off) | 1 | 2 | pat;
 		if (gIsVf) {
 			// A VF writes its GGTT PTEs through the PF relay (Wa_22018453856); the PF writes them in its GSM.
@@ -2280,19 +2360,66 @@ int IntelXe::ggttMapVram(uint64_t dpa, uint32_t len, uint32_t ggtt, uint32_t gt,
 		} else {
 			ggttPteWrite(regs, ggtt + off, pte);
 		}
+		writtenEnd = (uint64_t)off + 4096;
 	}
-	IOLockUnlock(gGgttLock);
 	if (err) {
-		if (gGgttLock) {
-			IOLockLock(gGgttLock);
-			if (r < gGgttRecN && gGgttRec[r].ggtt == ggtt && gGgttRec[r].gt == gt && !gGgttRec[r].mem)
-				gGgttRec[r] = gGgttRec[--gGgttRecN];
-			IOLockUnlock(gGgttLock);
+		// Roll back entries written before the failure; keep any old record pinned until then.
+		uint64_t rbScratch = 0;
+		for (uint64_t off = 0; off < writtenEnd; off += 4096) {
+			uint64_t pte = 0;
+			bool have = false;
+			if (had) {
+				if (old.mem) {
+					uint64_t opa = 0, orun = 0;
+					if (old.dma.lookup(off, &opa, &orun)) {
+						pte = (opa & ~0xfffull) | 1 | ggttPatBits(ggttPatIndex(ggtt));
+						have = true;
+					}
+				} else if (off < old.len && old.dpa) {
+					pte = ((old.dpa + off) & ~0xfffull) | 1 | 2 | (old.uc ? 3ull << 52 : 1ull << 53);
+					have = true;
+				}
+			}
+			if (!have) {
+				if (gIsVf) {
+					if (!rbScratch) rbScratch = ggttScratchPteLocked();
+					if (rbScratch) { pte = rbScratch; have = true; }
+				} else {
+					pte = 0;
+					have = true;
+				}
+			}
+			if (!have) {
+				say("GGTT VRAM map rollback at 0x%llx: no scratch PTE\n", ggtt + off);
+				break;
+			}
+			if (gIsVf) {
+				const int rerr = vfRelayGgttUpdate(ggtt + (uint32_t)off, pte);
+				if (rerr) {
+					say("GGTT VRAM map rollback at 0x%llx failed (%d)\n", ggtt + off, rerr);
+					break;
+				}
+			} else {
+				ggttPteWrite(regs, ggtt + (uint32_t)off, pte);
+			}
+		}
+		IOLockUnlock(gGgttLock);
+		if (writtenEnd) {
+			const uint32_t seq = xeGgttInvalidate(gt);
+			if (inval) *inval = seq;
+			else xeGgttInvalWait(seq);
 		}
 		return err;
 	}
+	if (had) {
+		old.dma.unmap();   // no-op for an old VRAM record; releases an old system record's DMA mapping
+		gGgttRec[r] = nr;
+	} else {
+		gGgttRec[gGgttRecN++] = nr;
+	}
+	IOLockUnlock(gGgttLock);
 	if (gIsVf) (void)rd(0x1901f8);   // VF_CAP_REG read barrier as xe_ggtt_invalidate does
-	else (void)gsm[(ggtt >> 12)];
+	else (void)reinterpret_cast<volatile uint64_t *>(bar0->getVirtualAddress() + 0x800000)[ggtt >> 12];
 	// rb8d: xe_ggtt.c xe_ggtt_insert_bo of an XE_BO_FLAG_GGTT_INVALIDATE BO (an LRC, the CT) invalidates and waits.
 	// On a VF, the GuC action over the CT relay once the handshake is done.
 	const uint32_t seq = xeGgttInvalidate(gt);
@@ -2326,24 +2453,22 @@ void IntelXe::ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt) {
 		// map physical address 0 present. Allocated lazily on the first clear.
 		int err = 0;
 		IOLockLock(gGgttLock);
-		if (!vfScratchPte) {
-			if (!vfScratchMem) vfScratchMem = alloc(0x1000, false);
-			uint64_t pa = 0, run = 0;
-			if (vfScratchMem && (vfScratchDma.n || vfScratchDma.map(vfScratchMem)) && vfScratchDma.lookup(0, &pa, &run) && run >= 4096)
-				vfScratchPte = pa | 1 | ggttPatBits((uint32_t)(gVfGgttPat & 3));   // PRESENT | same WB PAT as ggttMap
-			else
-				say("VF ggttClear: no scratch page, PTEs at 0x%x left as they are\n", ggtt);
-		}
-		if (!vfScratchPte) err = ENOMEM;
+		const uint64_t sp = ggttScratchPteLocked();
+		if (!sp) err = ENOMEM;
 		else if (!vfPfVersion) {
 			LOG("VF: GGTT clear at 0x%x before any PF relay handshake, refused", ggtt);
 			err = ENODEV;
 		} else {
-			for (uint32_t off = 0; off < len && !err; off += 4096) err = vfRelayGgttUpdate(ggtt + off, vfScratchPte);
+			for (uint32_t off = 0; off < len && !err; off += 4096) err = vfRelayGgttUpdate(ggtt + off, sp);
 			if (err) say("VF ggttClear: relay update at 0x%x failed (%d)\n", ggtt, err);
 		}
 		IOLockUnlock(gGgttLock);
 		xeGgttInvalWait(xeGgttInvalidate(gt));
+		if (err) {
+			// The relay update did not complete: keep the record (and its DMA mapping) pinned until the entry is replaced.
+			say("VF ggttClear: 0x%x failed (%d), old record/DMA kept pinned\n", ggtt, err);
+			return;
+		}
 	} else {
 		for (uint32_t off = 0; off < len; off += 4096) ggttPteWrite(regs, ggtt + off, 0);
 		(void)gsm[ggtt >> 12];
@@ -2642,7 +2767,16 @@ int IntelXe::gtReset() {
 }
 
 void IntelXe::gtStop() {
-	if (!up || !mapBar0() || !forcewake(true)) return;
+	if (!up || !mapBar0()) return;
+	if (gIsVf) {
+		// GDRST is PF-only and dropped on a VF: stop both GuCs through the PF's VF reset action instead.
+		const int e0 = vfGucReset(0);
+		const int em = mediaOn() ? vfGucReset(MEDIA_GT_GSI_OFFSET) : 0;
+		LOG("shutdown: VF stopped by GuC VF reset (primary %d%s%s)", e0, mediaOn() ? ", media " : "",
+			mediaOn() ? (em ? "failed" : "stopped") : "not up");
+		return;
+	}
+	if (!forcewake(true)) return;
 	wr(0x941c, 1);   // GDRST: GRDOM_FULL
 	uint32_t g = 0;
 	waitFor(0x941c, 1, 0, 500000, &g);
@@ -3189,28 +3323,13 @@ int IntelXe::loadGuc(bool full, uint32_t gt) {
 }
 
 // xe_guc_mmio_send_recv: request in VF_SW_FLAG(0..3), notify through GUC_HOST_INTERRUPT, reply in VF_SW_FLAG(0)
-// (ORIGIN = GuC; type 7 success with DATA0 27:0, 6 failure, 3 busy, 5 retry). The media GuC has its own
-// MED_VF_SW_FLAG(n) and MED_GUC_HOST_INTERRUPT (xe_guc_mmio_send_recv, xe_guc_comm_init_early); the primary's
-// VF_SW_FLAG0/GUC_HOST_INTERRUPT are in IntelXe.h.
-
+// (ORIGIN = GuC; type 7 success with DATA0 27:0, 6 failure, 3 busy, 5 retry). One shared exchange (gucMmioExchange,
+// xe_vf.cpp) holds the per-GT MMIO lock and retries RETRY/lost-zero replies for both the primary and media GuC.
 int IntelXe::mmioSend(const uint32_t *req, uint32_t len, uint32_t *reply, uint32_t gt) {
-	const uint32_t flag0 = gt ? MED_VF_SW_FLAG0 : VF_SW_FLAG0;
-	for (uint32_t i = 0; i < len; i++) wr(flag0 + 4 * i, req[i]);
-	(void)rd(flag0 + 12);
-	wr(gt ? MED_GUC_HOST_INTERRUPT : GUC_HOST_INTERRUPT, 0);
-	uint32_t h;
-	if (!waitFor(flag0, 1u << 31, 1u << 31, 50000, &h)) {
-		say("MMIO 0x%04x: no reply (0x%08x)\n", req[0] & 0xffff, h);
-		return ETIMEDOUT;
-	}
-	if (((h >> 28) & 7) == 3) waitFor(flag0, 6u << 28, 6u << 28, 2000000, &h);
-	uint32_t type = (h >> 28) & 7;
-	if (type == 7) {
-		if (reply) *reply = h & 0x0fffffff;
-		return 0;
-	}
-	say("MMIO 0x%04x: %s 0x%08x\n", req[0] & 0xffff, type == 6 ? "failure" : type == 5 ? "retry" : "unexpected reply", h);
-	return EIO;
+	uint32_t r[4] = {};
+	const int err = gucMmioExchange(req, len, r, gt, gt ? "media MMIO" : "MMIO");
+	if (!err && reply) *reply = r[0] & 0x0fffffff;
+	return err;
 }
 
 // CT buffers (xe_guc_ct.c): one allocation, H2G descriptor at 0, G2H descriptor at 2 KB, H2G ring 4 KB at 4 KB,
@@ -3613,7 +3732,7 @@ int IntelXe::engineStateReport() {
 	say("RCU_MODE 0x%08x CCS_MODE 0x%08x; XEHP_FUSE4 0x%08x (CCS_EN 0x%x, CFEG_WMTP_DISABLE %u)\n", rd(0x14800),
 		rd(0x14804), rd(0x9114), (rd(0x9114) >> 16) & 0xf, (rd(0x9114) >> 20) & 1);
 	forcewake(false);
-	if (!mCtOn) {
+	if (!mediaOn()) {
 		say("media GT not up: video engines not read\n");
 		return 0;
 	}
@@ -3633,7 +3752,7 @@ int IntelXe::idledlyStep() {
 	if (!forcewake(true)) return ETIMEDOUT;
 	adjustIdledlyAll(0, false);
 	forcewake(false);
-	if (!mCtOn) {
+	if (!mediaOn()) {
 		say("media GT not up: video engines left alone\n");
 		return 0;
 	}
@@ -4085,11 +4204,11 @@ int IntelXe::mediaGucLoad() {
 	if (!mMiscMem) return ENOMEM;
 	if (gIsVf) {
 		if (!gVfMedia) return ENODEV;
-		if (mCtOn) return 0;
+		if (mediaOn()) return 0;
 		const int berr = vfMediaBootstrap();
 		if (berr) return berr;
 	} else {
-		mCtOn = false;
+		__atomic_store_n(&mCtOn, false, __ATOMIC_RELEASE);
 		if (!forcewake(true, M)) return ETIMEDOUT;
 	}
 	uint32_t g = rd(M + GMD_ID), fuse = rd(M + GT_VEBOX_VDBOX_DISABLE);   // Xe_HP+: enable bits, VDBOX 7:0, VEBOX 19:16
@@ -4099,14 +4218,14 @@ int IntelXe::mediaGucLoad() {
 		(g >> 14) & 0xff, g & 0x3f, mVdbox, mVebox, rd(M + GUC_STATUS), rd(M + 0xa210));
 	if (!mVdbox || __builtin_popcount(mVdbox) + __builtin_popcount(mVebox) > 4) {
 		say("unexpected media engine set\n");
-		if (gIsVf) { mCtOn = false; return ENODEV; }
+		if (gIsVf) { __atomic_store_n(&mCtOn, false, __ATOMIC_RELEASE); return ENODEV; }
 		forcewake(false, M);
 		return ENODEV;
 	}
 	int err = ggttMap(mMiscMem, mMiscG, M);
 	if (err || !mediaEngineWake(true)) {
 		mediaEngineWake(false);
-		if (gIsVf) { mCtOn = false; return err ? err : ETIMEDOUT; }
+		if (gIsVf) { __atomic_store_n(&mCtOn, false, __ATOMIC_RELEASE); return err ? err : ETIMEDOUT; }
 		forcewake(false, M);
 		return err ? err : ETIMEDOUT;
 	}
@@ -4158,6 +4277,10 @@ int IntelXe::mediaGucLoad() {
 		mHucOn = (rd(M + HUC_KERNEL_LOAD_INFO) & 1) != 0;
 		say("media GT (VF): %u engine(s), HuC load info 0x%08x (%s)\n", gNumMediaEngines, rd(M + HUC_KERNEL_LOAD_INFO),
 			mHucOn ? "running" : "not authenticated");
+		// Publish mCtOn last: mediaUp()'s lockless early test and the queries see the engine list only when it is filled.
+		mTlbDone = tlbSeqno;
+		__atomic_store_n(&mCtOn, true, __ATOMIC_RELEASE);
+		xeTlbWordPublish();
 		return 0;
 	}
 	forcewake(false, M);
@@ -4169,7 +4292,7 @@ int IntelXe::mediaGucLoad() {
 		// A freshly loaded GuC holds no translations: invalidations issued while it was down count as done for it, or
 		// whatever waits for one would wait for a reply it never gets.
 		mTlbDone = tlbSeqno;
-		mCtOn = true;
+		__atomic_store_n(&mCtOn, true, __ATOMIC_RELEASE);
 		xeTlbWordPublish();   // tlbinring: the media GuC counts again (xeTlbDoneBoth)
 		mediaPcStart();   // xe_uc_load_hw: xe_guc_pc_start, xe_guc_rc_enable, then xe_huc_auth(XE_HUC_AUTH_VIA_GUC)
 		// xe_gt_idle_enable_pg for the media GT: MEDIA_POWERGATE_ENABLE, and VDN_HCP/VDN_MFXVDENC_POWERGATE_ENABLE for each
@@ -4352,7 +4475,7 @@ void IntelXe::mediaFreqReport() {
 		flushRange(mSlpcMem->getBytesNoCopy(), 64);
 		state = static_cast<volatile uint32_t *>(mSlpcMem->getBytesNoCopy())[1];
 	}
-	say(" MHz; media GuC %s, SLPC %s (state %u), HuC load info 0x%08x\n", mCtOn ? "up" : "down", mSlpcOn ? "on" : "off",
+	say(" MHz; media GuC %s, SLPC %s (state %u), HuC load info 0x%08x\n", mediaOn() ? "up" : "down", mSlpcOn ? "on" : "off",
 		state, rd(M + HUC_KERNEL_LOAD_INFO));
 	forcewake(false, M);
 }
@@ -4363,13 +4486,13 @@ void IntelXe::mediaFreqReport() {
 // and GT queries ask on every call).
 static uint64_t gMediaFailedAt;
 bool IntelXe::mediaUp() {
-	if (mCtOn) return true;
+	if (mediaOn()) return true;
 	uint64_t now;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
 	if (gMediaFailedAt && now - gMediaFailedAt < 10000000000ull) return false;
 	IOLockLock(gDevLock);
 	int err = 0;
-	if (!mCtOn) {
+	if (!mediaOn()) {
 		say("media bring-up\n");
 		err = mediaGucLoad();
 		if (err) {
@@ -4378,7 +4501,7 @@ bool IntelXe::mediaUp() {
 		}
 	}
 	IOLockUnlock(gDevLock);
-	return !err && mCtOn;
+	return !err && mediaOn();
 }
 
 // First media batch, as step 6 on BCS0: an LRC per video decode engine (16 KB ring, PPHWSP, xe2_xcs_offsets image at
@@ -4386,7 +4509,7 @@ bool IntelXe::mediaUp() {
 // a GGTT dword the ring writes with MI_STORE_DATA_IMM. Context ids 0/1 in the media GuC's own id space.
 int IntelXe::mediaFirstBatch() {
 	constexpr uint32_t M = MEDIA_GT_GSI_OFFSET, stride = ringSize + lrcSize;
-	if (!mCtOn) {
+	if (!mediaOn()) {
 		say("media GuC not up: run step 14 first\n");
 		return ENXIO;
 	}
@@ -4535,7 +4658,7 @@ void IntelXe::irqGtEnable() {
 	wr(CCS0_CCS1_INTR_MASK, ~(common << 16 | common));
 	wr(GUC_SG_INTR_ENABLE, (1u << 15) << 16);
 	wr(GUC_SG_INTR_MASK, rd(GUC_SG_INTR_MASK) & ~((1u << 15) << 16));
-	if (mCtOn) mediaIrqEnable();
+	if (mediaOn()) mediaIrqEnable();
 }
 
 void IntelXe::irqTeardown() {
@@ -4631,7 +4754,7 @@ void IntelXe::irqHandle() {
 	gStats.irqs++;
 	if (gtEvent || g2h[0] || g2h[1]) gStats.gtIrqs++;
 	if (g2h[0]) gucPollGt(0);
-	if (g2h[1] && mCtOn) gucPollGt(MEDIA_GT_GSI_OFFSET);
+	if (g2h[1] && mediaOn()) gucPollGt(MEDIA_GT_GSI_OFFSET);
 	xeIrqEvent(gtEvent);
 	irqActive = 0;
 }
@@ -4640,13 +4763,16 @@ void IntelXe::irqHandle() {
 // per vector in the memirq page. This VF has MSI only, so Linux uses one 4 KB page shared by all engines and
 // distinguishes them by each engine's irq_offset (RCS0=0, BCS0=15, CCS=4, VCS=32, VECS=63). The page is CPU-mapped
 // uncached (allocUC) and GPU PAT 2 (UC on Xe_LPG), so no cacheline flush is needed or allowed to write back stale bytes.
-static uint32_t memirqClassOffset(uint16_t drmClass) {
-	switch (drmClass) {
-		case 0: return 0;    // INTR_RCS0 (bit 0)
-		case 1: return 15;   // INTR_BCS(0) (bit 15)
-		case 4: return 4;    // INTR_CCS(0) (bit 4)
-		case 2: return 32;   // INTR_VCS(0) (bit 0 of GT_INTR_DW1)
-		case 3: return 63;   // INTR_VECS(0) (bit 31 of GT_INTR_DW1)
+// Per-engine / per-instance source byte in the VF memirq page (xe_irq_regs.h / xe_hw_engine.c irq_offset):
+// RCS0=0, BCS(0..7)=15-0, CCS(0..3)=4..7, VCS(0..7)=32..39, VECS(0..3)=63..60. The LRC block points every engine
+// at the page start; hardware adds its own irq_offset for source/status.
+static uint32_t memirqEngineOffset(const XeEngine &e) {
+	switch (e.drmClass) {
+		case 0: return 0;                    // INTR_RCS0 (bit 0)
+		case 1: return e.phys < 8 ? 15 - e.phys : 15;   // INTR_BCS(x) (bit 15-x); our BCS0 phys 0
+		case 4: return 4 + (e.phys & 3);     // INTR_CCS(x) (bit 4+x)
+		case 2: return 32 + (e.phys & 7);    // INTR_VCS(x) (bit x of GT_INTR_DW1)
+		case 3: return 63 - (e.phys & 3);    // INTR_VECS(x) (bit 31-x of GT_INTR_DW1)
 		default: return 0;
 	}
 }
@@ -4657,48 +4783,54 @@ void IntelXe::irqMemirq() {
 	if (!base) return;
 	irqActive = 1;
 	__asm__ __volatile__("mfence" : : : "memory");
-	bool gtEvent = false, g2h = false;
-	auto take = [](volatile uint8_t *p) {
-		const uint8_t v = *p;
-		if (v) *p = 0;
-		return v != 0;
-	};
-	for (uint32_t i = 0; i < gNumEngines; i++) {
-		const XeEngine &e = gEngines[i];
-		if (e.gt) continue;
-		const uint32_t off = memirqClassOffset(e.drmClass);
-		volatile uint8_t *src = base + 0x400 + off;
-		volatile uint8_t *st = base + off * 16;
-		if (take(src)) {
-			if (take(st)) gtEvent = true;   // GT_RENDER_USER_INTERRUPT = bit 0 -> status byte 0
+	// A set source byte means an interrupt is waiting: do not require the status byte to be visible too (the
+	// hardware may publish source first; requiring status drops the event, live src24 > st24 4,884 on 2026-12-24).
+	// Clear every source byte so an unhandled/unknown source cannot leave irqPending() true forever.
+	uint64_t src = 0;
+	for (uint32_t i = 0; i < 64; i++) {
+		if (base[0x400 + i]) {
+			base[0x400 + i] = 0;
+			src |= 1ull << i;
 		}
 	}
-	// GuC: source at +0x400 + ilog2(INTR_GUC=25), status at +25*16; GUC_INTR_GUC2HOST is bit 15 -> status byte 15.
-	volatile uint8_t *gsrc = base + 0x400 + 25;
-	volatile uint8_t *gst = base + 25 * 16;
-	if (take(gsrc)) {
-		if (take(gst + 15)) g2h = true;
+	auto clearStatus = [](volatile uint8_t *p) {
+		if (*p) *p = 0;
+	};
+	bool gtEvent = false, g2h = false, mediaG2h = false;
+	auto engineEvent = [&](const XeEngine &e) {
+		const uint32_t off = memirqEngineOffset(e);
+		if (off < 64 && (src & (1ull << off))) {
+			clearStatus(base + off * 16);   // GT_RENDER_USER_INTERRUPT = bit 0 -> status byte 0
+			gtEvent = true;
+		}
+	};
+	for (uint32_t i = 0; i < gNumEngines; i++) engineEvent(gEngines[i]);
+	const uint32_t nm = __atomic_load_n(&gNumMediaEngines, __ATOMIC_ACQUIRE);
+	for (uint32_t i = 0; i < nm && i < 4; i++) engineEvent(gMediaEngines[i]);
+	// Primary GuC: source 25, status vector 25*16 + 15 (GUC_INTR_GUC2HOST = bit 15).
+	if (src & (1ull << 25)) {
+		clearStatus(base + 25 * 16 + 15);
+		g2h = true;
 	}
-	// Media GuC has its own memirq source/status when intelxe_media_memirq programmed the KLVs: INTR_MGUC = bit 24,
-	// source at +0x400 + 24, status vector at +24*16; GUC_INTR_GUC2HOST is bit 15 -> status byte 24*16 + 15 (0x18f).
-	// Clear the source first, then the status byte, exactly as the primary above. If the KLVs are not programmed the
-	// byte is zero, so this is free; if they are programmed and the flag is later turned off, we must still clear it or
-	// irqPending() would see source 24 set forever.
-	volatile uint8_t *mgsrc = base + 0x400 + 24;
-	volatile uint8_t *mgst = base + 24 * 16;
-	if (take(mgsrc)) {
+	// Media GuC: source 24, status vector 24*16 + 15 (INTR_MGUC / GUC_INTR_GUC2HOST). The counters record a
+	// source without a visible status byte, the race the old handler silently dropped.
+	if (src & (1ull << 24)) {
+		volatile uint8_t *mgst = base + 24 * 16 + 15;
+		if (*mgst) {
+			*mgst = 0;
+			__atomic_fetch_add(&gTlbMemirqSt24, 1u, __ATOMIC_RELAXED);
+		}
 		__atomic_fetch_add(&gTlbMemirqSrc24, 1u, __ATOMIC_RELAXED);
-		if (take(mgst + 15)) __atomic_fetch_add(&gTlbMemirqSt24, 1u, __ATOMIC_RELAXED);
+		mediaG2h = true;
 	}
 	__asm__ __volatile__("mfence" : : : "memory");
 	irqCount++;
 	gStats.irqs++;
-	if (gtEvent || g2h) gStats.gtIrqs++;
+	if (gtEvent || g2h || mediaG2h) gStats.gtIrqs++;
 	if (g2h) gucPollGt(0);
-	// Media G2H (TLB_INVALIDATION_DONE, context events) is drained here on every primary interrupt and on its own
-	// memirq source 24 when intelxe_media_memirq is on; otherwise it waited for a 2 ms wait fallback or the 2.25 s TLB
-	// stall watchdog while primary interrupts kept the waiter awake. Keep the unconditional poll as the backstop.
-	if (mCtOn) gucPollGt(MEDIA_GT_GSI_OFFSET);
+	// Media G2H (TLB_INVALIDATION_DONE, context events) is drained here when its own source fires even before
+	// mCtOn is published, and as the backstop on every primary interrupt while media is up.
+	if (mediaOn() || mediaG2h) gucPollGt(MEDIA_GT_GSI_OFFSET);
 	xeIrqEvent(gtEvent);
 	irqActive = 0;
 }
@@ -4772,7 +4904,7 @@ int IntelXe::pciDump() {
 
 extern "C" {
 static IOLock **const kLocks[] = {&gDevLock, &gH2gLock[0], &gH2gLock[1], &gG2hLock[0], &gG2hLock[1], &gFwLock, &gSayLock,
-	&gDispLock, &gGgttLock, &gPmtLock, &gAspmLock, &gPcodeLock};
+	&gDispLock, &gGgttLock, &gPmtLock, &gAspmLock, &gPcodeLock, &gVfMmioLock[0], &gVfMmioLock[1]};
 kern_return_t IntelXe_stop(kmod_info_t *, void *);
 kern_return_t IntelXe_start(kmod_info_t *, void *) {
 	bool ok = true;

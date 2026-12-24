@@ -2702,7 +2702,7 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
 }
 #include <sys/sysctl.h>
 /* A GPU with no display of its own (laptops whose screen is on the Intel or AMD GPU; the kernel sets
-   debug.nvaccel_headless) hands frames to that GPU's WindowServer, which reads an IOSurface from system memory and
+   debug.nmxaccel_headless) hands frames to that GPU's WindowServer, which reads an IOSurface from system memory and
    cannot page our VRAM copy off. Apple's two-GPU Macs copy the discrete GPU's frames the same way. So on such a GPU,
    IOSurface textures are private per process and copied out after every GPU write. */
 static int nvmtl_gpu_headless(void)
@@ -2711,10 +2711,16 @@ static int nvmtl_gpu_headless(void)
     /* AMD/Intel (NMXAccel) used to be "always an app-only GPU" (WindowServer draws into NMXGPU's
        framebuffer) - but in a VM whose display IS this accelerator's virtual framebuffer that premise is
        false, and copying every IOSurface out per process keeps WindowServer's frames from our scanout
-       surfaces. The kernel's answer (debug.nvaccel_headless) decides; absent, the old 1 is kept. */
-    if (h < 0) { int v = 0; size_t n = sizeof v; h = sysctlbyname("debug.nvaccel_headless", &v, &n, NULL, 0) == 0 && v;
-                 if (h) nvlog("headless GPU: the display belongs to another GPU - IOSurfaces are copied out to system memory");
-                 else if (nvmtl_vk_vendor() != 0x10de) nvlog("AMD/Intel GPU: the kernel reports a display on this accelerator - IOSurfaces stay shared"); }
+       surfaces. The kernel's answer (debug.nmxaccel_headless) decides; absent, the old 1 is kept. */
+    if (h < 0) {
+        int v = 0; size_t n = sizeof v;
+        const int nv = nvmtl_vk_vendor() == 0x10de;
+        const char *name = nv ? "debug.nvaccel_headless" : "debug.nmxaccel_headless";
+        if (sysctlbyname(name, &v, &n, NULL, 0) == 0) h = v ? 1 : 0;
+        else h = nv ? 0 : 1;   /* AMD/Intel: absent keeps the old app-only GPU default (iOSurface copies) */
+        if (h) nvlog("headless GPU: the display belongs to another GPU - IOSurfaces are copied out to system memory");
+        else if (!nv) nvlog("AMD/Intel GPU: the kernel reports a display on this accelerator - IOSurfaces stay shared");
+    }
     return h;
 }
 /* B580 (ANV): IOSurfaces live in one VRAM backing per surface when Mesa has the entry points, implicit sync works

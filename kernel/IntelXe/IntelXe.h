@@ -23,6 +23,7 @@
 // ctSetup); both in dwords, the CT buffers' unit.
 static constexpr uint32_t kH2gBytes = 4096;
 static constexpr uint32_t kH2gDwords = kH2gBytes / 4, kG2hDwords = 0x8000;
+static constexpr uint32_t kGuc2VfRelayFromPf = 0x5102;   // GUC2VF_RELAY_FROM_PF event (abi/guc_actions_sriov_abi.h)
 
 // BAR0 offsets (Linux v7.2 xe)
 static constexpr uint32_t GMD_ID = 0xd8c;                 // ARCH 31:22, RELEASE 21:14, REVID 5:0
@@ -138,7 +139,7 @@ private:
 	uint32_t mVdbox {0}, mVebox {0};   // enabled physical instances (GT_VEBOX_VDBOX_DISABLE on the media GT)
 	bool mCtOn {false};
 public:
-	void mediaDown() { mCtOn = mHucOn = mSlpcOn = false; }   // after suspend: reloaded by mediaUp on next use
+	void mediaDown() { __atomic_store_n(&mCtOn, false, __ATOMIC_RELEASE); mHucOn = mSlpcOn = false; }   // after suspend: reloaded by mediaUp on next use
 	int sensorsString(char *buf, size_t len);   // debug.intelxe.sensors: GT clock, temperatures, energy and power
 	void sensorsSample(XeSensorsSample *x);    // what sensors and sensors_raw report (xe_sensors.h); takes gDevLock
 	void sensorsSampleLocked(XeSensorsSample *x);
@@ -158,6 +159,11 @@ private:
 	uint32_t vfMediaGmdid {0}, vfMediaGucVersion {0};   // media GT (gt1): GMD_ID KLV and GuC ABI version on its own MMIO channel
 	int32_t vfSchedGroups {-1};
 	uint32_t vfRelayId {0};
+	// CT relay reply mailbox (vfCtRelayHandshake): gucPollGt stores a GUC2VF_RELAY_FROM_PF event for the id a waiter
+	// expects (gG2hLock[gt] protects), so the interrupt handler cannot consume the reply before the waiter runs.
+	uint32_t vfRelayWantId[2] {}, vfRelayReplyN[2] {};
+	uint32_t vfRelayReply[2][64] {};
+	bool vfRelayDone[2] {};
 	// The primary GuC's CT relay is up (vfCtRelayHandshake succeeded, cleared by every ctSetup/vfGtReset): what
 	// Linux's VF xe_uc_load_hw sets as guc->submission_state.enabled before xe_gt_record_default_lrcs, and the
 	// gate for VF GGTT TLB invalidations (xeGgttInvalidate), which the PF's GuC applies to our relayed PTEs.
@@ -192,6 +198,8 @@ private:
 	int vfDeviceInit();   // xe_core.cpp: the VF's share of bringUp (memory, GGTT, interrupts)
 	uint32_t vfRegRead(uint32_t off);   // rd() on a VF: the PF's runtime value, else MMIO (xe_gt_sriov_vf_read32)
 	int vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4], uint32_t gt = 0);
+	int gucMmioExchange(const uint32_t *req, uint32_t len, uint32_t reply[4], uint32_t gt, const char *who);
+	int vfRelayWait(uint32_t rid, uint32_t timeoutMs, uint32_t *buf, uint32_t *got, uint32_t gt = 0);
 	int vfGucReset(uint32_t gt = 0);
 	int vfGucMatchVersion(uint32_t *found, uint32_t gt = 0);
 	int vfQueryKLV(uint32_t key, uint32_t *value, uint32_t len, uint32_t gt = 0);
@@ -202,7 +210,6 @@ private:
 	int vfRelayGgttUpdate(uint32_t offset, uint64_t pte);
 	void vfGgttPlan();         // our fixed GGTT slots against the PF's window (read-only)
 	void vfSubmissionPlan();   // the PF's context/doorbell ranges against what the driver numbers
-	int ctRecv(uint32_t *buf, uint32_t bufLen, uint32_t *got, uint32_t wantAction, uint32_t timeoutMs, uint32_t gt = 0);
 	int vfCtRelayHandshake(uint32_t gt = 0);
 	int pcodeInitStatus();         // takes gPcodeLock
 	int pcodeInitStatusLocked();   // caller holds gPcodeLock
@@ -224,6 +231,7 @@ private:
 	// rb8d inval: nullptr waits for the GGTT invalidation inside; else its seqno goes there for the caller to wait for
 	// (xeGgttInvalWait) once it has dropped its locks
 	int ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt = 0, uint32_t *inval = nullptr);
+	uint64_t ggttScratchPteLocked();   // VF cleared-PTE scratch page; caller holds gGgttLock
 	int ggttMapVram(uint64_t dpa, uint32_t len, uint32_t ggtt, uint32_t gt = 0, bool uc = false, uint32_t *inval = nullptr);
 	IOBufferMemoryDescriptor *alloc(size_t len, bool contiguous);
 	IOBufferMemoryDescriptor *allocUC(size_t len);
@@ -304,6 +312,8 @@ public:
 	void gucOptInFeatures();  // xe_guc_opt_in_features_enable: OPT_IN_FEATURE_KLV (CAT error type), PF and VF
 	bool up {false};
 	bool vfCtReady() const { return vfCtUp; }   // the VF's CT relay handshake is done (xeGgttInvalidate)
+	uint32_t vfGucFwVersion() const { return vfGucVersion; }   // negotiated VF GuC version (query UC_FW_VERSION)
+	uint32_t vfMediaGmdidValue() const { return vfMediaGmdid; }   // media GT GMD_ID KLV (query GT_LIST)
 	uint16_t devId {0}, revId {0};
 	IOPCIDevice *pciDevice() { return pci; }
 	IOMemoryMap *vramMap() { return bar2; }
@@ -344,7 +354,7 @@ public:
 	IOBufferMemoryDescriptor *allocSys(size_t len, bool contiguous) { return alloc(len, contiguous); }
 	bool fwOn(bool on) { return forcewake(on); }
 	// Media GT for video queues: loaded on first use (mediaUp), GT + VDBOX/VEBOX forcewake (mediaWake, counted).
-	bool mediaOn() { return mCtOn; }
+	bool mediaOn() const { return __atomic_load_n(&mCtOn, __ATOMIC_ACQUIRE); }
 	bool hucRunning() { return mHucOn; }
 	uint32_t hucVer {0};   // CSS sw_version of the uploaded HuC (major 23:16, minor 15:8, patch 7:0)
 	bool mediaUp();
@@ -389,9 +399,16 @@ static constexpr uint32_t fwG = 0x800000, adsG = 0x900000, ctG = 0x1400000, misc
 static constexpr uint32_t hwspOff = 0, targetOff = 0x1000;                             // inside misc
 static constexpr uint32_t ringSize = 0x4000, lrcSize = 0x2000;                         // copy class: PPHWSP + 1 page
 // GGTT window per exec queue LRC: ring + context image (Xe_LPG render/compute: PPHWSP + 13 pages = 0xE000;
-// Xe2: 3-4 pages) with room to spare. kSlots: the slot index space (one LRC window and one seqno qword per slot);
-// 1024 x 0x20000 fills the same 128 MB LRC pool that 4096 x 0x8000 did.
-static constexpr uint32_t lrcSlotBytes = 0x20000, kSlots = 1024;
+// Xe2: 3-4 pages) with room to spare. The 128 MB LRC pool holds either 4096 slots x 32 KB on Xe2 or 1024 slots x
+// 128 KB on Xe_LPG (this VF); slot index space is one LRC window and one seqno qword per slot.
+static constexpr uint32_t kLrcSlotBytesXe2 = 0x8000, kLrcSlotBytesXelpg = 0x20000;
+static constexpr uint32_t kSlots = 4096, kSlotsVf = 1024;
+static inline uint32_t xeLrcSlotBytes(uint16_t graphicsVerx100) {
+	return graphicsVerx100 >= 2000 ? kLrcSlotBytesXe2 : kLrcSlotBytesXelpg;
+}
+static inline uint32_t xeSlotLimit(uint16_t graphicsVerx100) {
+	return graphicsVerx100 >= 2000 ? kSlots : kSlotsVf;
+}
 // Misc pages: BCS0 HWSP at 0, test target at 0x1000, per-engine HWSPs from 0x2000 (RCS0, CCS0-3), zeroed golden
 // contexts per GuC class (xe_gt_lrc_size: copy 8 KB, render 16 KB, compute 12 KB on Xe2).
 // Golden contexts: copy 8 KB at 0x8000, render and compute 14 pages each above it (miscSize leaves room).
@@ -449,6 +466,7 @@ extern int gSlpcMin, gSlpcMax, gSlpcIgnoreEff, gSlpcStrategy, gSlpcProfile, gSlp
 extern int gGucRc, gRc6Ctl, gFwHold, gMmioAddr, gRangeInval, gHugePages, gCtxPolicies, gJobTimeoutMs, gRcYield;
 extern int gPtPat, gPteAe;   // A/B levers for the page-table encoding (xe_core.cpp)
 extern int gBoMapMode;       // debug.intelxe.bo_map: CPU cache mode of system BO user mappings (xe_core.cpp)
+extern int gTrace;           // debug.intelxe.trace: 1 = verbose per-job/per-GGTT-page diagnostics (off by default)
 extern int gVfGgttBatch;     // the golden job runs a GGTT batch instead of a ring-only job (xe_core.cpp)
 extern int gVfEngRegs;       // debug.intelxe.vf_engregs: 1 = write VF engine registers as before (default 0: skipped, as Linux xe)
 extern int gVfRpcs;          // debug.intelxe.rpcs: raw CTX_R_PWR_CLK_STATE for VF render contexts (0 = unchanged)
@@ -500,8 +518,9 @@ extern int gNonpriv;
 // Locks (IntelXe_start). gDevLock: bring-up, media bring-up, debug steps. gH2gLock/gG2hLock: the two directions of each
 // GuC's CT (primary 0, media 1). gFwLock: forcewake reference counts. gSayLock: the step report and G2H log. gDispLock:
 // IntelXeFB's display interrupt handler. Order and the rest: xe_core.cpp.
-extern IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock;
+extern IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock, *gVfMmioLock[2];
 extern int gIrqWanted;
+bool vfLiveEnabled();       // xe_vf.cpp: intelxe_vf_relay boot-arg enabled the VF bring-up (kill switch)
 void vfSysctlUnregister();   // xe_vf.cpp: drops debug.intelxe.vf_relay (stop, before its parent node)
 bool vfBootPending();        // xe_vf.cpp: intelxe_vf_relay boot-arg asked for a bring-up start() must enter later
 void vfBootRun();            // xe_vf.cpp: that bring-up, on the thread call start() entered

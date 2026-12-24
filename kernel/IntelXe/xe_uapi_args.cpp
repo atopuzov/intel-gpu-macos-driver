@@ -45,14 +45,13 @@ int xeGemCreateCheck(const drm_xe_gem_create &g, uint32_t memRegionMask, uint16_
 	if (g.pad[0] || g.pad[1] || g.pad[2] || g.reserved[0] || g.reserved[1]) return EINVAL;
 	if ((g.placement & ~memRegionMask) || !g.placement) return EINVAL;   // at least one valid placement
 	if (g.flags & ~kFlags) return EINVAL;
+	// xe_bo.c xe_gem_create_ioctl: NO_COMPRESSION is EOPNOTSUPP below graphics 20 (the pad check above runs first).
+	if ((g.flags & DRM_XE_GEM_CREATE_FLAG_NO_COMPRESSION) && graphicsVerx100 < 2000) return EOPNOTSUPP;
 	if (g.handle) return EINVAL;
 	if (!g.size) return EINVAL;
 	if (g.size & 0xfff) return EINVAL;   // ~PAGE_MASK (size > SIZE_MAX cannot happen with a 64-bit size_t)
-	// NO_COMPRESSION is a hint ("do not map this BO with a compressed PAT"), not a platform feature: on a GPU
-	// without compression entries it changes nothing, and Mesa ANV sets it on Xe_LPG too (the oracle xe does not
-	// refuse it anywhere in GEM_CREATE). WAS EOPNOTSUPP below graphics 20 - that refused ANV's device creation.
-
-	(void)graphicsVerx100;
+	// NO_COMPRESSION is a hint ("do not map this BO with a compressed PAT") and xe refuses it below graphics 20
+	// with EOPNOTSUPP (xe_bo.c:3809-3811). The pad check above must win over this one (tests/uapi_test.cpp).
 	const bool vram = g.placement & 2;   // bo_flags & XE_BO_FLAG_VRAM_MASK
 	if ((g.flags & DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM) && !vram) return EINVAL;
 	if (!g.cpu_caching || g.cpu_caching > DRM_XE_GEM_CPU_CACHING_WC) return EINVAL;

@@ -78,7 +78,7 @@ int main(int argc, char **argv) {
 	uint32_t bo = gem(0x10000, 1, 0, DRM_XE_GEM_CPU_CACHING_WB);
 	uint32_t *w = map(bo, 0x10000);
 	if (!w) return 1;
-	CHECK(bind(vc.vm_id, bo, va, 0x10000, 2));
+	CHECK(bind(vc.vm_id, bo, va, 0x10000, 3));   // PAT 3 = XE_CACHE_WB on Xe_LPG (built for the ARL VF)
 	w[0x100 / 4] = 0;
 	uint32_t n = 0;
 	w[n++] = 0x20 << 23 | 2;                  // MI_STORE_DATA_IMM, 1 dword, PPGTT

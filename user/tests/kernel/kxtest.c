@@ -135,6 +135,8 @@ int main(int argc, char **argv) {
 			mem->mem_regions[i].instance, mem->mem_regions[i].total_size >> 20, mem->mem_regions[i].cpu_visible_size >> 20);
 	printf("gt0: refclk %u Hz, IP %u.%u; hwconfig %u bytes; topology %u bytes\n", gts->gt_list[0].reference_clock,
 		gts->gt_list[0].ip_ver_major, gts->gt_list[0].ip_ver_minor, hwsz, topsz);
+	// XE_CACHE_WB PAT index: 2 on Xe2 (BMG), 3 on Xe_LPG (this VF); a WB BO bound with the other is refused.
+	const uint16_t wbPat = gts->gt_list[0].ip_ver_major >= 20 ? 2 : 3;
 
 	struct drm_xe_vm_create vc = {0};
 	CHECK(xioctl(DRM_IOCTL_XE_VM_CREATE, &vc));
@@ -143,8 +145,8 @@ int main(int argc, char **argv) {
 		// GPU load for frequency tests: a 4 MB batch of 65535 MI_STORE_DATA_IMM, submitted N times on the render queue.
 		uint32_t lb = gem(0x400000, 1, 0, DRM_XE_GEM_CPU_CACHING_WB), lt = gem(0x1000, 1, 0, DRM_XE_GEM_CPU_CACHING_WB);
 		uint32_t *lbb = map(lb, 0x400000);
-		CHECK(bind(vc.vm_id, lb, 0x1000000, 0x400000, 2));
-		CHECK(bind(vc.vm_id, lt, 0x2000000, 0x1000, 2));
+		CHECK(bind(vc.vm_id, lb, 0x1000000, 0x400000, wbPat));
+		CHECK(bind(vc.vm_id, lt, 0x2000000, 0x1000, wbPat));
 		uint32_t k = 0;
 		uint32_t stores = argc > 3 ? (uint32_t)atoi(argv[3]) : 65535;
 		for (uint32_t i = 0; i < stores; i++) {
@@ -185,8 +187,8 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "map failed\n");
 		return 1;
 	}
-	CHECK(bind(vc.vm_id, batch, batchVa, 0x10000, 2));
-	CHECK(bind(vc.vm_id, target, 0x200000, 0x1000, 2));
+	CHECK(bind(vc.vm_id, batch, batchVa, 0x10000, wbPat));
+	CHECK(bind(vc.vm_id, target, 0x200000, 0x1000, wbPat));
 	CHECK(bind(vc.vm_id, vbo, 0x300000, 0x10000, 3));
 
 	tg[0] = 0;

@@ -63,7 +63,11 @@ static int vfSemIntrHandler SYSCTL_HANDLER_ARGS {
 	if (err || !req->newptr) return err;
 	if (v != 0 && v != 1) return EINVAL;
 	gVfSemIntr = v;
-	if (gVfDev && gVfDev->vfCtReady()) gVfDev->vfSemIntrApply();
+	if (gVfDev && gVfDev->vfCtReady()) {
+		if (gDevLock) IOLockLock(gDevLock);
+		gVfDev->vfSemIntrApply();
+		if (gDevLock) IOLockUnlock(gDevLock);
+	}
 	LOG("VF semaphore interrupts: debug.intelxe.vf_sem_intr=%d%s", v, gVfDev && gVfDev->vfCtReady() ? "" : " (applied at bring-up)");
 	return 0;
 }
@@ -77,14 +81,20 @@ static int vfMemirqHandler SYSCTL_HANDLER_ARGS {
 	const int old = gVfMemirq;
 	gVfMemirq = v;
 	if (v && gVfDev && gVfDev->vfCtReady()) {
+		if (gDevLock) IOLockLock(gDevLock);
 		const int perr = gVfDev->vfMemirqPrepare();
+		if (gDevLock) IOLockUnlock(gDevLock);
 		if (perr) {
 			gVfMemirq = old;
 			LOG("VF memirq: enable failed (%d)", perr);
 			return perr;
 		}
 	}
-	if (!v && gVfDev && gVfDev->up) gVfDev->irqGtEnable();   // back to the DG1 MMIO interrupt enables
+	if (!v && gVfDev && gVfDev->up) {   // back to the DG1 MMIO interrupt enables
+		if (gDevLock) IOLockLock(gDevLock);
+		gVfDev->irqGtEnable();
+		if (gDevLock) IOLockUnlock(gDevLock);
+	}
 	LOG("VF memirq: debug.intelxe.memirq=%d%s", v, v && !(gVfDev && gVfDev->vfCtReady()) ? " (prepared at bring-up)" : "");
 	return 0;
 }
@@ -104,8 +114,10 @@ static int vfMediaMemirqHandler SYSCTL_HANDLER_ARGS {
 	const int old = gVfMediaMemirq;
 	gVfMediaMemirq = v;
 	if (v && gVfDev && gVfDev->mediaOn()) {
+		if (gDevLock) IOLockLock(gDevLock);
 		int perr = gVfDev->vfMemirqPage(false);
 		if (!perr) perr = gVfDev->vfMemirqRegisterGt(MEDIA_GT_GSI_OFFSET);
+		if (gDevLock) IOLockUnlock(gDevLock);
 		if (perr) {
 			gVfMediaMemirq = old;
 			LOG("VF media memirq: enable failed (%d)", perr);
@@ -159,10 +171,11 @@ static constexpr uint32_t KLV_GGTT_START = 0x0001, KLV_GGTT_SIZE = 0x0002,
 // HXG message fields (abi/guc_messages_abi.h): ORIGIN bit 31 (host 0, GuC 1), TYPE 30:28. H2G: REQUEST 0,
 // FAST_REQUEST 2. G2H: RESPONSE_SUCCESS 7, RESPONSE_FAILURE 6, BUSY 3, RETRY 5.
 static constexpr uint32_t HXG_ORIGIN = 1u << 31;
-static constexpr uint32_t HXG_TYPE_SUCCESS = 7u, HXG_TYPE_FAILURE = 6u, HXG_TYPE_RETRY = 5u;
+static constexpr uint32_t HXG_TYPE_SUCCESS = 7u, HXG_TYPE_FAILURE = 6u, HXG_TYPE_RETRY = 5u, HXG_TYPE_BUSY = 3u;
+static constexpr uint32_t kGucRespVfMigrated = 0x107;   // XE_GUC_RESPONSE_VF_MIGRATED (abi/guc_errors_abi.h)
 // Relay transport actions (xe abi/guc_actions_sriov_abi.h): VF2GUC_RELAY_TO_PF carries the inner VF/PF message,
 // the PF's answer comes back as the GUC2VF_RELAY_FROM_PF event with the same relay id.
-static constexpr uint32_t VF2GUC_RELAY_TO_PF = 0x5103, GUC2VF_RELAY_FROM_PF = 0x5102;
+static constexpr uint32_t VF2GUC_RELAY_TO_PF = 0x5103;   // kGuc2VfRelayFromPf is in IntelXe.h
 static constexpr uint32_t kRelayTimeoutMs = 2000;   // xe RELAY_TIMEOUT_MSEC
 
 // The VF GGTT window base: added wherever a GGTT address is programmed into hardware (the relay OFFSET stays relative).
@@ -171,12 +184,11 @@ uint32_t gGgttBase;
 // ─── The GuC MMIO channel ───────────────────────────────────────────────────────────────────────────────────────
 // One MMIO HXG exchange on the VF's GuC channel (xe_guc_mmio_send_recv): the request dwords go into VF_SW_FLAG(0..3),
 // GUC_HOST_INTERRUPT notifies, the reply header and payload come back from the same registers. Unlike mmioSend this
-// keeps all four reply dwords - the KLV values and relay data live in flags 1..3 - and logs every outcome.
-// The MMIO GuC channel. The Windows driver's design (RE 2026-12-13, logs/archive: single poll with a ~1 s budget, NO
-// re-post on BUSY/RETRY while Linux re-posts) is the model: one request, a bounded wait, never a storm of re-posts.
-// The budgets are sysctls (debug.intelxe.vf_guc_wait_ms / vf_guc_busy_ms / vf_reset_tries) because a slow-to-answer
-// GuC and a wedged one look alike from here.
-int gVfGucWaitMs = 50, gVfGucBusyMs = 2000, gVfResetTries = 10, gVfGucRetries = 0, gVfResetDelayMs = 200;
+// keeps all four reply dwords - the KLV values and relay data live in flags 1..3 - and logs every outcome. Linux
+// re-posts on RETRY (with bounded backoff here, debug.intelxe.vf_guc_retries) and re-sends once when the scratch
+// registers read 0 after a reset; the wait/busy/reset budgets remain sysctls because a slow and a wedged GuC look
+// alike from here.
+int gVfGucWaitMs = 50, gVfGucBusyMs = 2000, gVfResetTries = 10, gVfGucRetries = 8, gVfResetDelayMs = 200;
 // debug.intelexe.vf_up_render_only: the copy engine's golden regularly never gets scheduled (the BCS flake); with 1
 // the VF is up once the render golden recorded, so the user-space tests can run despite it.
 int gVfUpRenderOnly = 0;
@@ -184,40 +196,78 @@ int gVfUpRenderOnly = 0;
 // state on the host survives it) it may answer RETRY forever while the rest of the relay is still usable. 1 skips
 // VF2GUC_VF_RESET and goes straight to the version match - try it before asking for a host reboot.
 int gVfSkipReset = 0;
-int IntelXe::vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4], uint32_t gt) {
+// One GuC MMIO exchange, shared by vfGucMmio (VF bring-up/queries, four reply dwords) and mmioSend (self-config,
+// carry a data0). The per-GT lock covers the whole exchange: the four VF_SW_FLAG registers are one channel and a
+// GGTT relay update, a CT setup and a reset must never interleave. Like xe_guc_mmio_send_recv, a RETRY reply is
+// re-posted with backoff (bounded by debug.intelxe.vf_guc_retries, default 8) and a zero scratch register after a
+// reset is re-sent once; failure 0x107 is recognised as VF_MIGRATED (migration recovery is not implemented here).
+int IntelXe::gucMmioExchange(const uint32_t *req, uint32_t len, uint32_t reply[4], uint32_t gt, const char *who) {
 	if (!bar0) return ENXIO;
 	if (len < 1 || len > 4) return EINVAL;
 	const uint32_t flag0 = gt ? MED_VF_SW_FLAG0 : VF_SW_FLAG0;
 	const uint32_t hostInt = gt ? MED_GUC_HOST_INTERRUPT : GUC_HOST_INTERRUPT;
-	const char *who = gt ? "VF media" : "VF";
+	IOLock *const lk = gVfMmioLock ? (gt ? gVfMmioLock[1] : gVfMmioLock[0]) : nullptr;
+	if (lk) IOLockLock(lk);
 	uint32_t h = 0;
+	int err = 0;
+	bool lost = false;
+	const uint32_t maxRetry = gVfGucRetries > 0 ? (uint32_t)gVfGucRetries : 0;
 	for (uint32_t tries = 0;; tries++) {
 		for (uint32_t i = 0; i < len; i++) wr(flag0 + 4 * i, req[i]);
 		(void)rd(flag0 + 12);   // post the request before notifying
 		wr(hostInt, 0);
 		h = 0;
-		if (!waitFor(flag0, HXG_ORIGIN, HXG_ORIGIN, (uint32_t)gVfGucWaitMs * 1000, &h)) {
+		if (!waitFor(flag0, HXG_ORIGIN, HXG_ORIGIN, (uint32_t)gVfGucWaitMs * 1000u, &h)) {
+			if (h == 0 && !lost) { lost = true; continue; }   // scratch registers cleared during FLR: re-send once
 			LOG("%s: MMIO 0x%04x: no reply from the GuC (VF_SW_FLAG0 0x%08x, sent 0x%08x 0x%08x)", who, req[0] & 0xffff, h,
 				req[0], len > 1 ? req[1] : 0);
-			return ETIMEDOUT;
+			err = ETIMEDOUT;
+			break;
 		}
-		if (((h >> 28) & 7) == 3) waitFor(flag0, 6u << 28, 6u << 28, (uint32_t)gVfGucBusyMs * 1000, &h);   // BUSY, then the result
-		// HXG RETRY asks for the request to be sent again (i915 re-posts it, the Windows driver gives up): re-post,
-		// bounded by debug.intelxe.vf_guc_retries.
-		if (((h >> 28) & 7) == HXG_TYPE_RETRY && tries < (uint32_t)gVfGucRetries) {
-			IOSleep(1);
-			continue;
+		if (((h >> 28) & 7) == HXG_TYPE_BUSY)
+			waitFor(flag0, 6u << 28, 6u << 28, (uint32_t)gVfGucBusyMs * 1000u, &h);
+		const uint32_t type = (h >> 28) & 7;
+		if (type == HXG_TYPE_RETRY) {
+			if (tries < maxRetry) {
+				const uint32_t delayMs = 1u << (tries < 4 ? tries : 4);   // 1,2,4,8,16 ms backoff
+				IOSleep(delayMs);
+				continue;
+			}
+			LOG("%s: MMIO 0x%04x: GuC re-post limit %u reached (reply 0x%08x)", who, req[0] & 0xffff, maxRetry, h);
+			err = EIO;
+			break;
+		}
+		if (type == HXG_TYPE_SUCCESS) { err = 0; break; }
+		if (type == HXG_TYPE_FAILURE) {
+			const uint32_t code = h & 0xffff, hint = (h >> 16) & 0xfff;
+			if (code == kGucRespVfMigrated) {
+				LOG("%s: MMIO 0x%04x: GuC reports VF_MIGRATED (error 0x%x); migration recovery is not implemented", who,
+					req[0] & 0xffff, code);
+				err = EIO;
+			} else {
+				LOG("%s: MMIO 0x%04x: GuC failure 0x%x hint %u (reply 0x%08x; payload 0x%08x 0x%08x 0x%08x)", who, req[0] & 0xffff,
+					code, hint, h, rd(flag0 + 4), rd(flag0 + 8), rd(flag0 + 12));
+				err = EIO;
+			}
+			break;
+		}
+		if (type == HXG_TYPE_BUSY) {
+			LOG("%s: MMIO 0x%04x: GuC still BUSY after %u ms (0x%08x)", who, req[0] & 0xffff, gVfGucBusyMs, h);
+			err = ETIMEDOUT;
+		} else {
+			LOG("%s: MMIO 0x%04x: GuC unexpected reply 0x%08x (payload 0x%08x 0x%08x 0x%08x)", who, req[0] & 0xffff, h,
+				rd(flag0 + 4), rd(flag0 + 8), rd(flag0 + 12));
+			err = EIO;
 		}
 		break;
 	}
-	if (reply)
+	if (!err && reply)
 		for (uint32_t i = 0; i < 4; i++) reply[i] = i ? rd(flag0 + 4 * i) : h;
-	const uint32_t type = (h >> 28) & 7;
-	if (type == HXG_TYPE_SUCCESS) return 0;
-	LOG("%s: MMIO 0x%04x: GuC %s 0x%08x (payload 0x%08x 0x%08x 0x%08x)", who, req[0] & 0xffff,
-		type == HXG_TYPE_FAILURE ? "failure" : type == HXG_TYPE_RETRY ? "retry" : "unexpected reply", h,
-		rd(flag0 + 4), rd(flag0 + 8), rd(flag0 + 12));
-	return EIO;
+	if (lk) IOLockUnlock(lk);
+	return err;
+}
+int IntelXe::vfGucMmio(const uint32_t *req, uint32_t len, uint32_t reply[4], uint32_t gt) {
+	return gucMmioExchange(req, len, reply, gt, gt ? "VF media" : "VF");
 }
 
 // xe vf_reset_guc_state: VF2GUC_VF_RESET, retried only on timeout (10 tries). Resets the GuC's per-VF state before any
@@ -309,7 +359,8 @@ int IntelXe::vfMmioRelay(uint32_t opcode, uint32_t magic, const uint32_t data[3]
 		LOG("VF relay: opcode 0x%02x: magic %u echoed as %u (reply 0x%08x)", opcode, magic, back, reply[0]);
 		return EPROTO;
 	}
-	LOG("VF relay: opcode 0x%02x ok: 0x%08x 0x%08x 0x%08x 0x%08x", opcode, reply[0], reply[1], reply[2], reply[3]);
+	if (gTrace || opcode != IOV_OP_UPDATE_GGTT)   // every GGTT page would otherwise write one line (debug.intelxe.trace)
+		LOG("VF relay: opcode 0x%02x ok: 0x%08x 0x%08x 0x%08x 0x%08x", opcode, reply[0], reply[1], reply[2], reply[3]);
 	return 0;
 }
 
@@ -392,92 +443,85 @@ int IntelXe::vfRelayGgttUpdate(uint32_t offset, uint64_t pte) {
 }
 
 // ─── The CT relay (once the CT is up) ─────────────────────────────────────────────────────────────────────────
-// Read messages from a GuC's G2H ring until one with the wanted action arrives or the timeout passes, logging every
-// message. The ring descriptor is at +0x800 (head 0, tail 1, status 2), the messages at +0x2000 in the CT
-// allocation; advancing head frees space for the GuC (xe_guc_ct.c g2h_read).
-int IntelXe::ctRecv(uint32_t *buf, uint32_t bufLen, uint32_t *got, uint32_t wantAction, uint32_t timeoutMs,
-	uint32_t gt) {
-	const uint32_t gi = gt ? 1 : 0;
-	IOBufferMemoryDescriptor *mem = gt ? mCtMem : ctMem;
-	if (!mem) return ENXIO;
-	if (got) *got = 0;
-	IOLockLock(gG2hLock[gi]);
-	auto *base = static_cast<uint8_t *>(mem->getBytesNoCopy());
-	auto *desc = reinterpret_cast<volatile uint32_t *>(base + 0x800);
-	auto *cmds = reinterpret_cast<volatile uint32_t *>(base + 0x2000);
-	uint32_t &head = gt ? mG2hHead : g2hHead;
-	int ret = ETIMEDOUT;
-	for (uint32_t waited = 0; waited <= timeoutMs && ret == ETIMEDOUT; waited++) {
-		if (gCtClflush) flushRange(base + 0x800, 64);
-		else xeCtWmb();
-		const uint32_t tail = desc[1];
-		if (head >= kG2hDwords || tail >= kG2hDwords) {   // a corrupt descriptor: no more reads until the next setup
-			LOG("VF: G2H%s descriptor corrupt: head %u tail %u status 0x%x", gt ? " media" : "", head, tail, desc[2]);
-			ctBroken[gi] = true;
-			ret = EPROTO;
-			break;
-		}
-		while (head != tail) {
-			flushRing(cmds, head, kG2hDwords);
-			const uint32_t hdr = cmds[head], n = hdr & 0xff;
-			uint32_t msg[64] = {};
-			if (n > 63) {
-				LOG("VF: G2H%s message of %u dwords dropped (max 64 logged)", gt ? " media" : "", n);
-			} else {
-				for (uint32_t i = 0; i < n; i++) msg[i] = cmds[(head + 1 + i) % kG2hDwords];
-				LOG("VF: G2H%s fence %u len %u: %08x %08x %08x %08x", gt ? " media" : "", hdr >> 16, n, msg[0],
-					n > 1 ? msg[1] : 0, n > 2 ? msg[2] : 0, n > 3 ? msg[3] : 0);
-				if (n && (msg[0] & 0xffff) == wantAction) {
-					for (uint32_t i = 0; i < n && i < bufLen; i++) buf[i] = msg[i];
-					if (got) *got = n < bufLen ? n : bufLen;
-					ret = 0;
-				}
-			}
-			head = (head + n + 1) % kG2hDwords;
-			desc[0] = head;
-			if (gCtClflush) flushRange(base + 0x800, 64);
-			else xeCtWmb();
-		}
-		if (ret == ETIMEDOUT) IOSleep(1);
-	}
-	IOLockUnlock(gG2hLock[gi]);
-	if (ret == ETIMEDOUT) LOG("VF: G2H%s: no message with action 0x%04x within %u ms", gt ? " media" : "", wantAction, timeoutMs);
-	return ret;
-}
-
+// GUC2VF_RELAY_FROM_PF events are matched by relay id in gucPollGt and delivered to vfCtRelayHandshake through the
+// mailbox (vfRelayWait); no CT ring reader discards unrelated G2H messages while a handshake is waiting.
 // xe relay_action_handshake over the CT: an HXG REQUEST VF2GUC_RELAY_TO_PF carrying the relay id and the inner VF/PF
 // message (HXG request 0x0001, MAJOR:MINOR). The PF's reply arrives as the GUC2VF_RELAY_FROM_PF event with the same
 // id: event[1] relay id, event[2] inner response header, event[3] agreed MAJOR:MINOR. Requires a working CT.
 int IntelXe::vfCtRelayHandshake(uint32_t gt) {
 	const char *who = gt ? "VF media CT relay" : "VF CT relay";
+	const uint32_t gi = gt ? 1 : 0;
 	const uint32_t rid = ++vfRelayId;
+	if (!gG2hLock) return ENXIO;
+	auto disarm = [&]() {
+		IOLockLock(gG2hLock[gi]);
+		vfRelayWantId[gi] = 0;
+		vfRelayReplyN[gi] = 0;
+		vfRelayDone[gi] = false;
+		IOLockUnlock(gG2hLock[gi]);
+	};
+	IOLockLock(gG2hLock[gi]);
+	vfRelayWantId[gi] = rid;
+	vfRelayReplyN[gi] = 0;
+	vfRelayDone[gi] = false;
+	IOLockUnlock(gG2hLock[gi]);
 	const uint32_t outer[4] = {VF2GUC_RELAY_TO_PF, rid, 0x0001, kIovAbiMajor << 16 | kIovAbiMinor};
-	LOG("%s: sending handshake relay id %u (ABI %u.%u)", who, rid, kIovAbiMajor, kIovAbiMinor);
-	const int serr = ctSend(outer, 4, gt, true);
-	if (serr) {
-		LOG("%s: send failed (%d)", who, serr);
-		return serr;
+	uint32_t retries = 0;
+	for (;;) {
+		LOG("%s: sending handshake relay id %u (ABI %u.%u)", who, rid, kIovAbiMajor, kIovAbiMinor);
+		const int serr = ctSend(outer, 4, gt, true);
+		if (serr) {
+			LOG("%s: send failed (%d)", who, serr);
+			disarm();
+			return serr;
+		}
+		for (;;) {
+			uint32_t msg[64] = {}, n = 0;
+			const int werr = vfRelayWait(rid, kRelayTimeoutMs, msg, &n, gt);
+			if (werr) {
+				LOG("%s: no relay reply for id %u within %u ms (%d)", who, rid, kRelayTimeoutMs, werr);
+				disarm();
+				return werr;
+			}
+			if (n < 3) {
+				LOG("%s: reply too short (%u dwords)", who, n);
+				disarm();
+				return EPROTO;
+			}
+			if (msg[1] != rid) {
+				LOG("%s: reply for relay id %u, not %u", who, msg[1], rid);
+				disarm();
+				return EPROTO;
+			}
+			const uint32_t type = (msg[2] >> 28) & 7;
+			LOG("%s: handshake reply type %u: 0x%08x 0x%08x", who, type, msg[2], n > 3 ? msg[3] : 0);
+			if (type == HXG_TYPE_BUSY) continue;   // PF busy: wait for another reply with the same relay id
+			if (type == HXG_TYPE_RETRY) {
+				if (retries++ < (uint32_t)(gVfGucRetries > 0 ? gVfGucRetries : 0)) {
+					LOG("%s: PF relay id %u answered RETRY, re-sending (%u/%d)", who, rid, retries, gVfGucRetries);
+					break;
+				}
+				LOG("%s: PF relay id %u answered RETRY, retries exhausted (%u)", who, rid, retries);
+				disarm();
+				return EIO;
+			}
+			if (type != HXG_TYPE_SUCCESS) {
+				disarm();
+				return EIO;
+			}
+			if (n < 4) {   // msg[3] carries the agreed ABI version
+				LOG("%s: success reply too short (%u dwords): no ABI version", who, n);
+				disarm();
+				return EPROTO;
+			}
+			const uint32_t major = msg[3] >> 16, minor = msg[3] & 0xffff;
+			if (!gt) vfPfVersion = msg[3];
+			LOG("%s: VF/PF ABI %u.%u agreed", who, major, minor);
+			if (!gt) vfCtUp = true;   // xe vf_uc_load_hw: submission_state.enabled before the golden LRCs
+			disarm();
+			return major ? 0 : ENODATA;
+		}
 	}
-	uint32_t msg[64] = {}, n = 0;
-	const int err = ctRecv(msg, 64, &n, GUC2VF_RELAY_FROM_PF, kRelayTimeoutMs, gt);
-	if (err) return err;
-	if (n < 3) {
-		LOG("%s: reply too short (%u dwords)", who, n);
-		return EPROTO;
-	}
-	if (msg[1] != rid) {
-		LOG("%s: reply for relay id %u, not %u", who, msg[1], rid);
-		return EPROTO;
-	}
-	const uint32_t type = (msg[2] >> 28) & 7;
-	LOG("%s: handshake reply type %u: 0x%08x 0x%08x", who, type, msg[2], n > 3 ? msg[3] : 0);
-	if (type != HXG_TYPE_SUCCESS) return EIO;
-	const uint32_t major = msg[3] >> 16, minor = msg[3] & 0xffff;
-	if (!gt) vfPfVersion = msg[3];
-	LOG("%s: VF/PF ABI %u.%u agreed", who, major, minor);
-	if (!major) return ENODATA;
-	if (!gt) vfCtUp = true;   // xe vf_uc_load_hw: submission_state.enabled before the golden LRCs; gates VF GGTT invalidations
-	return 0;
 }
 
 // VF media GT bootstrap (debug.intelxe.vf_media): the media GuC's MMIO channel (MED_VF_SW_FLAG0 /
@@ -523,11 +567,8 @@ int IntelXe::vfMediaBootstrap() {
 		LOG("VF media: CT relay handshake failed (%d)", err);
 		return err;
 	}
-	mTlbDone = tlbSeqno;
-	mCtOn = true;
-	xeTlbWordPublish();
-	LOG("VF media: CT up (GuC %u.%u.%u.%u, mTlbDone %u)", vfMediaGucVersion >> 24, (vfMediaGucVersion >> 16) & 0xff,
-		(vfMediaGucVersion >> 8) & 0xff, vfMediaGucVersion & 0xff, mTlbDone);
+	LOG("VF media: CT up (GuC %u.%u.%u.%u); device list published after mediaGucLoad fills the engines", vfMediaGucVersion >> 24,
+		(vfMediaGucVersion >> 16) & 0xff, (vfMediaGucVersion >> 8) & 0xff, vfMediaGucVersion & 0xff);
 	return 0;
 }
 
@@ -566,7 +607,8 @@ void IntelXe::vfGgttPlan() {
 		{"CT", ctG, 0x2000 + (uint64_t)kG2hDwords * 4},            // CT descriptors and both rings
 		{"misc", miscG, miscSize},                                  // HWSPs and the golden contexts
 		{"memirq", memirqG, kMemirqBytes},                          // VF memory-based interrupts (debug.intelxe.memirq)
-		{"LRC pool", lrcPoolG, (uint64_t)kSlots * lrcSlotBytes},    // one window per exec queue
+		{"LRC pool", lrcPoolG, (uint64_t)(gXePlat ? xeSlotLimit(gXePlat->graphicsVerx100) : kSlotsVf) *
+			(gXePlat ? xeLrcSlotBytes(gXePlat->graphicsVerx100) : kLrcSlotBytesXelpg)},   // one window per exec queue
 	};
 	for (auto &s : slots)
 		LOG("VF GGTT plan: %-8s 0x%08llx..0x%08llx %s", s.name, (unsigned long long)s.start,
@@ -708,6 +750,15 @@ int IntelXe::vfMemirqPrepare() {
 // Levels: intelxe_vf_relay boot-arg or debug.intelxe.vf_relay (the sysctl exists only with the boot-arg).
 int IntelXe::vfBringup(int level) {
 	LOG("VF bring-up: level %d (1 GuC MMIO + PF relay, 2 + self-config KLVs, 3 + runtime regs, 4 + CT relay, 5 + MSI-X)", level);
+	if (!vfLiveEnabled()) {
+		LOG("VF bring-up refused: intelxe_vf_relay boot-arg is absent");
+		return EPERM;
+	}
+	if (gDev && gDev->up) {
+		LOG("VF bring-up refused: the device is already up");
+		return EBUSY;
+	}
+	int firstErr = 0;
 	int err = vfGucReset();
 	if (err) {
 		LOG("VF bring-up: stopped at the GuC VF reset (%d)", err);
@@ -770,7 +821,10 @@ int IntelXe::vfBringup(int level) {
 		vfGgttPlan();
 		vfSubmissionPlan();
 	}
-	if (level >= 3) vfQueryRuntimeMmio();
+	if (level >= 3) {
+		err = vfQueryRuntimeMmio();
+		if (err) LOG("VF bring-up: runtime register query returned %d (non-fatal)", err);
+	}
 	bool ctUp = false;
 	if (level >= 4) {
 		// The CT slot is one of our fixed GGTT offsets; relay-map it only when the VF's window covers it. The
@@ -779,17 +833,22 @@ int IntelXe::vfBringup(int level) {
 		const uint64_t ctEnd = (uint64_t)ctG + 0x2000 + (uint64_t)kG2hDwords * 4;
 		if (!vfGgttSize) {
 			LOG("VF bring-up: no GGTT window from the PF, CT relay skipped");
+			firstErr = ENXIO;
 		} else if (ctEnd > vfGgttSize) {
 			LOG("VF bring-up: CT slot 0x%x..0x%llx outside the VF GGTT window (%llu MB), CT relay skipped", ctG,
 				(unsigned long long)ctEnd, (unsigned long long)(vfGgttSize >> 20));
+			firstErr = ENXIO;
 		} else {
 			err = ctSetup(0);
 			if (err) {
 				LOG("VF bring-up: CT setup failed (%d)", err);
+				firstErr = err;
 			} else {
 				err = vfCtRelayHandshake();
-				if (err) LOG("VF bring-up: CT relay handshake failed (%d)", err);
-				else ctUp = true;
+				if (err) {
+					LOG("VF bring-up: CT relay handshake failed (%d)", err);
+					firstErr = err;
+				} else ctUp = true;
 			}
 		}
 	}
@@ -799,20 +858,31 @@ int IntelXe::vfBringup(int level) {
 		// MSI-X capability; writes to registers the PF did not assign to it are dropped by the VF MMIO gate.
 		if (!ctUp) {
 			LOG("VF bring-up: CT not up, the MSI-X step is left for a later run");
+			if (!firstErr) firstErr = ENXIO;
 		} else if (!irqInit()) {
 			LOG("VF bring-up: no MSI interrupt found (irqInit failed)");
+			if (!firstErr) firstErr = ENXIO;
 		} else {
 			irqGtEnable();
 			LOG("VF bring-up: MSI-X source enabled, GT interrupt enables written");
 		}
 	}
 	if (level >= 6) {
-		const int derr = vfDeviceInit();
-		LOG("VF bring-up: device init -> %d", derr);
+		if (firstErr) {
+			LOG("VF bring-up: device init skipped after failure (%d)", firstErr);
+		} else {
+			const int derr = vfDeviceInit();
+			LOG("VF bring-up: device init -> %d", derr);
+			if (derr) firstErr = derr;
+		}
 	}
 	// The overlay in action: these come from the PF's runtime list, not MMIO (which reads zero here).
 	LOG("VF register view: GMD_ID 0x%08x FUSE4 0x%08x EU 0x%08x geometry DSS 0x%08x compute DSS 0x%08x", rd(GMD_ID),
 		rd(kXeFuse4), rd(XELP_EU_ENABLE), rd(XELP_GT_GEOMETRY_DSS_ENABLE), rd(XEHP_GT_COMPUTE_DSS_ENABLE));
+	if (firstErr) {
+		LOG("VF bring-up FAILED at level %d: %d", level, firstErr);
+		return firstErr;
+	}
 	char line[256] = {};
 	snprintf(line, sizeof(line), "GuC %u.%u.%u.%u, PF ABI %u.%u, GGTT 0x%llx+0x%llx, contexts %u, doorbells %u, tile 0x%x, GMD_ID 0x%08x, sched groups %d, paging %u",
 		vfGucVersion >> 24, (vfGucVersion >> 16) & 0xff, (vfGucVersion >> 8) & 0xff, vfGucVersion & 0xff,
@@ -822,7 +892,6 @@ int IntelXe::vfBringup(int level) {
 	setProperty("IntelXeVfBringup", line);
 	return 0;
 }
-
 // Read-only VF survey, in the order of xe_gt_sriov_vf_query_config: what the PF provisioned, as far as it is safe to
 // read without the GuC relay. Every value is logged - on a VF most configuration lives behind the relay, not in
 // MMIO, so the log says what was read and what still needs the relay.
@@ -953,6 +1022,10 @@ int IntelXe::vfGtReset() {
 	return 0;
 }
 
+// Whether intelxe_vf_relay boot-arg enabled the VF path. Every VF bring-up entry checks this: the compile-time
+// absence of the boot-arg is the kill switch (bringUp() must not start the VF through a client ioctl).
+bool vfLiveEnabled() { return gVfLive; }
+
 // Whether start() has a deferred boot-arg bring-up to enter (read once, in its VF path).
 bool vfBootPending() {
 	return gVfBootPending;
@@ -975,7 +1048,11 @@ void vfBootRun() {
 
 // The public entry the debug.intelxe.vf_relay handler uses (vfRelayHandler above).
 int IntelXe::vfRun(int level) {
-	return vfBringup(level);
+	if (!gDevLock) return ENXIO;
+	IOLockLock(gDevLock);
+	const int err = vfBringup(level);
+	IOLockUnlock(gDevLock);
+	return err;
 }
 
 // stop(): the VF sysctl goes before its parent node (debug.intelxe), which start registered in the VF path too.
