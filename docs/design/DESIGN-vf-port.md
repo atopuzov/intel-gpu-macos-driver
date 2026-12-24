@@ -227,7 +227,17 @@ How to look:
 - A changed kext needs `kmutil load -z` + one reboot; `kextunload` works live
   but a changed binary is refused by kernelmanagerd.
 
-## Update 2026-12-19 - the page-table root never reaches the engine
+## Correction 2026-12-24 - zero PDP reads on a VF prove nothing (review 7.5)
+
+The 2026-12-19 section below inferred from RING_PDP0-3 reading zero while a context was held that the
+engine had no page-table root loaded. On a VF those engine registers read as zero through the VF MMIO
+gate regardless of the real state (xe_gt_sriov_vf_read32), so the zero samples cannot support that
+conclusion. The later PPGTT/context work (Batch A/B, pdp_raw/pdp_mode/ctx_mode/force_restore, the
+fixed PPGTT walk/PTE writes, CTB UC/PAT2, Batch B Wa_22016122933) established working PPGTT
+submissions (vtencq/glbench/kxtest/vfppgtt all pass; kxtest now exits 0 with the coherent PAT fix).
+Keep the section below as historical notes only.
+
+## Update 2026-12-19 - the page-table root never reaches the engine (superseded; see correction above)
 
 The PPGTT question is no longer "is the walk wrong": with a batch held on the
 engine (`MI_SEMAPHORE_WAIT` on a misc dword, released by the CPU after 200 ms)

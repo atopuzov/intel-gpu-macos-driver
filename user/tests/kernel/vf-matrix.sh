@@ -6,7 +6,7 @@
 set -u
 REPO=$(cd "$(dirname "$0")/../../.." && pwd)
 OUT=/private/tmp/opencode
-LOG=/Users/aco/devel/virt/logs/vf-matrix-$(date +%H%M%S).log
+LOG=$(cd "$REPO/.." && pwd)/logs/vf-matrix-$(date +%H%M%S).log
 mkdir -p "$OUT"
 exec > >(tee -a "$LOG") 2>&1
 echo "boot: $(sysctl -n kern.boottime)"
@@ -75,7 +75,7 @@ say "test 3: + ctx_restore=1"
 set_k debug.intelxe.ctx_restore=1
 out=$(run_t "$OUT/vfppgtt" 2>&1 | tail -1); echo "$out"
 if echo "$out" | grep -q 'PPGTT IS HONORED'; then echo "   FIX: FORCE_RESTORE with restore enabled"; exit 0; fi
-set_k debug.intelxe.force_restore=0 debug.intelxe.pt_root_level=4 debug.intelxe.pdp_raw=0 debug.intelxe.ctx_restore=0
+set_k debug.intelxe.force_restore=1 debug.intelxe.pt_root_level=0 debug.intelxe.pdp_raw=1 debug.intelxe.ctx_restore=0 debug.intelxe.pdp_mode=0 debug.intelxe.ctx_mode=3
 
 # 4. the identity-GGTT instruction: with batch_ggtt every batch start is GGTT; at 0xb4e3e000 the GGTT maps the misc
 #    page, so a clean completion (no CAT, no stores) proves the instruction mode is honored - the lever the
