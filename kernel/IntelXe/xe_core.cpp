@@ -4694,8 +4694,9 @@ static uint32_t dsTlbWordG();
 // A job's commands up to and including the jump to its batch (jobDwords; direct submission puts them in the stub).
 // tlbinring: tlbWait, nonzero: the job first waits until the TLB word (xe_tlbinring.h) is >= tlbWait, in the
 // preparser-disabled part before the invalidating PIPE_CONTROL / MI_FLUSH_DW, so nothing after it (the TLB flush, the
-// start seqno, the batch and its prefetch, the post-job part) runs before those invalidations have completed. 5 dwords:
-// render/compute with job timing and a batch is then 32 dwords, a direct-submission stub's size (kDsStubBytes).
+// start seqno, the batch and its prefetch, the post-job part) runs before those invalidations have completed. On a VF
+// the second CTX_TIMESTAMP store adds 4 dwords: render/compute with job timing, VF store and a TLB wait is then 36
+// dwords, inside a direct-submission stub's 40 (kDsStubBytes); without VF store it was 32.
 // catpatch: preemptLri false (a direct-submission stub, which has room for 32 dwords only): no CS_CHICKEN1 write
 // (debug.intelxe.gpgpu_preempt then applies from the queue's next normal-path job).
 static uint32_t jobPre(const XeQueue *q, uint64_t batch, uint32_t seq, bool flush, uint32_t jt, uint32_t *dw, uint32_t n,
@@ -4748,6 +4749,15 @@ static uint32_t jobPre(const XeQueue *q, uint64_t batch, uint32_t seq, bool flus
 	dw[n++] = 0x3a8;                                      // RING_CTX_TIMESTAMP(0)
 	dw[n++] = seqAddr + 8;
 	dw[n++] = 0;
+	if (gIsVf) {
+		// review section 8: xe_ring_ops.c emit_copy_timestamp stores RING_CTX_TIMESTAMP(0) a second time
+		// into the context's saved CTX_TIMESTAMP slot on a VF, so CTX timestamp >= job timestamp during VF
+		// sampling avoids TDR arithmetic wraparound; our TDR reads CTX_TIMESTAMP from the saved LRC image.
+		dw[n++] = MI_INSTR(0x24) | 1u << 22 | 1u << 19 | 2;   // MI_STORE_REGISTER_MEM | USE_GGTT | ADD_CS_OFFSET
+		dw[n++] = 0x3a8;
+		dw[n++] = q->lrcGgtt + gGgttBase + ringSize + 0x1000 + CTX_TIMESTAMP * 4;
+		dw[n++] = 0;
+	}
 	dw[n++] = MI_STORE_DATA_IMM | MI_SDI_GGTT | MI_SDI_NUM_DW(1);
 	dw[n++] = seqAddr + 4;
 	dw[n++] = 0;
@@ -4932,7 +4942,7 @@ static bool tlbFlushDue(const XeQueue *q, uint32_t gen) {
 // mailbox can be set to a - 1; a is never 0 (the >= would pass on the previous value 0xffffffff). The mailbox only grows
 // within a stretch, so a GT reset replays every slot left in the ring without waiting.
 int gDirect = 0, gDirectIdleUs = 2000;
-static constexpr uint32_t kDsEntries = 32, kDsStubBytes = 128, kDsEntryBytes = 256 * kDsStubBytes;
+static constexpr uint32_t kDsEntries = 32, kDsStubBytes = 160, kDsEntryBytes = 256 * kDsStubBytes;   // 40 dwords: 36 with TLB wait + VF CTX timestamp store
 static constexpr uint32_t kDsPostEntryBytes = 256 * kXeDsPostBytes;   // rb8e
 // Page 0: a mailbox per entry, 64 bytes apart; then per entry 256 stubs of 32 dwords; then (rb8e) per entry 256
 // post-stubs of 16 dwords (xe_direct.h: the job's user fence, called by the armed slot after the batch and the cache
@@ -5032,10 +5042,10 @@ static void dsMboxSet(const XeQueue *q, uint32_t v) {
 	flushRange(const_cast<uint32_t *>(m), 4);
 }
 
-// The stub of job s: jobPre (at most 27 dwords, 32 with a TLB wait) and the jump to the batch, or MI_BATCH_BUFFER_END
-// after it for a job without batch, or MI_BATCH_BUFFER_END alone for the no-op that leaves direct mode. rb8e: and its
-// post-stub, which the slot calls after the batch and the flush: the user fence uf (xeDsPostStub), or a return alone.
-// tlbinring: tlbWait, the TLB word value the job waits for first (jobPre).
+// The stub of job s: jobPre (at most 31 dwords, 36 with a TLB wait; VF CTX_TIMESTAMP store included) and the jump
+// to the batch, or MI_BATCH_BUFFER_END after it for a job without batch, or MI_BATCH_BUFFER_END alone for the no-op
+// that leaves direct mode. rb8e: and its post-stub, which the slot calls after the batch and the flush: the user
+// fence uf (xeDsPostStub), or a return alone. tlbinring: tlbWait, the TLB word value the job waits for first (jobPre).
 static void dsStubWrite(const XeQueue *q, uint32_t s, uint64_t batch, bool flush, bool noop, const XeUfence *uf = nullptr,
 	uint32_t tlbWait = 0) {
 	uint32_t *p = dsCpu(dsStubG(q, s));
@@ -5308,8 +5318,8 @@ static bool queueEmitEx(XeQueue *q, uint64_t batch, const uint32_t *inl, uint32_
 }
 
 static bool queueEmit(XeQueue *q, uint64_t batch, uint32_t seq, const XeUfence *uf = nullptr, uint32_t tlbWait = 0) {
-	uint32_t dw[64];   // jobDwords: at most 55 (render with job timing and a user fence), 60 with a TLB wait (tlbinring),
-	                   // 62 with catpatch's CS_CHICKEN1 LRI (35 + 27, user render queues only)
+	uint32_t dw[96];   // jobDwords: at most 55 (render with job timing and a user fence), 60 with a TLB wait (tlbinring),
+	                   // 62 with catpatch's CS_CHICKEN1 LRI (35 + 27, user render queues only), +4 VF CTX_TIMESTAMP store
 	return queueEmitEx(q, batch, nullptr, 0, seq, dw, uf, tlbWait);
 }
 
