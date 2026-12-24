@@ -33,6 +33,7 @@
 #include "vtdirect_vp9.h"
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vulkan.h>
+#include <os/log.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -268,7 +269,12 @@ static Vtd *open_session(Vtd *v, char *whyp, size_t whyn) {
 	VkResult r = ((PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)dev->gipa(dev->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR"))(dev->pd, &v->profile, &v->caps);
 	// Xe_LPG (graphics < 20) has no film-grain support in ANV (anv_video.c rejects filmGrainSupport); the AV1
 	// profile query is retried without it so Main 4:2:0 streams decode (the hardware ignores the grain fields).
+	// review 7.9: a stream whose sequence header signals film grain must not lose it silently.
 	if (r && v->codec == CODEC_AV1 && v->av1prof.filmGrainSupport) {
+		if (v->av.have_seq && v->av.seq.std.flags.film_grain_params_present) {
+			os_log_t grainLog = os_log_create("io.github.yusufklncc.intelxe.av1", "decoder");
+			os_log_error(grainLog, "intelxeav1: AV1 stream signals film grain but this GPU/ANV has no film-grain support: decoding without film grain (profile retried without filmGrainSupport)");
+		}
 		v->av1prof.filmGrainSupport = VK_FALSE;
 		v->dcaps = (VkVideoDecodeCapabilitiesKHR){ VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR, &v->av1caps };
 		v->caps = (VkVideoCapabilitiesKHR){ VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &v->dcaps };
