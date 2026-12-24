@@ -2958,18 +2958,16 @@ static bool tlbSeqDone(uint32_t seq) {
 // rb8d: TLB invalidations the watchdog counted as done (tlbStallCheck), and how often it did
 static struct { uint32_t forced, forcedEvents; } gTlbSt;
 
-// rb8d: an invalidation the GuC never answers. VM_BIND out-fences wait for invalidations now, and completions are counted
-// in order, so one lost TLB_INVALIDATION_DONE would hold every bind fence after it. As xe_tlb_inval.c
-// xe_tlb_inval_fence_timeout signals (with -ETIME) every pending invalidation fence issued longer ago than its
-// timeout_delay and moves past it, an invalidation still pending kTlbTimeoutNs after it was issued counts as done
-// (logged and counted). rb8e: that delay is Linux's (xe_tlbinval.h xeTlbTimeoutNs, xe_guc_tlb_inval.c
-// tlb_inval_timeout_delay: HZ / 4 plus twice the CT's queue time, 2.25 s with the 4 KB H2G ring); WAS a fixed 1 s.
-// Not during a GT reset or sleep, whose end counts every invalidation done anyway. From the submit worker and from
-// waits' 2 ms fallback checks.
+// rb8d: an invalidation the GuC does not answer (review 3.5). xe_tlb_inval.c xe_tlb_inval_fence_timeout signals
+// every outstanding fence with -ETIME; that lets older invalidations be treated as complete and their pages reused
+// while the GPU may still translate through stale entries. Here a timeout requests the owning GT's reset instead:
+// waiters stay blocked until xeGtReset/xeMediaGtReset finishes (setting tlbDone/mTlbDone to tlbSeqno after the GT
+// is reset, so the TLB is actually clean), rather than forcing the done counters forward. Delay is Linux's
+// (xe_tlbinval.h xeTlbTimeoutNs, xe_guc_tlb_inval.c tlb_inval_timeout_delay: HZ / 4 plus twice the CT's queue time,
+// 2.25 s with the 4 KB H2G ring). Not during a GT reset or sleep. From the submit worker and waits' 2 ms fallback.
 static constexpr uint64_t kTlbTimeoutNs = xeTlbTimeoutNs(kH2gBytes);
 // rb8e: how long a caller waits for an invalidation fence (tlbWait, xeGgttInvalWait): the fence's own timeout and a
-// margin, so the watchdog above ends a lost one first (Linux waits for the fence, xe_tlb_inval_fence_wait, which its
-// timeout work signals); WAS 1 s, shorter than the timeout
+// margin, so the watchdog above ends a lost one first; WAS 1 s, shorter than the timeout
 static constexpr uint64_t kTlbWaitNs = kTlbTimeoutNs + 100000000ull;
 static void tlbStallCheck() {
 	if (!gDev || !gDev->up || gResetting || gMediaResetting || gSuspended || tlbSeqDone(gTlbSeq)) return;
@@ -2982,17 +2980,16 @@ static void tlbStallCheck() {
 	IOLockUnlock(gTlbLock);
 	const uint32_t to = xeTlbTimedOut(done, issued, at, nowNs(), kTlbTimeoutNs);
 	if (to == done) return;
-	IOLockLock(gTlbLock);
-	if (!xeSeqDone(gDev->tlbDone, to)) xeTlbDoneRaise(&gDev->tlbDone, to);
-	if (media && !xeSeqDone(gDev->mTlbDone, to)) xeTlbDoneRaise(&gDev->mTlbDone, to);
-	IOLockUnlock(gTlbLock);
-	xeTlbWordPublish();   // tlbinring: as the fence timeout signals Linux's invalidation fences
-	gTlbSt.forced += to - done;
+	const bool primaryBehind = !xeSeqDone(t, to), mediaBehind = media && !xeSeqDone(m, to);
 	gTlbSt.forcedEvents++;
-	g2hLog("TLB invalidation %u..%u: no TLB_INVALIDATION_DONE within %llu ms of issue (done %u/%u): counted as done "
-		"(xe_tlb_inval_fence_timeout)\n", done + 1, to, kTlbTimeoutNs / 1000000ull, t, m);
+	gTlbSt.forced += to - done;   // diagnostic count of timed-out seqnos (the counters are not forced ahead)
+	g2hLog("TLB invalidation %u..%u: no TLB_INVALIDATION_DONE within %llu ms of issue (done %u/%u): requesting %s%s reset "
+		"(not forcing the done counters, review 3.5)\n", done + 1, to, kTlbTimeoutNs / 1000000ull, t, m,
+		primaryBehind ? "GT" : "", mediaBehind ? (primaryBehind ? "+media GT" : "media GT") : "");
 	tlbDiagStall(done, to, t, m);
-	wakeAll();
+	if (primaryBehind) xeRequestGtResetFor("TLB invalidation timeout");
+	if (mediaBehind) xeRequestMediaGtResetFor("TLB invalidation timeout");
+	wakeAll();   // let waiters see any reset request/state; they stay blocked on the sequence until reset completes
 	schedKick();
 }
 
