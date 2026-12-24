@@ -576,8 +576,10 @@ public:
         if (OSNumber *ix = fb ? OSDynamicCast(OSNumber, fb->getProperty("IOFBDependentIndex")) : nullptr) {
             if (ix->unsigned32BitValue() != 0) {
 #ifdef NMX_XEGFX
-                // over XeGfx the panel IS head 4 (NMIntelFB): only it falls through to arm; any other head just lists
-                if (!fb->getName() || strcmp(fb->getName(), "NMIntelFB") != 0) {
+                // over XeGfx the panel IS head 4 (NMIntelFB or IntelVirtualFB): only it falls through to arm; any other
+                // head just lists (review 6.6: accept both names, not only NMIntelFB)
+                if (!fb->getName() || (strcmp(fb->getName(), "NMIntelFB") != 0 &&
+                                       strcmp(fb->getName(), "IntelVirtualFB") != 0)) {
                     FBLOG("auto: %s head %u published: listed in the next 0x980 reply (`sysctl debug.nmxagdc_heads`)", AGDC_FB_CLASS,
                           ix->unsigned32BitValue());
                     return true;
@@ -639,11 +641,28 @@ bool NVDAGDCLoader::start(IOService *provider)
           // stops waiting for nmx-agdc-state).
           if (fFbNote)
               if (OSDictionary *m2 = IOService::serviceMatching(AGDC_FB_CLASS)) {
+#ifdef NMX_XEGFX
+                  // review 6.6: AGDC_FB_CLASS is the generic IOFramebuffer here; waitForMatchingService could return
+                  // the firmware IONDRVFramebuffer or another head and miss our already-published panel. Walk them
+                  // all and feed the ones with the panel names (fbPublished accepts only those under NMX_XEGFX).
+                  if (OSIterator *it = IOService::getMatchingServices(m2)) {
+                      while (OSObject *o = it->getNextObject()) {
+                          IOService *fb = OSDynamicCast(IOService, o);
+                          const char *nm = fb ? fb->getName() : nullptr;
+                          if (nm && (!strcmp(nm, "NMIntelFB") || !strcmp(nm, "IntelVirtualFB"))) {
+                              FBLOG("a %s is already published (%s): feeding it now", AGDC_FB_CLASS, nm);
+                              fbPublished(this, nullptr, fb, nullptr);
+                          }
+                      }
+                      it->release();
+                  }
+#else
                   if (IOService *fb = IOService::waitForMatchingService(m2, 1000000000ull)) {
                       FBLOG("a %s is already published (%s): feeding it now", AGDC_FB_CLASS, fb->getName() ? fb->getName() : "?");
                       fbPublished(this, nullptr, fb, nullptr);
                       fb->release();
                   }
+#endif
                   m2->release();
               }
       } }
