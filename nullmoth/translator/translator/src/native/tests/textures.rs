@@ -8782,3 +8782,37 @@ declare i32 @air.get_num_samples_depth_2d_ms(ptr addrspace(1))
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn native_single_element_byval_sampler_array_with_sample_compare_depth_2d() {
+    let ll = r#"
+define <4 x float> @frag(ptr byval([1 x ptr addrspace(1)]) %tex_arr, ptr byval([1 x ptr addrspace(2)]) %samp_arr, <2 x float> %uv) {
+entry:
+  %tp = getelementptr inbounds [1 x ptr addrspace(1)], ptr %tex_arr, i64 0, i64 0
+  %t = load ptr addrspace(1), ptr %tp, align 8
+  %sp = getelementptr inbounds [1 x ptr addrspace(2)], ptr %samp_arr, i64 0, i64 0
+  %s = load ptr addrspace(2), ptr %sp, align 8
+  %res = tail call { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1) %t, ptr addrspace(2) %s, i32 1, <2 x float> %uv, float 5.000000e-01, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %v = extractvalue { float, i8 } %res, 0
+  %o0 = insertelement <4 x float> zeroinitializer, float %v, i64 0
+  ret <4 x float> %o0
+}
+declare { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x float>, float, i1, <2 x i32>, i1, float, float, i32)
+
+!air.fragment = !{!0}
+!0 = !{ptr @frag, !1, !2}
+!1 = !{!3}
+!2 = !{!4, !5, !6}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!4 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"array<depth2d<float, sample>, 1>", !"air.arg_name", !"shadow_tex"}
+!5 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"array<sampler, 1>", !"air.arg_name", !"shadow_samp"}
+!6 = !{i32 2, !"air.fragment_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float2"}
+"#;
+    let spv = crate::translate_native_no_retry_constructed_with_options(
+        ll,
+        Stage::Fragment,
+        crate::passes::TransformOptions::default(),
+    )
+    .expect("1-element byval sampler array with sample_compare_depth_2d must translate");
+    assert!(!spv.is_empty());
+}

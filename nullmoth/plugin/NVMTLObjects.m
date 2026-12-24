@@ -1610,7 +1610,7 @@ void nvmtl_texture_demote(NVMTLTexture *t) {
 // - failed: the import was refused (or the surface is not writable for a write). Kept like any entry so that the next
 //   frames take the old path at once instead of asking the kernel again every frame.
 #include <mach/mach_vm.h>
-#define NVMTL_SURFIMP_SLOTS 16
+#define NVMTL_SURFIMP_SLOTS 48   /* PR #17: 16 filled under multi-surface churn (WindowServer/Edge) */
 #define NVMTL_SURFIMP_IDLE_NS (2ull * NSEC_PER_SEC)
 #define NVMTL_SURFIMP_LAST_NS (NSEC_PER_SEC / 4)
 #define NVMTL_SURFIMP_BYTES ((size_t)768 << 20)

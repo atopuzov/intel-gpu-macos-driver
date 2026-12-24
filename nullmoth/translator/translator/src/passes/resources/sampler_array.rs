@@ -88,6 +88,7 @@ pub(crate) fn materialize_sampler_array_loads(ctx: &mut Ctx, entry_idx: usize) {
 /// The element a byval `[N x ptr addrspace(2)]` projection selects, as the emitter reduces it.
 fn fixed_array_element(indices: &[u32]) -> Option<u32> {
     match indices {
+        [] => Some(0),
         [element] | [element, 0] => Some(*element),
         _ => None,
     }

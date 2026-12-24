@@ -14,6 +14,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include <errno.h>
 #include <math.h>
 #define VK_NO_PROTOTYPES 1
 #include <vulkan/vulkan.h>
@@ -874,6 +875,40 @@ static int nvmtl_vk_initialize(void)
             }
         }
     }
+    // Chromium/Edge 158+ GPU sandbox (RESTRICT_GPU_DARWIN_USER_DIRS) denies creating files directly in
+    // _CS_DARWIN_USER_TEMP_DIR (so Mesa's os_create_anonymous_file falls back to /tmp/xdg-runtime-mesa-<uid>, also
+    // denied -> vkCreateDevice fails -> GPU process disabled), while explicitly allowing read/write/create/unlink
+    // under <_CS_DARWIN_USER_TEMP_DIR>/TemporaryItems. Route XDG_RUNTIME_DIR there when the base temp dir is blocked
+    // and TemporaryItems is writable.
+    { const char *xrd = getenv("XDG_RUNTIME_DIR");
+      if (!xrd || !*xrd) {
+          char utd[PATH_MAX], probe[PATH_MAX], sub[PATH_MAX];
+          const size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, utd, sizeof utd);
+          if (n > 0 && n <= sizeof utd) {
+              size_t len = strlen(utd);
+              while (len > 1 && utd[len - 1] == '/') utd[--len] = '\0';
+              if (snprintf(probe, sizeof probe, "%s/nvmtl-xdg-XXXXXX", utd) < (int)sizeof probe) {
+                  int fd = mkstemp(probe);
+                  if (fd >= 0) {
+                      unlink(probe);
+                      close(fd);
+                  } else if ((errno == EPERM || errno == EACCES) &&
+                             snprintf(sub, sizeof sub, "%s/TemporaryItems", utd) < (int)sizeof sub) {
+                      (void)mkdir(sub, 0700);
+                      if (snprintf(probe, sizeof probe, "%s/nvmtl-xdg-XXXXXX", sub) < (int)sizeof probe) {
+                          int sfd = mkstemp(probe);
+                          if (sfd >= 0) {
+                              unlink(probe);
+                              close(sfd);
+                              setenv("XDG_RUNTIME_DIR", sub, 0);
+                              nvlog("vk: %s sandbox blocks DARWIN_USER_TEMP_DIR (%s) - routed Mesa XDG_RUNTIME_DIR -> %s",
+                                    getprogname(), utd, sub);
+                          }
+                      }
+                  }
+              }
+          }
+      } }
     /* GCN 3/4 (Tonga, Fiji, Polaris) have a 16-bit ALU, but RADV reports shaderFloat16 there only with this option (one of
        its own driconf defaults). Without it every half-precision module is refused on those cards by nvmtl_spirv_ok,
        though RADV compiles them. GCN 1/2 have no 16-bit ALU and keep shaderFloat16 off: their half modules stay refused,
