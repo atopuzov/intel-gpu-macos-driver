@@ -109,6 +109,19 @@ uint8_t displayVersion(uint16_t dev)
     return 0;
 }
 
+// Integer square root (Newton-free restoring method; no libm in the kext); used for per-mode physical size.
+static uint32_t isqrt64(uint64_t v)
+{
+    uint64_t x = 0, bit = 1ull << 62;
+    while (bit > v) bit >>= 2;
+    while (bit) {
+        if (v >= x + bit) { v -= x + bit; x = (x >> 1) + bit; }
+        else x >>= 1;
+        bit >>= 2;
+    }
+    return (uint32_t)x;
+}
+
 constexpr uint32_t PLANE_CTL(int p)    { return 0x70180u + (uint32_t)p * 0x1000u; }
 constexpr uint32_t PLANE_STRIDE(int p) { return 0x70188u + (uint32_t)p * 0x1000u; }
 constexpr uint32_t PLANE_SIZE(int p)   { return 0x70190u + (uint32_t)p * 0x1000u; }
@@ -660,6 +673,9 @@ static OSData *make_virtual_edid()
     rl[8] = 140;  // max horizontal kHz
     rl[9] = 30;   // max pixel clock 10MHz units (300 MHz)
     rl[10] = 0x01; // range limits only (EDID 1.4)
+    // review 6.7: EDID 1.4 range descriptor trailing bytes 11..17 are 0A 20 20 20 20 20 20
+    rl[11] = 0x0A;
+    for (int i = 12; i < 18; i++) rl[i] = 0x20;
     e[126] = 0;   // no extensions
     unsigned sum = 0;
     for (int i = 0; i < 127; i++) sum += e[i];
@@ -858,7 +874,13 @@ IOReturn IntelVirtualFB::getInformationForDisplayMode(IODisplayModeID mode, IODi
     if (!m) return kIOReturnBadArgument;
     bzero(info, sizeof(*info));
     info->maxDepthIndex = 0; info->nominalWidth = m->width; info->nominalHeight = m->height;
-    info->imageWidth = 527; info->imageHeight = 296;  // <wtl> 24in 16:9 physical size (mm): zero made WS default backing store to a 2560x1600 virtual display </wtl>
+    // review 6.7: physical size followed the 16:9 panel for every mode (4:3/16:10 reported distorted DPI). Keep the
+    // 24" panel's 605 mm diagonal and derive each mode's aspect-correct mm size (1920x1080 still 527x296).
+    {
+        const uint32_t dp = isqrt64((uint64_t)m->width * m->width + (uint64_t)m->height * m->height);
+        info->imageWidth = dp ? (uint32_t)((605ull * m->width) / dp) : 527;
+        info->imageHeight = dp ? (uint32_t)((605ull * m->height) / dp) : 296;
+    }
     info->refreshRate = m->refresh << 16;
     info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeAcceleratorBackedFlag | (mode == 1 || mode == 0 ? kDisplayModeDefaultFlag : 0);
     return kIOReturnSuccess;
@@ -982,13 +1004,15 @@ static int gAttach = 0;
  */
 static int attach_virtual_panel()
 {
-    if (gAttach == 1) return 0;
-    { int off = 0; if (PE_parse_boot_argn("xegfxoff", &off, sizeof(off)) && off) { IFBLOG("xegfxoff: inert (safe mode) -- panel not attached"); return -1; } }
-    if (nmifbOff()) { IFBLOG("off by boot-arg (-nmintelfboff/-intelgpuoff) -- panel not attached"); return -1; }
+    // review 6.7: atomic claim (the loader and the sysctl can race); reset on every failure path.
+    if (!OSCompareAndSwap(0, 1, (volatile UInt32 *)&gAttach)) return 0;
+    { int off = 0; if (PE_parse_boot_argn("xegfxoff", &off, sizeof(off)) && off) { IFBLOG("xegfxoff: inert (safe mode) -- panel not attached"); gAttach = 0; return -1; } }
+    if (nmifbOff()) { IFBLOG("off by boot-arg (-nmintelfboff/-intelgpuoff) -- panel not attached"); gAttach = 0; return -1; }
     // A spare NVRMDisplay nub under NVRM (NVRM's own class), marked as the Intel panel: IntelVirtualFB claims it ahead of
     // NVRMFB, so the panel sits where NVRMFB does (GPU -> NVRM -> NVRMDisplay -> framebuffer). Starting a framebuffer
     // directly on the NVIDIA PCI device hung the kernel.
-    // vf181: find the Intel VF PCI device (8086:7d67) and publish the panel nub under it.
+    // vf181: find the Intel VF PCI device; review 6.7: any Intel display device this driver supports (display_ids.inc),
+    // not a hardcoded 8086:7d67.
     IOPCIDevice *pci = nullptr;
     if (OSDictionary *m = IOService::serviceMatching("IOPCIDevice")) {
         if (OSIterator *it = IOService::getMatchingServices(m)) {
@@ -996,25 +1020,29 @@ static int attach_virtual_panel()
                 IOPCIDevice *d = OSDynamicCast(IOPCIDevice, o);
 
                 if (d && d->configRead16(kIOPCIConfigVendorID) == 0x8086 &&
-                    d->configRead16(kIOPCIConfigDeviceID) == 0x7d67) { pci = d; pci->retain(); break; }
+                    displayVersion(d->configRead16(kIOPCIConfigDeviceID))) {
+                    pci = d; pci->retain();
+                    IFBLOG("attach: Intel display PCI device 8086:%04x (display version %u)",
+                           d->configRead16(kIOPCIConfigDeviceID), displayVersion(d->configRead16(kIOPCIConfigDeviceID)));
+                    break;
+                }
             }
             it->release();
         }
         m->release();
     }
-    if (!pci) { IFBLOG("attach: no Intel 8086:7d67 PCI device"); return ENODEV; }
+    if (!pci) { IFBLOG("attach: no supported Intel display PCI device"); gAttach = 0; return ENODEV; }
     /* vf184 (review): dedicated nub under IGPU@4 (PM joins via IGPU@4;
      * avoids colliding with IGPU@4's existing IONDRVFramebuffer and
      * re-registering the live PCI device). PM panic root cause was
      * IOFBDependentID ordering, not the nub. */
     IOService *nub = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("IntelVirtualFBVirtualNub"));
-    if (!nub || !nub->init()) { OSSafeReleaseNULL(nub); pci->release(); return ENOMEM; }
+    if (!nub || !nub->init()) { OSSafeReleaseNULL(nub); pci->release(); gAttach = 0; return ENOMEM; }
     nub->setProperty("nm-intel-panel", kOSBooleanTrue);
-    if (!nub->attach(pci)) { nub->release(); pci->release(); return EIO; }
+    if (!nub->attach(pci)) { nub->release(); pci->release(); gAttach = 0; return EIO; }
     pci->release();
     nub->registerService();
     nub->release();
-    gAttach = 1;
     IFBLOG("attach: IntelVirtualFBVirtualNub published under Intel PCI device");
     return 0;
 }
@@ -1028,8 +1056,10 @@ SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_attach, CTLTYPE_INT | CTLFLAG_RW | CTLFL
             nmintelfb_attach_sysctl, "I", "1 = attach the virtual panel under the NVIDIA display device (test build)");
 bool IntelVirtualFBLoader::start(IOService *provider)
 {
-    if (!IOService::start(provider)) return false;
+    // review 6.7: check the inert switches before IOService::start, so a disabled loader never leaves the
+    // superclass started without a stop.
     if (nmifbOff()) { IFBLOG("off by boot-arg (-nmintelfboff/-intelgpuoff): loader inert"); return false; }
+    if (!IOService::start(provider)) return false;
     sysctl_register_oid(&sysctl__debug_nmintelfb_attach);
     // Boot-arg auto-attach: publish the virtual panel during kext load,
     // before WindowServer init enumerates GPUs (~8s after kext load at
