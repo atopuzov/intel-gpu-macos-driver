@@ -1012,6 +1012,13 @@ int IntelXe::vfGtReset() {
 	uint32_t v = 0;
 	err = vfGucMatchVersion(&v);
 	if (err) { say("GT reset (VF): GuC version match failed (%d)\n", err); return err; }
+	// xe fails the restart if the PF's GuC version changed across the reset: the ABI the driver negotiated is gone.
+	if (vfGucVersion && v != vfGucVersion) {
+		say("GT reset (VF): GuC version changed after reset %u.%u.%u.%u -> %u.%u.%u.%u, refusing\n", vfGucVersion >> 24,
+			(vfGucVersion >> 16) & 0xff, (vfGucVersion >> 8) & 0xff, vfGucVersion & 0xff, v >> 24, (v >> 16) & 0xff,
+			(v >> 8) & 0xff, v & 0xff);
+		return EPROTO;
+	}
 	vfGucVersion = v;
 	err = ctSetup(0);
 	if (err) { say("GT reset (VF): CT setup failed (%d)\n", err); return err; }

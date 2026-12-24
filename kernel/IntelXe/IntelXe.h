@@ -486,6 +486,7 @@ extern int gVfLrcWa;         // debug.intelxe.vf_lrc_wa: 1 = Xe_LPG LRC workarou
 extern int gVfRingWa;        // debug.intelxe.vf_ring_wa: 1 = Xe_LPG ring WAs (Wa_14016712196, CCS_AUX_INV), 0 = skip
 extern int gVfGgttPat;       // debug.intelxe.vf_ggtt_pat: VF GGTT PAT index for WB system pages (default 3 on Xe_LPG, 2 = old UC)
 extern int gJobPostArbDis;   // debug.intelxe.jobpost_arbdis: 1 = MI_ARB_DISABLE around jobPost flush (old), 0 = Linux (default)
+extern int gLrcRmw;          // debug.intelxe.lrc_rmw: 1 = Xe_LPG L3SQCREG5/BLIT_CCTL read-modify-write in the LRC prologue (default), 0 = old masked-write value (A/B)
 extern int gPdpRaw, gCtxMode, gPdpMode;   // context conventions to A/B: raw PDP0, addressing mode, PDP entries (xe_core.cpp)
 extern int gCtxRestore, gAsidWrite, gForceRestore, gPtRootLevel;   // more of them (xe_core.cpp)
 extern int gBatchGgtt, gPtFlush, gGoldenWaitMs, gVfRetry, gVfRetryMs;   // live levers (xe_core.cpp)

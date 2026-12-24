@@ -4421,25 +4421,70 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 		//     masked - no engine-class rule, so every engine's LRC carries it;
 		//   14019877138 GRAPHICS_VERSION_RANGE(1270,1274), ENGINE_CLASS(RENDER): XEHP_PSS_CHICKEN (0x7044)
 		//     FD_END_COLLECT bit 5, masked (no FLSH_IGNORES_PSD: that is Xe2 2004's WA 14019988906);
-		//   lrc_tuning RENDER: XEHP_L3SQCREG5 (0xb158) L3_PWM_TIMER_INIT_VAL bits 9:0 = 0x7f;
-		//   hw_engine lrc_setup COPY: BLIT_CCTL(base+0x204) dst/src MOCS = Xe_LPG uc_index 9 (xe_hw_engine.c:371).
-		const bool rcs = eng->drmClass == 0, bcs = eng->drmClass == 1;
+		//   lrc_tuning RENDER: XEHP_L3SQCREG5 (0xb158) L3_PWM_TIMER_INIT_VAL bits 9:0 = 0x7f (clr 0x3ff, set 0x7f);
+		//   hw_engine lrc_setup COPY: BLIT_CCTL(base+0x204) dst/src MOCS = Xe_LPG uc_index 9 (xe_hw_engine.c:371),
+		//     xe fields DST_MOCS bits 14:9 and SRC_MOCS bits 6:1 (mask 0x7e7e, set (mocs<<9)|(mocs<<1)).
+		// 4.1: 0x7004 and 0x7044 are masked registers (upper 16 bits = mask); L3SQCREG5 and BLIT_CCTL have no write
+		// mask in xe, so they need a read-modify-write in the ring as xe_gt.c emit_wa_job does (GPR0 = old & ~clr | set
+		// via CS ALU, 20 dwords per register, then reset GPR0..2). The old masked-write value put the mask in the upper
+		// half of the value, setting reserved bits 25:16 (and for BLIT_CCTL writing garbage to MOCS upper bits).
+		const bool rcs = eng->drmClass == 0, bcs = eng->drmClass == 1, rmw = gLrcRmw != 0;
 		uint32_t lri[4][2];
 		uint32_t nl = 0;
 		lri[nl][0] = 0x7004; lri[nl++][1] = (1u << 11) * 0x10001u;
 		if (rcs) {
 			lri[nl][0] = 0x7044; lri[nl++][1] = (1u << 5) * 0x10001u;
-			lri[nl][0] = 0xb158; lri[nl++][1] = (0x3ffu << 16) | 0x7fu;
 		}
-		if (bcs) {
-			const uint32_t mocs = gXePlat->mocsUcIndex;
-			lri[nl][0] = eng->base + 0x204;
-			lri[nl++][1] = (0x3fu << 9 | 0x3fu << 1) << 16 | (mocs << 9) | (mocs << 1);
+		if (!rmw) {   // A/B debug.intelxe.lrc_rmw=0: the old masked-write values for the two non-masked registers
+			if (rcs) {
+				lri[nl][0] = 0xb158; lri[nl++][1] = (0x3ffu << 16) | 0x7fu;
+			}
+			if (bcs) {
+				const uint32_t mocs = gXePlat->mocsUcIndex;
+				lri[nl][0] = eng->base + 0x204;
+				lri[nl++][1] = (0x3fu << 9 | 0x3fu << 1) << 16 | (mocs << 9) | (mocs << 1);
+			}
 		}
-		ring[n++] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(nl);
-		for (uint32_t i = 0; i < nl; i++) {
-			ring[n++] = lri[i][0];
-			ring[n++] = lri[i][1];
+		if (nl) {
+			ring[n++] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(nl);
+			for (uint32_t i = 0; i < nl; i++) {
+				ring[n++] = lri[i][0];
+				ring[n++] = lri[i][1];
+			}
+		}
+		auto rmwReg = [&](uint32_t addr, uint32_t clr, uint32_t set) {
+			// xe_gt.c emit_wa_job: old = reg; GPR0 = old; GPR1 = clr; GPR2 = set; GPR0 = (GPR0 & ~GPR1) | GPR2; reg = GPR0
+			ring[n++] = MI_INSTR(0x2a) | 1u | (1u << 19);   // MI_LOAD_REGISTER_REG | MI_LRR_DST_CS_MMIO: reg -> GPR0
+			ring[n++] = addr;
+			ring[n++] = 0x600;                            // CS_GPR_REG(0,0), CS MMIO relative
+			ring[n++] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(2) | MI_LRI_LRM_CS_MMIO;
+			ring[n++] = 0x608; ring[n++] = clr;           // GPR1 = clr_bits
+			ring[n++] = 0x610; ring[n++] = set;           // GPR2 = set_bits
+			ring[n++] = MI_INSTR(0x1a) | 7u;              // MI_MATH(8)
+			ring[n++] = (0x080u << 20) | (0x20u << 10) | 0x0u;   // LOAD SRCA, REG0
+			ring[n++] = (0x480u << 20) | (0x21u << 10) | 0x1u;   // LOADINV SRCB, REG1
+			ring[n++] = 0x102u << 20;                             // AND
+			ring[n++] = (0x180u << 20) | 0x31u;                   // STORE REG0, ACCU
+			ring[n++] = (0x080u << 20) | (0x20u << 10) | 0x0u;   // LOAD SRCA, REG0
+			ring[n++] = (0x080u << 20) | (0x21u << 10) | 0x2u;   // LOAD SRCB, REG2
+			ring[n++] = 0x103u << 20;                             // OR
+			ring[n++] = (0x180u << 20) | 0x31u;                   // STORE REG0, ACCU
+			ring[n++] = MI_INSTR(0x2a) | 1u | (1u << 18);   // MI_LOAD_REGISTER_REG | MI_LRR_SRC_CS_MMIO: GPR0 -> reg
+			ring[n++] = 0x600;
+			ring[n++] = addr;
+		};
+		if (rmw) {
+			if (rcs) rmwReg(0xb158, 0x3ffu, 0x7fu);
+			if (bcs) {
+				const uint32_t mocs = gXePlat->mocsUcIndex;
+				rmwReg(eng->base + 0x204, 0x3fu << 9 | 0x3fu << 1, (mocs << 9) | (mocs << 1));
+			}
+			if (rcs || bcs) {
+				ring[n++] = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(3) | MI_LRI_LRM_CS_MMIO;
+				ring[n++] = 0x600; ring[n++] = 0;
+				ring[n++] = 0x608; ring[n++] = 0;
+				ring[n++] = 0x610; ring[n++] = 0;
+			}
 		}
 	}
 	// waaudit: lrc_setup DISABLE_WMTP_ON_UNSUPPORTED_HW (xe_hw_engine.c:361-367, in the default LRC of render and

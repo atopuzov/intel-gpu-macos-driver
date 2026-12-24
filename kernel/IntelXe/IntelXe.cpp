@@ -279,6 +279,7 @@ int gCtUc = 0;   // debug.intelxe.ct_uc: VF default 1 (set in vfSurvey), 1 = all
 SYSCTL_INT(_debug_intelxe, OID_AUTO, ct_uc, CTLFLAG_RW, &gCtUc, 0, "CTB mapping: 1 = CPU allocUC (uncached) + GGTT PAT 2 UC (VF default; VF/VM shared-cacheline fix); 0 = WB alloc + PAT 3; applies at CT setup/boot");
 
 int gJobPostArbDis = 0, gVfHwconfig = 1, gVfLrcWa = 1, gVfRingWa = 1, gVfGgttPat = 3;
+int gLrcRmw = 1;   // debug.intelxe.lrc_rmw: 1 = L3SQCREG5/BLIT_CCTL RMW in the Xe_LPG LRC prologue as xe emit_wa_job, 0 = old masked value for A/B
 int gDeferAsync = 1;
 SYSCTL_INT(_debug_intelxe, OID_AUTO, unbind_async, CTLFLAG_RW, &gDeferAsync, 0, "VM_BIND: unbinds free their pages after an asynchronous TLB invalidation; 0 = wait in the ioctl");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, hugepages, CTLFLAG_RW, &gHugePages, 0, "new binds: 2 MB / 1 GB leaves and PS64 (0 = 4 KB only; boot-arg -intelxe_nohugepages)");
@@ -348,6 +349,7 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, pt_pat, CTLFLAG_RW, &gPtPat, 0, "A/B: PAT i
 SYSCTL_INT(_debug_intelxe, OID_AUTO, pte_ae, CTLFLAG_RW, &gPteAe, 0, "A/B: 1 = every leaf PTE gets AE (device atomics) as before; 0 = without it (Linux sets it only for atomics-capable VMAs)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, bo_map, CTLFLAG_RW, &gBoMapMode, 0, "system BO CPU mappings: 0 = WB for all (old), 1 = honour cpu_caching (WC BOs write-combined, default), 2 = WC for all, 3 = uncached for all; new mappings take it");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, jobpost_arbdis, CTLFLAG_RW, &gJobPostArbDis, 0, "VF/ring jobPost: 1 = MI_ARB_DISABLE around the end-of-job flush (old), 0 = Linux xe_ring_ops.c (default)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, lrc_rmw, CTLFLAG_RW, &gLrcRmw, 0, "Xe_LPG LRC prologue: 1 = L3SQCREG5/BLIT_CCTL read-modify-write via GPR0..2 as xe emit_wa_job (default), 0 = old masked-write value (A/B); new queues take it");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_hwconfig, CTLFLAG_RW, &gVfHwconfig, 0, "VF: 1 = fetch GET_HWCONFIG (0x4100) from the GuC and answer DEVICE_QUERY_HWCONFIG (default); 0 = skip and return 0 bytes");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_lrc_wa, CTLFLAG_RW, &gVfLrcWa, 0, "VF: 1 = Xe_LPG LRC workarounds/tunings and SVG golden state (default), 0 = skip for A/B");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ring_wa, CTLFLAG_RW, &gVfRingWa, 0, "VF: 1 = Xe_LPG ring workarounds (Wa_14016712196, CCS_AUX_INV) (default), 0 = skip for A/B");
@@ -1290,6 +1292,7 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_range_inval);
 	sysctl_register_oid(&sysctl__debug_intelxe_tlb_op);   // tlblite
 	sysctl_register_oid(&sysctl__debug_intelxe_jobpost_arbdis);
+	sysctl_register_oid(&sysctl__debug_intelxe_lrc_rmw);
 	sysctl_register_oid(&sysctl__debug_intelxe_vf_hwconfig);
 	sysctl_register_oid(&sysctl__debug_intelxe_vf_lrc_wa);
 	sysctl_register_oid(&sysctl__debug_intelxe_vf_ring_wa);
@@ -1516,6 +1519,7 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_range_inval);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_tlb_op);   // tlblite
 	sysctl_unregister_oid(&sysctl__debug_intelxe_jobpost_arbdis);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_lrc_rmw);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_hwconfig);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_lrc_wa);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ring_wa);
