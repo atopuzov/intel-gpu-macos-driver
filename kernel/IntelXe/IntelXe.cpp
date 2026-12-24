@@ -339,6 +339,14 @@ static int gtResetHandler SYSCTL_HANDLER_ARGS {
 	return 0;
 }
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, gt_reset, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, gtResetHandler, "I", "write 1: reset the GT (as a hang would)");
+static int mediaGtResetHandler SYSCTL_HANDLER_ARGS {
+	int v = 0, err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr) return err;
+	if (v != 1 || !gDev || !gDev->up) return EINVAL;
+	xeRequestMediaGtReset();
+	return 0;
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, media_gt_reset, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, mediaGtResetHandler, "I", "write 1: reset the media GT (VF media GuC reset, re-register media queues)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, ctx_policies, CTLFLAG_RW, &gCtxPolicies, 0, "new queues: Linux GuC scheduling policies (1 ms timeslice, 640 ms preemption timeout); 0 = GuC defaults");
 extern int gLrcVram;
 SYSCTL_INT(_debug_intelxe, OID_AUTO, usm, CTLFLAG_RD, &gUsm, 0, "rb7j: GuC page fault (UM) queues on the primary GT (boot-arg -intelxe_nousm: 0)");
@@ -1320,6 +1328,7 @@ bool IntelXe::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_intelxe_usm);
 	sysctl_register_oid(&sysctl__debug_intelxe_dispcheck);
 	sysctl_register_oid(&sysctl__debug_intelxe_gt_reset);
+	sysctl_register_oid(&sysctl__debug_intelxe_media_gt_reset);
 	sysctl_register_oid(&sysctl__debug_intelxe_job_timeout_ms);
 	sysctl_register_oid(&sysctl__debug_intelxe_stats);
 	sysctl_register_oid(&sysctl__debug_intelxe_vram);
@@ -1533,6 +1542,7 @@ void IntelXe::stop(IOService *provider) {
 	sysctl_unregister_oid(&sysctl__debug_intelxe_usm);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_dispcheck);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_gt_reset);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_media_gt_reset);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_job_timeout_ms);
 #if INTELXE_DEBUG
 	sysctl_unregister_oid(&sysctl__debug_intelxe_dumpexec);
@@ -3481,6 +3491,7 @@ int IntelXe::ctSend(const uint32_t *action, uint32_t len, uint32_t gt, bool requ
 			h2gDead[gi] = true;
 			gStats.h2gDead++;
 			if (!gi) xeRequestGtResetFor("H2G made no forward progress");
+			else xeRequestMediaGtResetFor("media H2G made no forward progress");
 		}
 		return false;
 	};

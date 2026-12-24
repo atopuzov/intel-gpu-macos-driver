@@ -67,13 +67,26 @@ static bool gWatchArmed;   // gSchedLock
 // GT reset (xeGtReset): while set, nothing is put in a ring or sent to the GuC; requested from G2H (GuC exception, CT
 // broken) and run by the watchdog thread call.
 static volatile bool gResetting, gResetReq;
+static volatile bool gMediaResetting, gMediaResetReq;   // per-media-GT recovery on a VF (xe_gt_reset for gt1)
 static volatile bool gSuspended;   // system sleep: user submission held (xeSuspend / xeResume)
 static volatile bool gWedged;      // xe_device_declare_wedged: the GPU could not be brought back; execs fail
-static const char *gResetWhy;
+static const char *gResetWhy, *gMediaResetWhy;
 static void requestReset(const char *why) {
 	if (gResetReq) return;
 	gResetWhy = why;
 	gResetReq = true;
+	if (gWatchCall) thread_call_enter(gWatchCall);
+}
+// 3.2: a media GT recovery runs the VF media GuC reset + CT/relay bootstrap (mediaDown/mediaGucLoad) and
+// re-registers the media queues, without resetting the primary GT. On a PF the full GT reset covers both.
+static void requestMediaReset(const char *why) {
+	if (!gIsVf) {
+		requestReset(why);
+		return;
+	}
+	if (gMediaResetReq || gMediaResetting) return;
+	gMediaResetWhy = why;
+	gMediaResetReq = true;
 	if (gWatchCall) thread_call_enter(gWatchCall);
 }
 static volatile uint32_t gWakeGen;
@@ -2560,6 +2573,7 @@ void IntelXe::gucPollGt(uint32_t gt) {
 		ctBroken[g] = true;
 		g2hLog("G2H%s channel broken: status 0x%x head %u tail %u\n", gt ? " media" : "", status, head, tail);
 		if (!gt) requestReset("G2H channel broken");   // CT_DEAD -> xe_gt_reset
+		else requestMediaReset("media G2H channel broken");
 		IOLockUnlock(gG2hLock[g]);
 		return;
 	}
@@ -2572,6 +2586,7 @@ void IntelXe::gucPollGt(uint32_t gt) {
 			g2hLog("G2H%s message length %u with %u dwords available (header 0x%08x): channel broken\n", gt ? " media" : "",
 				len, avail, hdr);
 			if (!gt) requestReset("G2H channel broken");   // g2h_read "reset required": CT_DEAD -> kick_reset
+			else requestMediaReset("media G2H message length");
 			break;
 		}
 		const uint32_t hxg = cmds[(head + 1) % size], type = hxg >> 28 & 7, action = hxg & 0xffff;
@@ -2580,11 +2595,10 @@ void IntelXe::gucPollGt(uint32_t gt) {
 		tlbDiagG2h(g, hdr, hxg, d0, d1, len);
 		if (!(hxg >> 31)) {
 			g2hLog("G2H%s 0x%08x: origin is not the GuC\n", gt ? " media" : "", hxg);
-			if (!gt) {   // parse_g2h_msg: CT_DEAD(PARSE_G2H_ORIGIN), then xe_guc_ct.c kick_reset
-				ctBroken[g] = true;
-				requestReset("G2H message not from the GuC");
-				break;
-			}
+			ctBroken[g] = true;   // parse_g2h_msg: CT_DEAD(PARSE_G2H_ORIGIN), then xe_guc_ct.c kick_reset
+			if (!gt) requestReset("G2H message not from the GuC");
+			else requestMediaReset("media G2H message not from the GuC");
+			break;
 		} else if (type == 1) {   // GUC_HXG_TYPE_EVENT
 			switch (action) {
 				case 0x7001: {   // TLB_INVALIDATION_DONE {seqno}: completions arrive in order (xe_tlb_inval_done_handler)
@@ -2686,10 +2700,12 @@ void IntelXe::gucPollGt(uint32_t gt) {
 					g2hLog("G2H%s ENGINE_FAILURE class %u instance %u reason 0x%x\n", gt ? " media" : "", d0, d1,
 						len > 4 ? cmds[(head + 4) % size] : 0);
 					if (!gt) requestReset("GuC engine reset failed");
+					else requestMediaReset("media GuC engine reset failed");
 					break;
 				case 0x8004: case 0x8005:   // NOTIFY_CRASH_DUMP_POSTED, NOTIFY_EXCEPTION: the GuC firmware died
 					g2hLog("G2H%s GuC %s (0x%x)\n", gt ? " media" : "", action == 0x8005 ? "EXCEPTION" : "CRASH DUMP", d0);
 					if (!gt) requestReset("GuC exception");   // a dead GuC means a GT reset
+					else requestMediaReset("media GuC exception");
 					break;
 				default:
 					g2hLog("G2H%s event 0x%08x %08x %08x\n", gt ? " media" : "", hxg, d0, d1);
@@ -2704,11 +2720,10 @@ void IntelXe::gucPollGt(uint32_t gt) {
 				h2gActionOf(g, hdr >> 16), type == 6 ? "FAILED" : type == 5 ? "retry" : "busy", hxg & 0xffff, hxg >> 16 & 0xfff);
 		} else if (type != 7) {   // RESPONSE_SUCCESS: replies to REQUESTs (HuC authentication), not waited for here
 			g2hLog("G2H%s unexpected type %u: 0x%08x\n", gt ? " media" : "", type, hxg);
-			if (!gt) {   // parse_g2h_msg: CT_DEAD(PARSE_G2H_TYPE), then kick_reset
-				ctBroken[g] = true;
-				requestReset("G2H message of unknown type");
-				break;
-			}
+			ctBroken[g] = true;   // parse_g2h_msg: CT_DEAD(PARSE_G2H_TYPE), then kick_reset
+			if (!gt) requestReset("G2H message of unknown type");
+			else requestMediaReset("media G2H message of unknown type");
+			break;
 		}
 		head = (head + len) % size;
 	}
@@ -2859,7 +2874,7 @@ static uint32_t tlbInvalidateIssue(bool lite = false, uint8_t kind = kXeTlbPpgtt
 	// A primary GT reset empties its TLBs and counts each invalidation issued meanwhile as done; the media GT is not
 	// reset with it, so its TLBs are still invalidated.
 	if (!gResetting) rcP = gDev->ctSend(a, 3, 0, false, &pp);
-	if (media) rcM = gDev->ctSend(a, 3, MEDIA_GT_GSI_OFFSET, false, &mp);
+	if (media && !gMediaResetting) rcM = gDev->ctSend(a, 3, MEDIA_GT_GSI_OFFSET, false, &mp);
 	tlbDiagIssue(seq, kind, a[2], media, gTlbIssueNs, rcP, pp, rcM, mp);
 	dgTlb(seq, a[2], 0, 0, 0, !gResetting, media);   // catdiag
 	IOLockUnlock(gTlbLock);
@@ -2912,7 +2927,7 @@ static uint32_t tlbInvalidateRange(uint32_t asid, uint64_t start, uint64_t end, 
 	XeH2gPos pp {}, mp {};
 	int32_t rcP = kXeTlbNotSent, rcM = kXeTlbNotSent;
 	if (!gResetting) rcP = gDev->ctSend(a, 7, 0, false, &pp);   // as tlbInvalidateIssue
-	if (media) rcM = gDev->ctSend(a, 7, MEDIA_GT_GSI_OFFSET, false, &mp);
+	if (media && !gMediaResetting) rcM = gDev->ctSend(a, 7, MEDIA_GT_GSI_OFFSET, false, &mp);
 	tlbDiagIssue(seq, kXeTlbPpgttRange, a[2], media, gTlbIssueNs, rcP, pp, rcM, mp);
 	dgTlb(seq, a[2], asid, start, 1ull << lg, !gResetting, media);   // catdiag
 	IOLockUnlock(gTlbLock);
@@ -2942,7 +2957,7 @@ static constexpr uint64_t kTlbTimeoutNs = xeTlbTimeoutNs(kH2gBytes);
 // timeout work signals); WAS 1 s, shorter than the timeout
 static constexpr uint64_t kTlbWaitNs = kTlbTimeoutNs + 100000000ull;
 static void tlbStallCheck() {
-	if (!gDev || !gDev->up || gResetting || gSuspended || tlbSeqDone(gTlbSeq)) return;
+	if (!gDev || !gDev->up || gResetting || gMediaResetting || gSuspended || tlbSeqDone(gTlbSeq)) return;
 	const bool media = gDev->mediaOn();
 	const uint32_t t = gDev->tlbDone, m = gDev->mTlbDone, done = !media || xeSeqDone(m, t) ? t : m;   // the one behind
 	uint64_t at[64];
@@ -4528,8 +4543,8 @@ static int queueCreate(XeVm *vm, uint16_t cls, uint16_t inst, XeQueue **out, con
 	vm->queues = q;
 	IOLockUnlock(gSchedLock);
 	q->kernel = vm->asid >= 0xffff0;
-	if (gResetting && !eng->gt)   // registered once the GuC is back
-		waitUntil(nullptr, (int64_t)(nowNs() + 10000000000ull), kWaitKernel, [] { return !gResetting; });
+	if ((!eng->gt && gResetting) || (eng->gt && gMediaResetting))   // registered once the GuC is back
+		waitUntil(nullptr, (int64_t)(nowNs() + 10000000000ull), kWaitKernel, [&] { return eng->gt ? !gMediaResetting : !gResetting; });
 	queueRegister(q, true);
 	*out = q;
 	return 0;
@@ -4851,7 +4866,7 @@ static void ringWrite(XeQueue *q, const uint32_t *dw, uint32_t n, uint32_t seq) 
 	q->ringPos[seq % 256] = q->tail;
 	regs[CTX_RING_TAIL] = q->tail;
 	lrcSync(q, regs + CTX_RING_TAIL, 4);
-	if (gResetting && !q->eng->gt) return;   // the context is scheduled when it is registered again
+	if ((!q->eng->gt && gResetting) || (q->eng->gt && gMediaResetting)) return;   // scheduled when it is registered again
 	uint32_t act[2] = {0x1000, q->gucId};
 	jtSubmit(q, seq);
 	gDev->guc(act, 2, q->eng->gt);
@@ -5429,7 +5444,7 @@ static bool lrQueueOff(XeQueue *q, uint64_t now) {
 	st.offByOther = !q->lrSent && q->schedOffSent;
 	st.confirmed = (gGucState[g][q->gucId] & kSchedOff) != 0;
 	st.ringIdle = (int32_t)(seqnoOf(q->slot) - q->submitted) >= 0;
-	st.gucDown = gSuspended || (gResetting && !g);
+	st.gucDown = gSuspended || (gResetting && !g) || (gMediaResetting && g);
 	st.sentNs = q->lrSentNs;
 	st.onNs = q->lrOnNs;
 	switch (xeLrQueueStep(st, now)) {
@@ -5494,7 +5509,7 @@ static uint32_t lrRequest(XeVm *vm) {
 static bool lrVmOn(XeVm *vm, uint64_t now) {
 	if (!xeLrResumeNow(vm->lrHold, vm->lrReq, vm->lrDone)) return true;
 	for (const XeQueue *q = vm->queues; q; q = q->vmNext)
-		if (q->lrOff && q->lrSent && lrCounts(q) && (gSuspended || (gResetting && !q->eng->gt))) return false;
+		if (q->lrOff && q->lrSent && lrCounts(q) && (gSuspended || (gResetting && !q->eng->gt) || (gMediaResetting && q->eng->gt))) return false;
 	bool kick = false;
 	for (XeQueue *q = vm->queues; q; q = q->vmNext) {
 		if (!q->lrOff) continue;
@@ -6434,7 +6449,7 @@ static void workRun(thread_call_param_t, thread_call_param_t) {
 		for (uint32_t w = 0; w < kMaxGucIds / 32; w++) {
 			// during a GT reset the primary GuC is being loaded again: its requests wait (the reset bans those queues
 			// itself if their job had started)
-			if (!gBanReq[g][w] || (gResetting && !g)) continue;
+			if (!gBanReq[g][w] || (gResetting && !g) || (gMediaResetting && g)) continue;
 			uint32_t bits;
 			do bits = gBanReq[g][w]; while (!OSCompareAndSwap(bits, 0, const_cast<uint32_t *>(&gBanReq[g][w])));
 			// xe_guc_exec_queue_reset_trigger_cleanup -> guc_exec_queue_timedout_job: off the engine, then banned; a
@@ -6460,7 +6475,7 @@ static void workRun(thread_call_param_t, thread_call_param_t) {
 	const bool lrCycled = gLrHead && lrRun(nowNs());
 	for (XeQueue **pp = &gSchedHead; *pp;) {
 		XeQueue *q = *pp;
-		while (q->jobHead && !q->tdr && !q->lrOff && !(gResetting && !q->eng->gt) && !(gSuspended && !q->kernel)) {
+		while (q->jobHead && !q->tdr && !q->lrOff && !(gResetting && !q->eng->gt) && !(gMediaResetting && q->eng->gt) && !(gSuspended && !q->kernel)) {
 			XeJob *j = q->jobHead;
 			uint32_t keep = 0;   // drop the deps that have signaled, so later checks are shorter
 			for (uint32_t i = 0; i < j->nDeps; i++)
@@ -6518,6 +6533,7 @@ static uint64_t tdrRunMs(XeQueue *q) {
 }
 
 static void xeGtReset(const char *why);
+static void xeMediaGtReset(const char *why);
 static void zombieFree();
 
 // The job watchdog and timeout handler, every 500 ms while jobs are outstanding or a queue is being taken off the
@@ -6540,6 +6556,7 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 	const uint64_t limitMs = gJobTimeoutMs > 0 ? (uint64_t)gJobTimeoutMs : 0, limit = limitMs * 1000000ull;
 	bool outstanding = false, banned = false, kick = false;
 	const char *reset = gResetReq ? gResetWhy : nullptr;
+	const char *mediaReset = gMediaResetReq ? gMediaResetWhy : nullptr;
 	xeTlbWordPublish();   // tlbinring: backstop for a job waiting in the ring for an invalidation
 	IOLockLock(gSchedLock);
 	// Taken under gSchedLock: queueKickOff and this function both stamp tdrSince under this lock. A `now` sampled
@@ -6549,7 +6566,8 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 	// A queue timestamp that is ahead of `now` reads as 0, never as an underflowed age.
 	auto ageMs = [&](uint64_t since) -> uint64_t { return since <= now ? (now - since) / 1000000 : 0; };
 	gWatchArmed = false;
-	for (uint32_t g = 0; g < 2 && !reset && !gResetting; g++)
+	for (uint32_t g = 0; g < 2 && !reset && !gResetting; g++) {
+		if (g && (mediaReset || gMediaResetting)) continue;   // media GT recovery owns gQueueByGuc[1] below
 		for (uint32_t i = 0; i < kMaxGucIds; i++) {
 			XeQueue *q = gQueueByGuc[g][i];
 			if (!q || q->closed) continue;
@@ -6708,11 +6726,13 @@ static void watchRun(thread_call_param_t, thread_call_param_t) {
 			gTdrWait[g][q->gucId] = 1;
 			q->tdr = 1;
 		}
+	}
 	if (outstanding) watchArm();
 	IOLockUnlock(gSchedLock);
 	if (banned) wakeAll();
 	if (banned || kick) schedKick();
 	if (reset) xeGtReset(reset);
+	if (mediaReset) xeMediaGtReset(mediaReset);
 }
 
 // xe_gt_reset (gt_reset_worker: xe_uc_stop -> xe_guc_submit_stop, do_gt_reset, do_gt_restart -> xe_guc_submit_start).
@@ -6804,11 +6824,108 @@ static void xeGtReset(const char *why) {
 	schedKick();
 }
 
+// 3.2: per-media-GT recovery on a VF. The media GuC/CT failure paths above request it instead of a primary GT
+// reset; media submission is held (gMediaResetting), the VF media GuC is reset and its CT/relay/engines are brought
+// up again by mediaDown + mediaGucLoad (vfMediaBootstrap -> vfGucReset(M), version match, ctSetup(M), relay
+// handshake, mMisc map, media engine list), then every live media queue is judged and re-registered on the fresh
+// CT, replaying its first unfinished job as xeGtReset does for the primary GT. A failed bring-up bans the media
+// queues (their fences complete) rather than wedging the whole GPU.
+static void xeMediaGtReset(const char *why) {
+	gMediaResetReq = false;
+	if (!gDev || !gDev->up) return;
+	if (!gIsVf) {   // PF: the full primary reset covers the media GT too
+		requestReset(why);
+		return;
+	}
+	if (gSuspended || gDev->suspended || gWedged || gResetting) {
+		g2hLog("media GT reset (%s) not done: device %s\n", why, gWedged ? "wedged" : gSuspended || gDev->suspended ? "suspended" : "primary reset running");
+		return;
+	}
+	g2hLog("media GT reset: %s\n", why);
+	IOLockLock(gSchedLock);
+	gMediaResetting = true;
+	IOLockUnlock(gSchedLock);
+	IOLockLock(gDevLock);
+	gDev->mediaDown();
+	const int err = gDev->mediaReload();
+	IOLockUnlock(gDevLock);
+	IOLockLock(gSchedLock);
+	// Any G2H reset/CAT requests the old media GuC queued for its contexts are handled by the ban test below.
+	uint32_t reqBan[kMaxGucIds / 32] = {};
+	for (uint32_t w = 0; w < kMaxGucIds / 32; w++) {
+		uint32_t bits;
+		do bits = gBanReq[1][w]; while (bits && !OSCompareAndSwap(bits, 0, const_cast<uint32_t *>(&gBanReq[1][w])));
+		reqBan[w] = bits;
+	}
+	uint32_t nBan = 0, nReplay = 0;
+	for (uint32_t i = 0; i < kMaxGucIds; i++) {
+		XeQueue *q = gQueueByGuc[1][i];
+		if (!q) continue;
+		const uint32_t done = seqnoOf(q->slot);
+		const bool pending = (int32_t)(done - q->submitted) < 0;
+		const bool gban = (reqBan[q->gucId / 32] >> (q->gucId % 32)) & 1;
+		if (err) {
+			if (!q->banned) {
+				g2hLog("media GT reset: queue guc_id %u of %s (pid %d, class %u): banned (media GuC did not come back)\n",
+					q->gucId, q->name, q->pid, q->cls);
+				queueBan(q);
+				nBan++;
+			}
+			gGucState[1][q->gucId] = kSchedOff | kDeregDone;   // old media GuC state is gone with the failed reset
+			q->schedOffSent = true;
+			gTdrWait[1][q->gucId] = 0;
+			q->tdr = 0;
+			q->wdSince = 0;
+			q->lrStuck = false;
+			continue;
+		}
+		const bool started = slotWord(q->slot, 1) == done + 1;
+		if (!q->kernel && !q->banned && (q->tdr == 2 || gban || (pending && (started || jobKarma(q, done + 1) > 2)))) {
+			g2hLog("media GT reset: queue guc_id %u of %s (pid %d, class %u) %s seqno %u: banned\n", q->gucId, q->name,
+				q->pid, q->cls, q->tdr == 2 ? "being taken off at" : gban ? "reset by the GuC at" : started ? "was running" : "reset 3 times at", done + 1);
+			queueBan(q);
+			nBan++;
+		}
+		gTdrWait[1][q->gucId] = 0;
+		q->tdr = 0;
+		q->wdSince = 0;
+		q->lrStuck = false;
+		auto *regs = lrcRegs(q);
+		const bool off = q->banned || q->closed, replay = !off && pending, held = !off && q->lrOff;
+		lrcReadPrep(q, regs, 0x100);
+		regs[CTX_RING_HEAD] = replay ? q->ringPos[done % 256] : q->tail;
+		regs[CTX_RING_TAIL] = q->tail;
+		lrcSync(q, regs, 0x100);
+		gGucState[1][q->gucId] = off || held ? kSchedOff : 0;
+		q->schedOffSent = off || held;
+		if (held) q->lrSent = true;
+		q->flushedGen = q->vm->ptGen - 1;   // fresh media TLBs: first replayed batch invalidates
+		queueRegister(q, !off && !held);
+		if (replay && !held) {
+			uint32_t act[2] = {0x1000, q->gucId};
+			gDev->guc(act, 2, MEDIA_GT_GSI_OFFSET);
+			if (!q->kernel) nReplay++;
+		}
+	}
+	if (!err) watchArm();   // replayed media jobs are watched again
+	gMediaResetting = false;
+	IOLockUnlock(gSchedLock);
+	if (!err) {
+		gDev->mTlbDone = gDev->tlbSeqno;   // fresh media GuC TLBs are empty
+		xeTlbWordPublish();
+	}
+	g2hLog("media GT reset: %s (%u queues banned, %u replayed)\n", err ? "FAILED, media queues banned" : "done", nBan, nReplay);
+	wakeAll();
+	schedKick();
+}
+
 // Power-off and restart (xe_device_shutdown -> xe_gt_shutdown): no new work, up to 500 ms for what runs to finish, then
 // a full GT reset so no engine or GuC touches memory while the platform goes down.
 // debug.intelxe.gt_reset=1 (root): a GT reset now, as a hang would cause one.
 void xeRequestGtReset() { requestReset("requested (debug.intelxe.gt_reset)"); }
 void xeRequestGtResetFor(const char *why) { requestReset(why); }
+void xeRequestMediaGtReset() { requestMediaReset("requested (debug.intelxe.media_gt_reset)"); }
+void xeRequestMediaGtResetFor(const char *why) { requestMediaReset(why); }
 
 void xeShutdown() {
 	if (!gDev || !gDev->up || !gSchedLock) return;
@@ -6871,7 +6988,8 @@ int xeWaitLatString(char *b, size_t len) {
 // hardware keeps its LRC and ids (leaked rather than reused under a running engine).
 static void queueTeardown(XeQueue *q) {
 	const uint32_t g = gtIdx(q->eng->gt), id = q->gucId;
-	if (gResetting && !g) waitUntil(nullptr, (int64_t)(nowNs() + 10000000000ull), kWaitTeardown, [] { return !gResetting; });
+	if ((!g && gResetting) || (g && gMediaResetting))
+		waitUntil(nullptr, (int64_t)(nowNs() + 10000000000ull), kWaitTeardown, [&] { return g ? !gMediaResetting : !gResetting; });
 	// lrmode: an LR queue is not given the 2 s (its job may never end, and its VM's preemptions count it until it is
 	// off): disabled at once, as xe's kill does (guc_exec_queue_kill -> disable_scheduling(immediate))
 	waitUntil(nullptr, (int64_t)(nowNs() + 2000000000ull), kWaitTeardown, [&] {
@@ -9584,7 +9702,7 @@ static int queueExec(XeQueue *q, uint64_t batch, const DepList &deps, XeFence *o
 		uint32_t target = 0;
 		const XeTlbInring plan = xeTlbInringPlan(deps.f, deps.n, dsTlbWordNow(), &target);
 		if (plan != kXeTlbInringNone) {
-			const bool free = !q->jobHead && !q->tdr && !q->lrOff && !gResetting && !gSuspended;
+			const bool free = !q->jobHead && !q->tdr && !q->lrOff && !gResetting && !(q->eng->gt && gMediaResetting) && !gSuspended;
 			tlbPath = xeTlbInringPath(gTlbInring, plan, gDsMem != nullptr, q->dsArmed, free);
 			if (tlbPath != kXeTlbPathOld) tlbWait = target;
 			else if (plan == kXeTlbInringOther) gCostSt.inrOther++;
@@ -9608,7 +9726,7 @@ static int queueExec(XeQueue *q, uint64_t batch, const DepList &deps, XeFence *o
 		err = EAGAIN;   // xe_exec_ioctl: job_cnt >= XE_MAX_JOB_COUNT_PER_EXEC_QUEUE (WAS unbounded: kernel memory per job)
 	} else if (!j) {
 		*out = {0, q->slot, q->gen, q->seqno};
-	} else if (!q->jobHead && (!deps.n || tlbWait) && !q->tdr && !q->lrOff && !gResetting && !gSuspended &&
+	} else if (!q->jobHead && (!deps.n || tlbWait) && !q->tdr && !q->lrOff && !gResetting && !(q->eng->gt && gMediaResetting) && !gSuspended &&
 		queueEmit(q, batch, q->seqno + 1, &j->uf, tlbWait)) {   // lrmode: a queue its LR VM's preemption holds waits in the FIFO
 		*out = {0, q->slot, q->gen, ++q->seqno};
 		gStats.jobsDirect++;

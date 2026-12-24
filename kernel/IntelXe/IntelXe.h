@@ -362,6 +362,7 @@ public:
 	bool hucRunning() { return mHucOn; }
 	uint32_t hucVer {0};   // CSS sw_version of the uploaded HuC (major 23:16, minor 15:8, patch 7:0)
 	bool mediaUp();
+	int mediaReload() { return mediaGucLoad(); }   // 3.2: media GT recovery (mediaDown first), bypasses mediaUp cooldown
 	bool mediaWake(bool on);
 	// Interrupts (MSI, xe_irq.c dg1_irq_handler): engine user interrupts wake the waiters, GuC-to-host interrupts of
 	// either GuC have their G2H read here, display interrupts go to IntelXeFB's handler ("intelxeDisplayIrq").
@@ -623,6 +624,8 @@ bool xeGgttInvalWait(uint32_t seq);
 void xeTlbWordPublish();
 uint32_t ggttRecCount();
 void xeRequestGtResetFor(const char *why);   // xe_gt_reset_async from IntelXe.cpp (CT dead)
+void xeRequestMediaGtReset();                  // 3.2: VF media GT reset (VF media GuC reset + media queues re-registered)
+void xeRequestMediaGtResetFor(const char *why);   // media GT recovery from IntelXe.cpp (media CT dead)
 void xePowerEvent(uint32_t event);   // gDev->powerEvent, for xe_core.cpp
 // xe_aspm.cpp: PCIe ASPM on the GPU's path (debug.intelxe.aspm, debug.intelxe.aspm_l1; experimental, off by default)
 extern IOLock *gAspmLock;
