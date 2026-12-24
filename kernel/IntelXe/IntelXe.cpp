@@ -94,7 +94,7 @@ XePlatformDesc gXePlatRuntime;
 uint32_t gXeGfxRev;
 bool gIsVf = false;   // SR-IOV VF detected at probe (VF_CAP): the VF bring-up path, never the PF-only one
 uint16_t gXePlatId;
-IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock, *gVfMmioLock[2];
+IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock, *gVfMmioLock[2], *gVfRelayLock;
 // xe->pmt.lock (xe_vsec.c:160): one PMT read at a time, the re-mapper index and the energy meter with it
 static IOLock *gPmtLock;
 // tile->pcode.lock (xe_pcode.c:111, 120-147): one pcode mailbox transaction at a time (the init-status polls at start
@@ -2258,27 +2258,39 @@ int IntelXe::ggttMap(IOBufferMemoryDescriptor *mem, uint32_t ggtt, uint32_t gt, 
 			err = EFAULT;
 		}
 	}
+	// Section 8: batched PTE writes (64 per write; on a VF the CT relay when gVfGgttCt is set, else per-page MMIO).
+	constexpr uint32_t kPteChunk = 64;
 	uint64_t writtenEnd = 0;
-	for (IOByteCount off = 0; off < mem->getLength() && !err; off += 4096) {
-		uint64_t pa = 0, run = 0;
-		if (!nr.dma.lookup(off, &pa, &run)) {
-			err = EFAULT;
-			break;
+	for (IOByteCount base = 0; base < mem->getLength() && !err; base += (IOByteCount)kPteChunk * 4096) {
+		uint64_t ptes[kPteChunk] {};
+		uint32_t count = 0;
+		for (; count < kPteChunk; count++) {
+			const IOByteCount off = base + (IOByteCount)count * 4096;
+			if (off >= mem->getLength()) break;
+			uint64_t pa = 0, run = 0;
+			if (!nr.dma.lookup(off, &pa, &run)) {
+				err = EFAULT;
+				break;
+			}
+			ptes[count] = (pa & ~0xfffull) | 1 | ggttPat;
 		}
-		const uint64_t pte = (pa & ~0xfffull) | 1 | ggttPat;
+		if (err) break;
 		if (gIsVf) {
 			// A VF cannot write the GGTT itself (Wa_22018453856): the PF validates the range against our
 			// provisioning, writes the PTE and acknowledges (i915-sriov intel_iov_ggtt_vf_update_pte).
 			if (!vfPfVersion) {   // no PF relay agreement yet: never guess a PTE address
-				LOG("VF: GGTT PTE write at 0x%x before any PF relay handshake, refused", ggtt + (uint32_t)off);
+				LOG("VF: GGTT PTE write at 0x%x before any PF relay handshake, refused", ggtt + (uint32_t)base);
 				err = ENODEV;
 				break;
 			}
-			if ((err = vfRelayGgttUpdate(ggtt + (uint32_t)off, pte))) break;
+			uint32_t done = 0;
+			err = vfRelayGgttWrite(ggtt + (uint32_t)base, ptes, count, gt, &done);
+			writtenEnd = (uint64_t)base + (uint64_t)done * 4096;
+			if (err) break;
 		} else {
-			ggttPteWrite(regs, ggtt + (uint32_t)off, pte);
+			for (uint32_t i = 0; i < count; i++) ggttPteWrite(regs, ggtt + (uint32_t)base + i * 4096, ptes[i]);
+			writtenEnd = (uint64_t)base + (uint64_t)count * 4096;
 		}
-		writtenEnd = (uint64_t)off + 4096;
 	}
 	if (err) {
 		// Reset the PTEs already written (to the old mapping if one existed, else the scratch/zero PTE), then
@@ -2392,20 +2404,27 @@ int IntelXe::ggttMapVram(uint64_t dpa, uint32_t len, uint32_t ggtt, uint32_t gt,
 	volatile uint8_t *regs = reinterpret_cast<volatile uint8_t *>(bar0->getVirtualAddress());
 	int err = 0;
 	uint64_t writtenEnd = 0;
-	for (uint32_t off = 0; off < len && !err; off += 4096) {
-		const uint64_t pte = (dpa + off) | 1 | 2 | pat;
+	constexpr uint32_t kPteChunk = 64;
+	for (uint32_t base = 0; base < len && !err; base += kPteChunk * 4096) {
+		uint64_t ptes[kPteChunk] {};
+		uint32_t count = (len - base) / 4096;
+		if (count > kPteChunk) count = kPteChunk;
+		for (uint32_t i = 0; i < count; i++) ptes[i] = (dpa + base + (uint64_t)i * 4096) | 1 | 2 | pat;
 		if (gIsVf) {
 			// A VF writes its GGTT PTEs through the PF relay (Wa_22018453856); the PF writes them in its GSM.
 			if (!vfPfVersion) {
-				LOG("VF: GGTT PTE write at 0x%x before any PF relay handshake, refused", ggtt + off);
+				LOG("VF: GGTT PTE write at 0x%x before any PF relay handshake, refused", ggtt + base);
 				err = ENODEV;
 				break;
 			}
-			if ((err = vfRelayGgttUpdate(ggtt + off, pte))) break;
+			uint32_t done = 0;
+			err = vfRelayGgttWrite(ggtt + base, ptes, count, gt, &done);
+			writtenEnd = (uint64_t)base + (uint64_t)done * 4096;
+			if (err) break;
 		} else {
-			ggttPteWrite(regs, ggtt + off, pte);
+			for (uint32_t i = 0; i < count; i++) ggttPteWrite(regs, ggtt + base + i * 4096, ptes[i]);
+			writtenEnd = (uint64_t)base + (uint64_t)count * 4096;
 		}
-		writtenEnd = (uint64_t)off + 4096;
 	}
 	if (err) {
 		// Roll back entries written before the failure; keep any old record pinned until then.
@@ -2504,7 +2523,18 @@ void IntelXe::ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt) {
 			LOG("VF: GGTT clear at 0x%x before any PF relay handshake, refused", ggtt);
 			err = ENODEV;
 		} else {
-			for (uint32_t off = 0; off < len && !err; off += 4096) err = vfRelayGgttUpdate(ggtt + off, sp);
+			// Section 8: repeated scratch PTEs in 64-entry batches (CT relay when on, else per-page MMIO).
+			constexpr uint32_t kPteChunk = 64;
+			uint64_t ptes[kPteChunk];
+			for (uint32_t i = 0; i < kPteChunk; i++) ptes[i] = sp;
+			for (uint32_t off = 0; off < len && !err;) {
+				uint32_t chunk = (len - off + 4095) / 4096;
+				if (chunk > kPteChunk) chunk = kPteChunk;
+				uint32_t done = 0;
+				err = vfRelayGgttWrite(ggtt + off, ptes, chunk, gt, &done);
+				if (err) break;
+				off += chunk * 4096;
+			}
 			if (err) say("VF ggttClear: relay update at 0x%x failed (%d)\n", ggtt, err);
 		}
 		IOLockUnlock(gGgttLock);
@@ -4996,7 +5026,7 @@ int IntelXe::pciDump() {
 
 extern "C" {
 static IOLock **const kLocks[] = {&gDevLock, &gH2gLock[0], &gH2gLock[1], &gG2hLock[0], &gG2hLock[1], &gFwLock, &gSayLock,
-	&gDispLock, &gGgttLock, &gPmtLock, &gAspmLock, &gPcodeLock, &gVfMmioLock[0], &gVfMmioLock[1]};
+	&gDispLock, &gGgttLock, &gPmtLock, &gAspmLock, &gPcodeLock, &gVfMmioLock[0], &gVfMmioLock[1], &gVfRelayLock};
 kern_return_t IntelXe_stop(kmod_info_t *, void *);
 kern_return_t IntelXe_start(kmod_info_t *, void *) {
 	bool ok = true;

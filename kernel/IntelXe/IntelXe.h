@@ -213,6 +213,8 @@ private:
 	int vfQueryRuntimeMmio();
 	int vfPrintRuntime();   // the runtime registers the PF returned (xe_gt_sriov_vf_read32's cache)
 	int vfRelayGgttUpdate(uint32_t offset, uint64_t pte);
+	int vfRelayGgttCtBatch(uint32_t offset, const uint64_t *ptes, uint32_t n, uint32_t gt = 0);
+	int vfRelayGgttWrite(uint32_t offset, const uint64_t *ptes, uint32_t n, uint32_t gt, uint32_t *done = nullptr);
 	void vfGgttPlan();         // our fixed GGTT slots against the PF's window (read-only)
 	void vfSubmissionPlan();   // the PF's context/doorbell ranges against what the driver numbers
 	int vfCtRelayHandshake(uint32_t gt = 0);
@@ -491,6 +493,7 @@ extern int gVfHwconfig;      // debug.intelxe.vf_hwconfig: 1 = fetch GET_HWCONFI
 extern int gVfLrcWa;         // debug.intelxe.vf_lrc_wa: 1 = Xe_LPG LRC workarounds + SVG golden state (default), 0 = skip
 extern int gVfRingWa;        // debug.intelxe.vf_ring_wa: 1 = Xe_LPG ring WA (Wa_14016712196), 0 = skip
 extern int gVfGgttPat;       // debug.intelxe.vf_ggtt_pat: VF GGTT PAT index for WB system pages (default 3 on Xe_LPG, 2 = old UC)
+extern int gVfGgttCt;        // debug.intelxe.vf_ggtt_ct: batched VF2PF_UPDATE_GGTT32 over the CT relay (0 = per-page MMIO, default)
 extern int gJobPostArbDis;   // debug.intelxe.jobpost_arbdis: 1 = MI_ARB_DISABLE around jobPost flush (old), 0 = Linux (default)
 extern int gLrcRmw;          // debug.intelxe.lrc_rmw: 1 = Xe_LPG L3SQCREG5/BLIT_CCTL read-modify-write in the LRC prologue (default), 0 = old masked-write value (A/B)
 extern int gPdpRaw, gCtxMode, gPdpMode;   // context conventions to A/B: raw PDP0, addressing mode, PDP entries (xe_core.cpp)
@@ -530,7 +533,7 @@ extern int gNonpriv;
 // Locks (IntelXe_start). gDevLock: bring-up, media bring-up, debug steps. gH2gLock/gG2hLock: the two directions of each
 // GuC's CT (primary 0, media 1). gFwLock: forcewake reference counts. gSayLock: the step report and G2H log. gDispLock:
 // IntelXeFB's display interrupt handler. Order and the rest: xe_core.cpp.
-extern IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock, *gVfMmioLock[2];
+extern IOLock *gDevLock, *gH2gLock[2], *gG2hLock[2], *gFwLock, *gSayLock, *gDispLock, *gVfMmioLock[2], *gVfRelayLock;
 extern int gIrqWanted;
 bool vfLiveEnabled();       // xe_vf.cpp: intelxe_vf_relay boot-arg enabled the VF bring-up (kill switch)
 void vfSysctlUnregister();   // xe_vf.cpp: drops debug.intelxe.vf_relay (stop, before its parent node)

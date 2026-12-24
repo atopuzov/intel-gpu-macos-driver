@@ -26,7 +26,8 @@ extern struct sysctl_oid sysctl__debug_intelxe_pt_pat, sysctl__debug_intelxe_pte
 	sysctl__debug_intelxe_batch_ggtt, sysctl__debug_intelxe_pt_flush, sysctl__debug_intelxe_golden_wait_ms,
 	sysctl__debug_intelxe_vf_retry, sysctl__debug_intelxe_vf_retry_ms, sysctl__debug_intelxe_vf_guc_wait_ms,
 	sysctl__debug_intelxe_vf_guc_busy_ms, sysctl__debug_intelxe_vf_reset_tries, sysctl__debug_intelxe_vf_guc_retries,
-	sysctl__debug_intelxe_vf_reset_delay_ms, sysctl__debug_intelxe_vf_skip_reset, sysctl__debug_intelxe_vf_up_render_only;
+	sysctl__debug_intelxe_vf_reset_delay_ms, sysctl__debug_intelxe_vf_skip_reset, sysctl__debug_intelxe_vf_up_render_only,
+	sysctl__debug_intelxe_vf_ggtt_ct, sysctl__debug_intelxe_vf_ggtt_ct_stats;
 static int gVfRelayLevel = 0;          // the level last asked for (read back by the sysctl)
 static IntelXe *gVfDev = nullptr;      // the VF instance the sysctl runs on (set by vfSurvey)
 static bool gVfLive = false;           // intelxe_vf_relay boot-arg present: the bring-up sysctls are registered
@@ -144,6 +145,8 @@ static constexpr uint32_t VF2GUC_MATCH_VERSION = 0x5500, VF2GUC_VF_RESET = 0x550
 static constexpr uint32_t VF2GUC_MMIO_RELAY_SERVICE = 0x5005;
 static constexpr uint32_t kRelayMagic = 0xf;
 static constexpr uint32_t IOV_OP_HANDSHAKE = 0x01, IOV_OP_UPDATE_GGTT = 0x02, IOV_OP_GET_RUNTIME = 0x10;
+// Inner VF/PF action over the CT relay (intel_iov gt/iov/abi/iov_actions_abi.h): batched GGTT PTE update.
+static constexpr uint32_t kIovActionVf2PfUpdateGgtt32 = 0x0102;
 // The VF/PF ABI version asked for (gt/iov/abi/iov_version_abi.h: latest is 1.0).
 static constexpr uint32_t kIovAbiMajor = 1, kIovAbiMinor = 0;
 // The GuC VF interface version asked for first (xe vf_minimum_guc_version: 1.2 has the GMD_ID KLV).
@@ -429,6 +432,154 @@ int IntelXe::vfRelayGgttUpdate(uint32_t offset, uint64_t pte) {
 	return n == 1 ? 0 : EPROTO;
 }
 
+// ─── Section 8: batched GGTT PTE updates over the CT relay ────────────────────────────────────────────────────
+// i915's VF buffers consecutive PTEs and, once the CT is up, sends many per VF2PF_UPDATE_GGTT32 request
+// (intel_iov_query.c intel_iov_query_update_ggtt_pte_relay); the i915 PF applies them in one sgtable update
+// (intel_iov_service.c pf_reply_update_ggtt). Our MMIO relay carries one PTE per exchange. debug.intelxe.vf_ggtt_ct=1
+// uses the CT relay form for primary-GT writes:
+//   outer HXG request VF2GUC_RELAY_TO_PF {relay id, inner...} (intel_iov_relay.c vf_relay_send)
+//   inner HXG request ACTION 0x0102 (VF2PF_UPDATE_GGTT32):
+//     msg[1] = OFFSET (31:12: VF-relative page index << 12) | MODE (11:10 = 0 DUPLICATE) | NUM_COPIES (9:0 = 0)
+//     DATAn = PTE_LO, PTE_HI per page (VF2PF_UPDATE_GGTT32_REQUEST_DATAn_PTE_LO/HI)
+//   reply GUC2VF_RELAY_FROM_PF {relay id, inner RESPONSE_SUCCESS/FAILURE}; inner DATA0 = PTEs applied.
+// The knob's default stays 0 (per-page MMIO) until validated live; any CT failure falls back to the MMIO relay.
+int gVfGgttCt = 0;
+static uint32_t gVfGgttCtBatches, gVfGgttCtPtes, gVfGgttCtFallbacks;
+static bool gVfGgttCtOkLogged, gVfGgttCtFailLogged;
+static int vfGgttCtStatsHandler SYSCTL_HANDLER_ARGS {
+	char b[160];
+	const int n = snprintf(b, sizeof b, "batches %u ptes %u fallbacks %u\n", __atomic_load_n(&gVfGgttCtBatches, __ATOMIC_RELAXED),
+		__atomic_load_n(&gVfGgttCtPtes, __ATOMIC_RELAXED), __atomic_load_n(&gVfGgttCtFallbacks, __ATOMIC_RELAXED));
+	return SYSCTL_OUT(req, b, (size_t)(n > 0 ? n : 0) + 1);
+}
+SYSCTL_PROC(_debug_intelxe, OID_AUTO, vf_ggtt_ct_stats, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, vfGgttCtStatsHandler, "A",
+	"VF GGTT CT-relay batches: batches/ptes applied, MMIO fallbacks");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, vf_ggtt_ct, CTLFLAG_RW, &gVfGgttCt, 0,
+	"VF GGTT PTE updates: 1 = batched VF2PF_UPDATE_GGTT32 over the CT relay once the relay is up (falls back to per-page MMIO on any error); 0 = per-page MMIO relay (default)");
+static constexpr uint32_t kGgttCtMaxPtes = 64;   // <= VF2PF_UPDATE_GGTT_MAX_PTES (125) and the CT 255-dword message cap
+
+int IntelXe::vfRelayGgttCtBatch(uint32_t offset, const uint64_t *ptes, uint32_t n, uint32_t gt) {
+	if (!gVfRelayLock || gt || n == 0 || n > kGgttCtMaxPtes) return EINVAL;
+	const uint32_t gi = gt ? 1 : 0;
+	uint32_t outer[4 + 2 * kGgttCtMaxPtes];
+	outer[0] = VF2GUC_RELAY_TO_PF;
+	outer[1] = 0;   // relay id filled under the lock
+	outer[2] = kIovActionVf2PfUpdateGgtt32;
+	outer[3] = (offset & 0xfffff000u);   // OFFSET | MODE 0 (DUPLICATE) | NUM_COPIES 0
+	for (uint32_t i = 0; i < n; i++) {
+		outer[4 + 2 * i] = (uint32_t)ptes[i];
+		outer[4 + 2 * i + 1] = (uint32_t)(ptes[i] >> 32);
+	}
+	const uint32_t outLen = 4 + 2 * n;
+	IOLockLock(gVfRelayLock);
+	const uint32_t rid = ++vfRelayId;
+	outer[1] = rid;
+	IOLockLock(gG2hLock[gi]);
+	vfRelayWantId[gi] = rid;
+	vfRelayReplyN[gi] = 0;
+	vfRelayDone[gi] = false;
+	IOLockUnlock(gG2hLock[gi]);
+	int err = 0;
+	uint32_t retries = 0;
+	const uint32_t maxRetry = gVfGucRetries > 0 ? (uint32_t)gVfGucRetries : 0;
+	for (;;) {
+		const int serr = ctSend(outer, outLen, gt, true);
+		if (serr) {
+			LOG("VF CT relay: GGTT update of %u PTEs at 0x%x: send failed (%d)", n, offset, serr);
+			err = serr;
+			break;
+		}
+		bool resend = false;
+		for (;;) {
+			uint32_t msg[64] = {}, got = 0;
+			const int werr = vfRelayWait(rid, kRelayTimeoutMs, msg, &got, gt);
+			if (werr) {
+				LOG("VF CT relay: GGTT update of %u PTEs at 0x%x: no reply for id %u (%d)", n, offset, rid, werr);
+				err = werr;
+				break;
+			}
+			if (got < 3 || msg[1] != rid) {
+				LOG("VF CT relay: GGTT update: reply too short (%u) or wrong id %u (wanted %u)", got,
+					got > 1 ? msg[1] : 0, rid);
+				err = EPROTO;
+				break;
+			}
+			const uint32_t type = (msg[2] >> 28) & 7;
+			if (type == HXG_TYPE_BUSY) continue;
+			if (type == HXG_TYPE_RETRY) {
+				if (retries++ < maxRetry) {
+					resend = true;
+					break;
+				}
+				LOG("VF CT relay: GGTT update of %u PTEs at 0x%x: RETRY limit %u reached", n, offset, maxRetry);
+				err = EIO;
+				break;
+			}
+			if (type == HXG_TYPE_FAILURE) {
+				// The inner reply is one dword: header (type) | FAILURE_MSG_0_ERROR (15:0).
+				LOG("VF CT relay: GGTT update of %u PTEs at 0x%x: PF failure 0x%x", n, offset, msg[2] & 0xffff);
+				err = EIO;
+				break;
+			}
+			if (type != HXG_TYPE_SUCCESS) {
+				LOG("VF CT relay: GGTT update of %u PTEs at 0x%x: unexpected reply type %u (0x%08x)", n, offset, type, msg[2]);
+				err = EPROTO;
+				break;
+			}
+			// VF2PF_UPDATE_GGTT32_RESPONSE_MSG_LEN is 1: NUM_PTES is in the response header's DATA0 (27:0).
+			const uint32_t applied = msg[2] & 0xfffffff;
+			if (applied != n) {
+				LOG("VF CT relay: GGTT update at 0x%x: PF applied %u PTEs, wanted %u", offset, applied, n);
+				err = EPROTO;
+				break;
+			}
+			err = 0;
+			break;
+		}
+		if (err || !resend) break;
+	}
+	IOLockLock(gG2hLock[gi]);
+	vfRelayWantId[gi] = 0;
+	vfRelayDone[gi] = false;
+	IOLockUnlock(gG2hLock[gi]);
+	IOLockUnlock(gVfRelayLock);
+	return err;
+}
+
+// Apply up to n consecutive PTE updates at VF-relative `offset`: the batched CT relay when enabled (+ up, gt 0),
+// else (or on any CT failure) the per-page MMIO relay. *done is the leading count known applied (for rollback).
+int IntelXe::vfRelayGgttWrite(uint32_t offset, const uint64_t *ptes, uint32_t n, uint32_t gt, uint32_t *done) {
+	if (done) *done = 0;
+	if (n == 0) return 0;
+	if (gVfGgttCt && vfCtUp && !gt) {
+		const int cerr = (n > kGgttCtMaxPtes) ? EINVAL : vfRelayGgttCtBatch(offset, ptes, n, gt);
+		if (!cerr) {
+			__atomic_add_fetch(&gVfGgttCtBatches, 1, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&gVfGgttCtPtes, n, __ATOMIC_RELAXED);
+			if (!gVfGgttCtOkLogged) {
+				gVfGgttCtOkLogged = true;
+				LOG("VF CT relay: batched GGTT update %u PTEs at 0x%x ok (Vf2pfUpdateGgtt32)", n, offset);
+			}
+			if (done) *done = n;
+			return 0;
+		}
+		__atomic_add_fetch(&gVfGgttCtFallbacks, 1, __ATOMIC_RELAXED);
+		if (!gVfGgttCtFailLogged) {
+			gVfGgttCtFailLogged = true;
+			LOG("VF GGTT CT-relay batch failed (%d) at 0x%x: falling back to the per-page MMIO relay", cerr, offset);
+		}
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		const int err = vfRelayGgttUpdate(offset + i * 4096, ptes[i]);
+		if (err) {
+			if (done) *done = i;
+			return err;
+		}
+		if (done) *done = i + 1;
+	}
+	return 0;
+}
+
 // ─── The CT relay (once the CT is up) ─────────────────────────────────────────────────────────────────────────
 // GUC2VF_RELAY_FROM_PF events are matched by relay id in gucPollGt and delivered to vfCtRelayHandshake through the
 // mailbox (vfRelayWait); no CT ring reader discards unrelated G2H messages while a handshake is waiting.
@@ -438,14 +589,20 @@ int IntelXe::vfRelayGgttUpdate(uint32_t offset, uint64_t pte) {
 int IntelXe::vfCtRelayHandshake(uint32_t gt) {
 	const char *who = gt ? "VF media CT relay" : "VF CT relay";
 	const uint32_t gi = gt ? 1 : 0;
+	if (!gG2hLock || !gVfRelayLock) return ENXIO;
+	IOLockLock(gVfRelayLock);   // one CT-relay mailbox (vfRelayWantId) is shared with the batched GGTT updates
 	const uint32_t rid = ++vfRelayId;
-	if (!gG2hLock) return ENXIO;
 	auto disarm = [&]() {
 		IOLockLock(gG2hLock[gi]);
 		vfRelayWantId[gi] = 0;
 		vfRelayReplyN[gi] = 0;
 		vfRelayDone[gi] = false;
 		IOLockUnlock(gG2hLock[gi]);
+	};
+	auto fail = [&](int e) {
+		disarm();
+		IOLockUnlock(gVfRelayLock);
+		return e;
 	};
 	IOLockLock(gG2hLock[gi]);
 	vfRelayWantId[gi] = rid;
@@ -459,26 +616,22 @@ int IntelXe::vfCtRelayHandshake(uint32_t gt) {
 		const int serr = ctSend(outer, 4, gt, true);
 		if (serr) {
 			LOG("%s: send failed (%d)", who, serr);
-			disarm();
-			return serr;
+			return fail(serr);
 		}
 		for (;;) {
 			uint32_t msg[64] = {}, n = 0;
 			const int werr = vfRelayWait(rid, kRelayTimeoutMs, msg, &n, gt);
 			if (werr) {
 				LOG("%s: no relay reply for id %u within %u ms (%d)", who, rid, kRelayTimeoutMs, werr);
-				disarm();
-				return werr;
+				return fail(werr);
 			}
 			if (n < 3) {
 				LOG("%s: reply too short (%u dwords)", who, n);
-				disarm();
-				return EPROTO;
+				return fail(EPROTO);
 			}
 			if (msg[1] != rid) {
 				LOG("%s: reply for relay id %u, not %u", who, msg[1], rid);
-				disarm();
-				return EPROTO;
+				return fail(EPROTO);
 			}
 			const uint32_t type = (msg[2] >> 28) & 7;
 			LOG("%s: handshake reply type %u: 0x%08x 0x%08x", who, type, msg[2], n > 3 ? msg[3] : 0);
@@ -489,23 +642,21 @@ int IntelXe::vfCtRelayHandshake(uint32_t gt) {
 					break;
 				}
 				LOG("%s: PF relay id %u answered RETRY, retries exhausted (%u)", who, rid, retries);
-				disarm();
-				return EIO;
+				return fail(EIO);
 			}
 			if (type != HXG_TYPE_SUCCESS) {
-				disarm();
-				return EIO;
+				return fail(EIO);
 			}
 			if (n < 4) {   // msg[3] carries the agreed ABI version
 				LOG("%s: success reply too short (%u dwords): no ABI version", who, n);
-				disarm();
-				return EPROTO;
+				return fail(EPROTO);
 			}
 			const uint32_t major = msg[3] >> 16, minor = msg[3] & 0xffff;
 			if (!gt) vfPfVersion = msg[3];
 			LOG("%s: VF/PF ABI %u.%u agreed", who, major, minor);
 			if (!gt) vfCtUp = true;   // xe vf_uc_load_hw: submission_state.enabled before the golden LRCs
 			disarm();
+			IOLockUnlock(gVfRelayLock);
 			return major ? 0 : ENODATA;
 		}
 	}
@@ -975,6 +1126,8 @@ void IntelXe::vfSurvey() {
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_guc_retries);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_skip_reset);
 		sysctl_register_oid(&sysctl__debug_intelxe_vf_up_render_only);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_ct);
+		sysctl_register_oid(&sysctl__debug_intelxe_vf_ggtt_ct_stats);
 		vfOidRegistered = true;
 	}
 	if (relay) {
@@ -1066,6 +1219,8 @@ void vfSysctlUnregister() {
 	if (!vfOidRegistered) return;
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_skip_reset);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_up_render_only);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ggtt_ct_stats);
+	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_ggtt_ct);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_delay_ms);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_guc_retries);
 	sysctl_unregister_oid(&sysctl__debug_intelxe_vf_reset_tries);
